@@ -303,6 +303,25 @@
                 <div class="hint">Mở link, lấy tên SP + link → ghi đè &lt;thư mục dữ liệu&gt;/link.update (lỗi / 0 link thì giữ file cũ).</div>
                 <div class="row"><button class="tbtn" data-test="fb-comment">▶ Comment link aff</button></div>
                 <div class="hint">⚠️ Comment thật vào reels theo Cấu hình → Comment link aff (tự Lưu cấu hình trước khi chạy).</div>
+                <h3>Việt hóa Douyin</h3>
+                <div class="hint" id="douyinWarn" hidden>⚠️ Phiên Douyin hết hạn hoặc bị yêu cầu xác minh — <button id="btnDouyinRelogin">Đăng nhập lại</button></div>
+                <div class="row">
+                    <input id="tDouyinInput" placeholder="Link search / link video Douyin / v.douyin.com hoặc từ khóa (免手洗拖把)">
+                    <input id="tDouyinCount" type="number" min="1" max="20" value="1" style="max-width:90px" title="Số video">
+                    <select id="tDouyinQuality" title="Chất lượng">
+                        <option value="best">best</option>
+                        <option value="1080">1080</option>
+                        <option value="720" selected>720</option>
+                        <option value="540">540</option>
+                    </select>
+                </div>
+                <div class="row">
+                    <button id="btnDouyinLogin">🌐 Mở Chrome Douyin</button>
+                    <button class="tbtn" data-test="douyin">▶ Test Việt hóa Douyin</button>
+                </div>
+                <div class="hint">Đăng nhập Douyin một lần bằng "Mở Chrome Douyin" (profile riêng). Kết quả: &lt;thư mục dữ liệu&gt;/subswap/douyin_&lt;id&gt;/output.mp4.</div>
+                <div class="hint" id="douyinStatus"></div>
+                <div id="douyinResults"></div>
                 <div class="actions"><button id="btnTestStop" class="danger" disabled>■ Dừng test</button></div>
                 <div class="hint">Dừng có hiệu lực với crawl / human; đang đăng thì đóng cửa sổ Chrome để huỷ.</div>
                 <div id="testLogs" class="logbox"></div>

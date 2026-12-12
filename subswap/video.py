@@ -67,6 +67,15 @@ def parse_srt(text):
     return segs
 
 
+def load_captions(path):
+    """captions.json [{start,end,text}] (giây) của Douyin → segments không bbox, sắp theo thời gian."""
+    import json
+    caps = json.loads(Path(path).read_text(encoding="utf-8"))
+    caps = sorted((c for c in caps if str(c.get("text", "")).strip() and c["end"] > c["start"]), key=lambda c: c["start"])
+    return [{"index": i, "start": round(float(c["start"]), 3), "end": round(float(c["end"]), 3),
+             "text": c["text"].strip(), "bbox": None} for i, c in enumerate(caps, 1)]
+
+
 def default_roi(width, height, ratio):
     h = int(height * ratio)
     return [0, height - h, width, h]

@@ -323,7 +323,40 @@ const TESTS = {
     'human-xhs': () => call('test-human', 'xiaohongshu', $('tHumanMin').value, readForm()),
     'aff-crawl': () => call('test-aff-crawl', $('tAffUrl').value.trim()),
     'fb-comment': async () => confirm('Comment THẬT link aff vào reels?') && (await call('save-config', readForm()), call('test-fb-comment', readForm())),
+    douyin: testDouyin,
 };
+
+// ---------- Việt hóa Douyin: lỗi phiên (SESSION_EXPIRED) → banner + nút đăng nhập lại ----------
+async function testDouyin() {
+    $('douyinWarn').hidden = true;
+    $('douyinResults').replaceChildren();
+    let results;
+    try {
+        results = await ipcRenderer.invoke('test-douyin', $('tDouyinInput').value.trim(), $('tDouyinCount').value, $('tDouyinQuality').value);
+    } catch (err) {
+        const msg = err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+        const expired = msg.startsWith('SESSION_EXPIRED ');
+        $('douyinWarn').hidden = !expired;
+        const text = msg.replace(/^SESSION_EXPIRED /, '');
+        addLog({type: 'error', msg: `❌ ${text}`});
+        return alert(text);
+    }
+    $('douyinResults').replaceChildren(...results.map(r => {
+        const row = document.createElement('div');
+        row.className = 'row';
+        const label = document.createElement('span');
+        label.textContent = `${r.awemeId} ${r.desc.slice(0, 40)} — ${r.output ? 'xong' : r.error}`;
+        row.append(label);
+        if (r.output) {
+            const btn = document.createElement('button');
+            btn.textContent = '📁 Mở file';
+            btn.onclick = () => call('show-file', r.output);
+            row.append(btn);
+        }
+        return row;
+    }));
+}
+$('btnDouyinLogin').onclick = $('btnDouyinRelogin').onclick = () => call('douyin-login');
 document.querySelectorAll('[data-test]').forEach(btn => btn.onclick = async () => {
     const all = document.querySelectorAll('.tbtn');
     all.forEach(b => b.disabled = true);
@@ -340,6 +373,6 @@ document.querySelectorAll('[data-test]').forEach(btn => btn.onclick = async () =
 });
 $('btnTestStop').onclick = () => call('test-stop');
 
-ipcRenderer.on('test-progress', (_, text) => $('testStatus').textContent = text);
+ipcRenderer.on('test-progress', (_, text) => $('testStatus').textContent = $('douyinStatus').textContent = text);
 
 loadConfig();

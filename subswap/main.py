@@ -3,7 +3,7 @@
   python main.py extract video.mp4 [--roi x,y,w,h | --roi auto] [--fps 4]
   python main.py translate video.mp4 [--mode auto|manual]
   python main.py render video.mp4 [--no-cover]
-  python main.py run video.mp4            # tất cả các bước, resume chỗ đã xong
+  python main.py run video.mp4 [--captions c.json]  # tất cả các bước, resume chỗ đã xong (không có sub: thoát mã 3)
   python main.py cover video.mp4          # chỉ che sub cũ, không chèn sub mới → nosub.mp4 (không có sub: thoát mã 3)
   python main.py watch D:\\crawl\\downloads
   python main.py debug video.mp4 [-n 6]   # ảnh preview ROI + bbox
@@ -106,6 +106,11 @@ def step_extract(job, roi_arg=None, fps=None):
         segs.sort(key=lambda s: (s["start"], s["bbox"][1] if s["bbox"] else 0))
         for i, s in enumerate(segs, 1):
             s["index"] = i
+        # BR-11: sub mềm > hardsub OCR > caption Douyin (không có bbox → render không vẽ ô che)
+        if not segs and job.state.get("captions"):
+            segs = vid.load_captions(job.state["captions"])
+            roi = None
+            log.info("[%s] không thấy hardsub → dùng caption Douyin (%d dòng)", job.video.name, len(segs))
 
     job.segments_path.write_text(json.dumps({"video": job.video.name, "segments": segs}, ensure_ascii=False, indent=1), encoding="utf-8")
     tr.write_to_translate(segs, job.dir / "to_translate.txt")
@@ -232,6 +237,19 @@ def step_cover(job, args):
     log.info("[%s] xong → %s", job.video.name, out)
 
 
+def run_cmd(job, args):
+    """Lệnh `run`: lưu đường dẫn caption (nếu có); không có nguồn sub nào → NO_SUB, không dịch/render."""
+    if getattr(args, "captions", None):
+        job.state["captions"] = str(Path(args.captions).resolve())
+        job.save()
+    if not job.done("extract"):
+        step_extract(job, args.roi, args.fps)
+    if not job.segments():
+        log.info("[%s] video không có sub → bỏ qua", job.video.name)
+        return NO_SUB
+    run_all(job, args)
+
+
 def run_all(job, args=None):
     a = vars(args) if args else {}
     if not job.done("extract"):
@@ -327,6 +345,8 @@ def main(argv=None):
             p.add_argument("--fps", type=float)
         if name in ("translate", "run"):
             p.add_argument("--mode", choices=["manual", "auto"])
+        if name == "run":
+            p.add_argument("--captions", help="captions.json [{start,end,text}] của Douyin: nguồn sub khi không có sub mềm/hardsub")
         if name in ("render", "run"):
             p.add_argument("--no-cover", action="store_true", help="không vẽ ô che sub cũ")
         if name == "debug":
@@ -358,7 +378,7 @@ def main(argv=None):
         elif args.cmd == "render":
             step_render(job, args.no_cover)
         elif args.cmd == "run":
-            run_all(job, args)
+            return run_cmd(job, args)
         elif args.cmd == "cover":
             return step_cover(job, args)
         elif args.cmd == "debug":

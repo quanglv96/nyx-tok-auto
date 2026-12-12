@@ -12,10 +12,23 @@ const subEnv = onStatus => envPromise ??= import('./ensureEnv.js').then(m => m.e
 });
 
 // → {output: <workDir>/<tên video>/nosub.mp4, hoặc null nếu video không có sub, cmd}
-export async function coverSub(ffmpeg, input, workDir, {onChild, onProgress, onLog} = {}) {
+export async function coverSub(ffmpeg, input, workDir, opts = {}) {
+    const {code, cmd} = await runSubswap(ffmpeg, ['--work-dir', workDir, 'cover', input], opts);
+    return {output: code === NO_SUB ? null : path.join(workDir, path.parse(input).name, 'nosub.mp4'), cmd};
+}
+
+// Việt hóa sub: OCR/sub mềm/caption Douyin → dịch (Claude) → che sub cũ + in sub Việt
+// → {output: <workDir>/<tên video>/output.mp4, hoặc null nếu video không có sub, cmd}
+export async function vietSub(ffmpeg, input, workDir, {captions, ...opts} = {}) {
+    const args = ['--work-dir', workDir, 'run', input, '--mode', 'auto', ...(captions ? ['--captions', captions] : [])];
+    const {code, cmd} = await runSubswap(ffmpeg, args, opts);
+    return {output: code === NO_SUB ? null : path.join(workDir, path.parse(input).name, 'output.mp4'), cmd};
+}
+
+async function runSubswap(ffmpeg, subArgs, {onChild, onProgress, onLog} = {}) {
     onProgress?.('Kiểm tra môi trường OCR…');
     const sub = await subEnv(onProgress);
-    const args = [sub.script, '--work-dir', workDir, 'cover', input];
+    const args = [sub.script, ...subArgs];
     const cmd = [sub.python, ...args].map(a => /\s/.test(a) ? `"${a}"` : a).join(' ');
     onProgress?.('Đọc video + khởi tạo OCR (~10–30s, lần đầu tải thêm model ~100 MB)…');
     const code = await new Promise((resolve, reject) => {
@@ -37,5 +50,5 @@ export async function coverSub(ffmpeg, input, workDir, {onChild, onProgress, onL
         p.on('close', code => code === 0 || code === NO_SUB ? resolve(code)
             : reject(new Error(`subswap lỗi (exit ${code}):\n${tail.split(/[\r\n]+/).slice(-6).join('\n')}`)));
     });
-    return {output: code === NO_SUB ? null : path.join(workDir, path.parse(input).name, 'nosub.mp4'), cmd};
+    return {code, cmd};
 }

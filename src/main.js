@@ -2,10 +2,12 @@ import {app, BrowserWindow, ipcMain, dialog, shell, Menu} from 'electron';
 import fs from 'fs';
 import path from 'path';
 import {fileURLToPath} from 'url';
-import {bus, log, logError, logOk, setLogDir} from './logger.js';
+import {bus, log, logError, logOk, logWarn, setLogDir} from './logger.js';
 import {loadConfig, saveConfig} from './config.js';
 import {ensureEnv} from './ensureEnv.js';
-import {coverSub} from './subswap.js';
+import {coverSub, vietSub} from './subswap.js';
+import {parseInput, cachedSearch, fetchDetail, findCaptions, DouyinSessionError} from './crawlers/douyin.js';
+import {douyinHeaders, fetchVideo, verifyDownload} from './douyinFetch.js';
 import crypto from 'crypto';
 import {Pipeline, downloadVideo} from './pipeline.js';
 import {crawlerFor} from './crawlers/index.js';
@@ -212,12 +214,12 @@ ipcMain.handle('open-chrome', async () => {
 });
 
 // ---------- Test tính năng: chạy riêng từng bước trên Chrome đăng nhập, cfg lấy từ form (chưa cần Lưu) ----------
-async function runTest(name, fn) {
+async function runTest(name, fn, getCtx = toolChrome) {
     if (testRunning) throw new Error('Đang chạy 1 test khác');
     testRunning = true;
     log('TEST', `▶️ ${name}`);
     try {
-        const res = await fn(await toolChrome());
+        const res = await fn(await getCtx());
         logOk('TEST', `Xong: ${name}`);
         return res;
     } finally {
@@ -255,6 +257,70 @@ ipcMain.handle('test-aff-crawl', (_, url) => runTest('Crawl danh mục sản ph�
     if (!items) throw new Error('Crawl danh mục sản phẩm lỗi — xem log');
     return items.length;
 }));
+// ---------- Douyin (FEAT-017 GĐ1): profile Chrome riêng <dataDir>/douyin-profile, 1 context dùng chung ----------
+let douyinCtx = null;
+async function douyinChrome() {
+    if (!douyinCtx) {
+        const cfg = loadConfig();
+        douyinCtx = await openChrome({...cfg, chromeProfileDir: path.join(cfg.dataDir, 'douyin-profile')});
+        douyinCtx.on('close', () => douyinCtx = null);
+    }
+    return douyinCtx;
+}
+
+ipcMain.handle('douyin-login', async () => {
+    const ctx = await douyinChrome();
+    await (ctx.pages()[0] ?? await ctx.newPage()).goto('https://www.douyin.com/');
+    log('DOUYIN', 'Đã mở Chrome profile Douyin — đăng nhập (quét QR) rồi để cửa sổ mở hoặc đóng');
+});
+
+// Tìm/lấy video Douyin → tải → kiểm file → caption Douyin → Việt hóa sub (subswap run --mode auto)
+async function localizeOne(ctx, env, aweme, {quality, headers, dataDir}) {
+    const progress = text => send('test-progress', `[${aweme.aweme_id}] ${text}`);
+    log('DOUYIN', `⬇️ Tải ${aweme.aweme_id}: ${aweme.desc ?? ''}`);
+    const {file, aweme: info} = await fetchVideo(ctx, aweme, path.join(dataDir, 'douyin', 'videos'),
+        {quality, headers, dataDir, onProgress: progress, onLog: line => log('DOUYIN', line)});
+    await verifyDownload(env.ffmpeg, file, info.video?.duration ?? info.duration);
+    const captions = await findCaptions(info, file, {headers});
+    const {output} = await vietSub(env.ffmpeg, file, path.join(dataDir, 'subswap'),
+        {captions, onProgress: progress, onLog: line => log('SUB', line)});
+    if (output) logOk('DOUYIN', `${aweme.aweme_id} → ${output}`);
+    else logWarn('DOUYIN', `${aweme.aweme_id}: video không có sub — không render`);
+    return {awemeId: aweme.aweme_id, desc: aweme.desc ?? '', file, output, error: output ? null : 'Video không có sub'};
+}
+
+ipcMain.handle('test-douyin', (_, input, count, quality) => runTest(`Việt hóa Douyin ${input}`, async ctx => {
+    const env = await checkEnv();
+    const {dataDir} = loadConfig();
+    try {
+        const target = parseInput(input);
+        const n = Math.min(Math.max(1, Number(count) || 1), 20);
+        const awemes = target.keyword
+            ? await cachedSearch(ctx, target, n, {dataDir, isRunning: () => testRunning})
+            : [await fetchDetail(ctx, target, {dataDir})];
+        if (!awemes.length) throw new Error('Không tìm thấy video nào');
+        const headers = await douyinHeaders(ctx);
+        const results = [];
+        for (const aweme of awemes) {
+            if (!testRunning) throw new Error('Đã dừng');
+            try {
+                results.push(await localizeOne(ctx, env, aweme, {quality, headers, dataDir}));
+            } catch (e) {
+                if (e instanceof DouyinSessionError) throw e;
+                logError('DOUYIN', `${aweme.aweme_id}: ${e.message}`);
+                results.push({awemeId: aweme.aweme_id, desc: aweme.desc ?? '', output: null, error: e.message});
+            }
+        }
+        return results;
+    } catch (e) {
+        if (e instanceof DouyinSessionError) {
+            logError('DOUYIN', `Phiên Douyin hỏng: ${e.reason}`);
+            throw new Error(`SESSION_EXPIRED ${e.message}`);
+        }
+        throw e;
+    }
+}, douyinChrome));
+
 ipcMain.handle('test-stop', () => { if (testRunning) log('TEST', '⏹️ Đang dừng test...'); testRunning = false; });
 
 ipcMain.handle('test-telegram', async () => {

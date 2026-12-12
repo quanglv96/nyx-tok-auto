@@ -65,13 +65,19 @@ SCHEMA = {
 }
 
 
+def system_prompt(target_lang):
+    # BR-12: dịch đủ ý, không tóm tắt/rút gọn
+    return (f"Bạn dịch phụ đề video ngắn từ tiếng Trung sang {target_lang}, tự nhiên, dịch sát nghĩa, đủ ý, "
+            "không tóm tắt, không rút gọn, không bỏ chi tiết. "
+            "Mỗi phần tử đầu vào là 1 câu sub độc lập kèm index. Trả về đúng từng index đã nhận, "
+            "không gộp, không tách, không bỏ dòng, không thêm dòng. Text OCR có thể sai vài chữ — đoán theo ngữ cảnh.")
+
+
 def translate_auto(segments, target_lang="tiếng Việt", batch_size=50, retries=3, progress=None):
     import anthropic
     client = anthropic.Anthropic()  # ANTHROPIC_API_KEY từ .env / môi trường
     model = os.getenv("LLM_MODEL", "claude-opus-5-5")
-    system = (f"Bạn dịch phụ đề video ngắn từ tiếng Trung sang {target_lang}, tự nhiên, ngắn gọn như phụ đề. "
-              "Mỗi phần tử đầu vào là 1 câu sub độc lập kèm index. Trả về đúng từng index đã nhận, "
-              "không gộp, không tách, không bỏ dòng, không thêm dòng. Text OCR có thể sai vài chữ — đoán theo ngữ cảnh.")
+    system = system_prompt(target_lang)
     result = {}
     for start in range(0, len(segments), batch_size):
         batch = segments[start:start + batch_size]
