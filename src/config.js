@@ -49,7 +49,14 @@ const defaults = () => ({
     tfPip: false,          // reaction đè góc trên phải — kết hợp được với mọi tuỳ chọn khác
     reactionPath: '',      // PiP: file reaction hoặc thư mục (chọn ngẫu nhiên)
     subCover: true,        // dò sub tiếng Trung in cứng (OCR cả video) → có thì che bằng kính mờ, không có thì bỏ qua (subswap/)
-    anthropicApiKey: '',   // Claude API key cho dịch sub (subswap/) — nút Dịch sub đang tạm tắt
+    // Lồng tiếng Việt hóa Douyin (subswap/dub.py)
+    dubEnabled: true,
+    dubEngine: 'vieneu',   // vieneu (local) | edge (edge-tts, cần mạng)
+    dubVoice: 'Mai Anh',   // giọng preset VieNeu
+    dubEdgeVoice: 'vi-VN-HoaiMyNeural',
+    dubSpeed: 1.0,         // 0.7–1.5
+    dubClarity: 'clear',   // natural | clear | very_clear (tròn vành rõ chữ)
+    dubBgVolume: 15,       // % âm lượng audio gốc làm nền
     telegramToken: '',
     telegramAdmin: '',     // chat id hoặc username (admin phải /start bot trước)
 });

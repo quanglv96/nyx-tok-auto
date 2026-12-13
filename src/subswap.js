@@ -19,20 +19,40 @@ export async function coverSub(ffmpeg, input, workDir, opts = {}) {
 
 // Việt hóa sub: OCR/sub mềm/caption Douyin → dịch (Claude) → che sub cũ + in sub Việt
 // → {output: <workDir>/<tên video>/output.mp4, hoặc null nếu video không có sub, cmd}
-export async function vietSub(ffmpeg, input, workDir, {captions, ...opts} = {}) {
-    const args = ['--work-dir', workDir, 'run', input, '--mode', 'auto', ...(captions ? ['--captions', captions] : [])];
+// dub: cấu hình giọng lồng tiếng (dubSettings) → ghi đè mục dub của subswap/config.yaml
+export async function vietSub(ffmpeg, input, workDir, {captions, dub, ...opts} = {}) {
+    const args = ['--work-dir', workDir, ...dubArgs(dub), 'run', input, '--mode', 'auto', ...(captions ? ['--captions', captions] : [])];
     const {code, cmd} = await runSubswap(ffmpeg, args, opts);
     return {output: code === NO_SUB ? null : path.join(workDir, path.parse(input).name, 'output.mp4'), cmd};
 }
 
-async function runSubswap(ffmpeg, subArgs, {onChild, onProgress, onLog} = {}) {
+// Nghe thử 1 câu với cấu hình giọng → out (.wav)
+export async function sayPreview(ffmpeg, text, out, workDir, {dub, ...opts} = {}) {
+    await runSubswap(ffmpeg, ['--work-dir', workDir, ...dubArgs(dub), 'say', text, '--out', out], opts);
+    return out;
+}
+
+const dubArgs = dub => dub ? ['--dub-json', JSON.stringify(dub)] : [];
+
+// cấu hình app (.env) → mục dub của subswap
+export const dubSettings = cfg => ({
+    enabled: !!cfg.dubEnabled,
+    engine: cfg.dubEngine === 'edge' ? 'edge' : 'vieneu',
+    vieneu_voice: cfg.dubVoice || 'Mai Anh',
+    voice: cfg.dubEdgeVoice || 'vi-VN-HoaiMyNeural',
+    speed: Math.min(Math.max(Number(cfg.dubSpeed) || 1, 0.7), 1.5),
+    clarity: ['natural', 'clear', 'very_clear'].includes(cfg.dubClarity) ? cfg.dubClarity : 'clear',
+    bg_volume: Math.min(Math.max(Number(cfg.dubBgVolume) || 0, 0), 100) / 100,
+});
+
+async function runSubswap(ffmpeg, subArgs, {onChild, onProgress, onLog, startMsg} = {}) {
     onProgress?.('Kiểm tra môi trường OCR…');
     const sub = await subEnv(onProgress);
     const args = [sub.script, ...subArgs];
     const cmd = [sub.python, ...args].map(a => /\s/.test(a) ? `"${a}"` : a).join(' ');
-    onProgress?.('Đọc video + khởi tạo OCR (~10–30s, lần đầu tải thêm model ~100 MB)…');
+    onProgress?.(startMsg ?? 'Đọc video + khởi tạo OCR (~10–30s, lần đầu tải thêm model ~100 MB)…');
     const code = await new Promise((resolve, reject) => {
-        const p = spawn(sub.python, args, {windowsHide: true, env: {...process.env, PYTHONIOENCODING: 'utf-8', FFMPEG: ffmpeg}});
+        const p = spawn(sub.python, args, {windowsHide: true, env: {...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', FFMPEG: ffmpeg}});
         onChild?.(p);
         let tail = '';
         const onData = d => {

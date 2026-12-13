@@ -2,6 +2,11 @@
 import json
 import logging
 import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 
 log = logging.getLogger(__name__)
 
@@ -73,11 +78,60 @@ def system_prompt(target_lang):
             "không gộp, không tách, không bỏ dòng, không thêm dòng. Text OCR có thể sai vài chữ — đoán theo ngữ cảnh.")
 
 
+class FatalTranslationError(TranslationError):
+    """Lỗi không nên thử lại (key sai, hết credit, chưa đăng nhập…)."""
+
+
+def claude_cli():
+    """Đường dẫn Claude Code CLI (`claude`) — CLAUDE_BIN ghi đè; None nếu không tìm thấy."""
+    found = os.getenv("CLAUDE_BIN") or shutil.which("claude")
+    if found:
+        return found
+    local = Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude")
+    return str(local) if local.exists() else None
+
+
+def _cli_caller(system, model, exe):
+    """Claude Code CLI đã đăng nhập (`claude` → /login) — dùng gói Claude của máy, không cần API key."""
+    base = [exe, "-p", "--output-format", "json", "--model", model, "--tools", "",
+            "--no-session-persistence", "--setting-sources", "",
+            "--system-prompt", system, "--json-schema", json.dumps(SCHEMA)]
+    env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+
+    def call(payload):
+        try:
+            p = subprocess.run(base, input=payload, capture_output=True, text=True, encoding="utf-8",
+                               timeout=600, env=env, cwd=tempfile.gettempdir(),
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired:
+            raise TranslationError("Claude CLI quá 10 phút không trả lời")
+        try:
+            out = json.loads(p.stdout)
+        except json.JSONDecodeError:
+            msg = (p.stderr or p.stdout).strip()[-500:]
+            if re.search(r"log ?in|auth|credential", msg, re.I):
+                raise FatalTranslationError(f"Claude CLI chưa đăng nhập — mở terminal chạy `claude` rồi /login. ({msg})")
+            raise TranslationError(f"Claude CLI lỗi (exit {p.returncode}): {msg}")
+        if out.get("is_error") or out.get("subtype") != "success":
+            msg = str(out.get("result") or out.get("subtype"))
+            if re.search(r"log ?in|auth|credential|usage limit|limit reached", msg, re.I):
+                raise FatalTranslationError(f"Claude CLI: {msg}")
+            raise TranslationError(f"Claude CLI: {msg}")
+        if out.get("structured_output") is not None:
+            return out["structured_output"]
+        return json.loads(out["result"])
+
+    return call
+
+
 def translate_auto(segments, target_lang="tiếng Việt", batch_size=50, retries=3, progress=None):
-    import anthropic
-    client = anthropic.Anthropic()  # ANTHROPIC_API_KEY từ .env / môi trường
-    model = os.getenv("LLM_MODEL", "claude-opus-5-5")
-    system = system_prompt(target_lang)
+    # Luôn dịch bằng Claude Code CLI đã đăng nhập trên máy — không dùng API key
+    exe = claude_cli()
+    if not exe:
+        raise TranslationError("Không tìm thấy Claude Code CLI (`claude`) — cài Claude Code rồi chạy `claude` → /login")
+    call = _cli_caller(system_prompt(target_lang), os.getenv("LLM_MODEL", "opus"), exe)
+    log.info("Dịch bằng Claude Code CLI: %s", exe)
+
     result = {}
     for start in range(0, len(segments), batch_size):
         batch = segments[start:start + batch_size]
@@ -85,27 +139,13 @@ def translate_auto(segments, target_lang="tiếng Việt", batch_size=50, retrie
         payload = json.dumps([{"index": s["index"], "text": s["text"]} for s in batch], ensure_ascii=False)
         for attempt in range(1, retries + 1):
             try:
-                resp = client.beta.messages.create(
-                    model=model, max_tokens=16000, system=system,
-                    betas=["server-side-fallback-2026-07-01"], fallbacks="default",
-                    output_config={"effort": "low", "format": {"type": "json_schema", "schema": SCHEMA}},
-                    messages=[{"role": "user", "content": payload}],
-                )
-                if resp.stop_reason in ("refusal", "max_tokens"):
-                    raise TranslationError(f"stop_reason={resp.stop_reason}")
-                text = next(b.text for b in resp.content if b.type == "text")
-                got = {it["index"]: it["text"] for it in json.loads(text)["items"]}
+                got = {it["index"]: it["text"] for it in call(payload)["items"]}
                 validate(got, batch)
                 result.update(got)
                 break
-            except anthropic.AuthenticationError:
-                raise TranslationError("Claude API key sai hoặc đã bị thu hồi — kiểm tra lại key ở console.anthropic.com → API Keys")
-            except anthropic.BadRequestError as e:
-                if "credit balance" in str(e):
-                    raise TranslationError("Tài khoản Claude hết credit — nạp tại console.anthropic.com → Plans & Billing")
-                raise TranslationError(f"Claude API từ chối request: {e.message}")
-            except (TranslationError, json.JSONDecodeError, StopIteration, anthropic.APIConnectionError,
-                    anthropic.RateLimitError, anthropic.InternalServerError) as e:
+            except FatalTranslationError:
+                raise
+            except (TranslationError, json.JSONDecodeError, StopIteration, KeyError, TypeError) as e:
                 log.warning("Batch %d-%d lần %d lỗi: %s", min(want), max(want), attempt, e)
                 if attempt == retries:
                     raise TranslationError(f"Dịch batch index {min(want)}-{max(want)} thất bại sau {retries} lần: {e}")

@@ -94,9 +94,32 @@ def test_parse_probe():
         displaymatrix: rotation of -90.00 degrees
   Stream #0:1[0x2](und): Audio: aac (LC), 44100 Hz, stereo, fltp, 128 kb/s
   Stream #0:2[0x3](chi): Subtitle: mov_text (tx3g / 0x67337874), 0 kb/s"""
-    assert parse_probe(out) == {"width": 1080, "height": 1920, "fps": 30.0, "duration": 62.5, "softsub": True}
+    assert parse_probe(out) == {"width": 1080, "height": 1920, "fps": 30.0, "duration": 62.5, "softsub": True, "audio": True}
     out2 = out.replace("        displaymatrix: rotation of -90.00 degrees\n", "").replace("mov_text", "hdmv_pgs_subtitle")
-    assert parse_probe(out2) == {"width": 1920, "height": 1080, "fps": 30.0, "duration": 62.5, "softsub": False}
+    assert parse_probe(out2) == {"width": 1920, "height": 1080, "fps": 30.0, "duration": 62.5, "softsub": False, "audio": True}
+    assert parse_probe(out2.replace("Audio: aac", "Data: bin"))["audio"] is False
+
+
+def test_dub_plan():
+    from dub import plan
+    segs = [{"index": 2, "start": 3, "end": 4}, {"index": 1, "start": 1, "end": 2}, {"index": 3, "start": 0, "end": 20}]
+    # sắp theo thời gian, hạn đọc = mốc câu sau (câu cuối = hết video); dòng hiện 20s (tiêu đề cố định) bị bỏ
+    assert [(s["index"], t0, end) for s, t0, end in plan(segs, 10, 10)] == [(1, 1, 3), (2, 3, 10)]
+    assert len(plan(segs, 10, 0)) == 3
+
+
+def test_dub_settings():
+    from dub import prepare_text, settings, signature
+    # chốt dấu câu, xuống dòng → dấu phẩy, bỏ ký tự trang trí
+    assert prepare_text("Mẹ tôi đến\nnhà tôi chơi") == "Mẹ tôi đến, nhà tôi chơi."
+    assert prepare_text("  #siêu tiện!  ") == "siêu tiện!" and prepare_text(" \n ") == ""
+    dc = {"engine": "vieneu", "vieneu_voice": "Mai Anh", "voice": "vi-VN-HoaiMyNeural", "bg_volume": 0.15, "clarity": "very_clear"}
+    st = settings(dc)
+    assert st["sampling"]["temperature"] < settings(dict(dc, clarity="natural"))["sampling"]["temperature"]
+    assert st["max_speed"] == 1.3 and settings(dict(dc, max_speed=1.6))["max_speed"] == 1.6
+    # đổi giọng / độ rõ → chữ ký khác (phải lồng lại); đổi trường không ảnh hưởng → giữ
+    assert signature(dc) != signature(dict(dc, vieneu_voice="Thiện Minh")) != signature(dict(dc, clarity="clear"))
+    assert signature(dc) == signature(dict(dc, enabled=False))
 
 
 def test_detect_roi():

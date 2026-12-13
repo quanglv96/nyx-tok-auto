@@ -42,6 +42,7 @@ def parse_probe(out):
         "duration": int(d.group(1)) * 3600 + int(d.group(2)) * 60 + float(d.group(3)) if d else 0.0,
         # sub dạng ảnh (PGS/DVD) không ra .srt được → coi như hardsub
         "softsub": any(c in TEXT_SUB_CODECS for c in subs),
+        "audio": bool(re.search(r"Stream #\S+.*?: Audio: ", out)),
     }
 
 

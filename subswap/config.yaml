@@ -41,6 +41,20 @@ render:
   crf: 20
   preset: medium
 
+dub:                      # lồng tiếng Việt sau khi render
+  enabled: true
+  engine: vieneu          # vieneu = VieNeu-TTS chạy local (CPU, lần đầu tải model) | edge = edge-tts (cần mạng)
+                          # vieneu không nạp được (vd Windows Smart App Control chặn DLL) → tự dùng edge
+  vieneu_model: ""        # "" = v3 Turbo (48 kHz) | v3nano (nhanh hơn, kém hơn)
+  vieneu_voice: Mai Anh   # tên giọng preset (sai tên → báo lỗi kèm danh sách giọng hợp lệ); app NTT Auto ghi đè
+  voice: vi-VN-HoaiMyNeural   # giọng edge-tts: nữ | vi-VN-NamMinhNeural = nam
+  speed: 1.0              # tốc độ đọc nền 0.7–1.5 (VieNeu: atempo, edge-tts: rate)
+  clarity: clear          # natural | clear (rõ chữ) | very_clear (tròn vành rõ chữ: đọc chắc, ít tăng tốc)
+  max_speed: null         # trần tăng tốc khi câu dài hơn khoảng trống; null = theo clarity (1.5 / 1.35 / 1.3)
+  bg_volume: 0.15         # âm lượng audio gốc (giọng Trung + nhạc) làm nền; 0 = tắt hẳn
+  voice_volume: 1.0
+  skip_longer_than: 10    # giây; bỏ dòng hiện quá lâu (tiêu đề cố định) khỏi lồng tiếng; 0 = không bỏ
+
 watch:
   stable_seconds: 5
   poll_seconds: 2

@@ -3,7 +3,9 @@
   python main.py extract video.mp4 [--roi x,y,w,h | --roi auto] [--fps 4]
   python main.py translate video.mp4 [--mode auto|manual]
   python main.py render video.mp4 [--no-cover]
-  python main.py run video.mp4 [--captions c.json]  # tất cả các bước, resume chỗ đã xong (không có sub: thoát mã 3)
+  python main.py dub video.mp4            # lồng tiếng Việt (VieNeu-TTS, dự phòng edge-tts) vào output.mp4
+  python main.py say "câu thử" --out a.wav  # nghe thử giọng đọc theo mục dub (ghi đè bằng --dub-json '{...}')
+  python main.py run video.mp4 [--captions c.json] [--no-dub]  # tất cả các bước, resume chỗ đã xong (không có sub: thoát mã 3)
   python main.py cover video.mp4          # chỉ che sub cũ, không chèn sub mới → nosub.mp4 (không có sub: thoát mã 3)
   python main.py watch D:\\crawl\\downloads
   python main.py debug video.mp4 [-n 6]   # ảnh preview ROI + bbox
@@ -75,7 +77,7 @@ class Job:
         self.save()
 
     def reset_from(self, step):
-        order = ["extract", "translate", "render"]
+        order = ["extract", "translate", "render", "dub"]
         self.state["done"] = [s for s in self.state["done"] if order.index(s) < order.index(step)]
         self.save()
 
@@ -217,8 +219,46 @@ def step_render(job, no_cover=False):
     meta = job.state.get("meta") or vid.probe(job.video)
     with tqdm(total=round(meta["duration"], 1), desc="Render", unit="s") as bar:
         out = rendermod.render(job.video, job.dir, segs, trans, meta, rc, bar, softsub=meta["softsub"])
+    job.reset_from("dub")  # output.mp4 vừa render lại với audio gốc → phải lồng tiếng lại
     job.mark("render")
     log.info("[%s] xong → %s", job.video.name, out)
+
+
+# ---------- Bước 6 ----------
+
+def step_dub(job):
+    """Lồng tiếng Việt vào output.mp4 (audio luôn lấy từ video gốc nên chạy lại không bị lồng 2 lần)."""
+    import dub as dubmod
+    dc = job.cfg["dub"]
+    segs = job.segments()
+    trans = tr.parse_pipe_file(job.dir / "translated.txt")
+    out, tmp = job.dir / "output.mp4", job.dir / "dub.part.mp4"
+    src = original_audio(job, out)
+    meta = vid.probe(src) if src.suffix == ".mp4" else dict(vid.probe(out), audio=True)
+    with tqdm(total=0, desc="Lồng tiếng", unit="câu") as bar:
+        track, overflow, used = dubmod.build_track(segs, trans, meta["duration"], job.dir, dc, bar)
+    wav = job.dir / "dub.wav"
+    dubmod.write_wav(track, wav)
+    st = dubmod.settings(dc)
+    dubmod.mux(out, src, wav, tmp, meta["audio"], st["bg_volume"])
+    tmp.replace(out)
+    job.mark("dub", dub_sig=dubmod.signature(dc))
+    if overflow:
+        log.info("[%s] %d câu bắt đầu trễ hơn sub >%ss (câu dịch dài, đã tăng tốc tới trần ×%s) — muốn khớp hơn: tăng tốc độ hoặc chọn độ rõ thấp hơn",
+                 job.video.name, overflow, dubmod.LATE, st["max_speed"])
+    log.info("[%s] lồng tiếng xong (%s, %s) → %s", job.video.name, used, dc.get("clarity"), out)
+
+
+def original_audio(job, out):
+    """Audio gốc để làm nền: video nguồn > orig_audio.m4a đã lưu > output.mp4 (chỉ khi chưa lồng tiếng lần nào).
+    Lưu sẵn orig_audio.m4a để đổi giọng / lồng lại sau này vẫn được dù video nguồn đã bị xóa."""
+    saved = job.dir / "orig_audio.m4a"
+    src = job.video if job.video.exists() else saved if saved.exists() else out
+    if src == out and job.done("dub"):
+        raise SystemExit(f"Video gốc {job.video} đã bị xóa, output.mp4 đã lồng tiếng → chạy lại `render` rồi `dub`")
+    if src != saved and not saved.exists() and vid.probe(src)["audio"]:
+        vid.run([vid.FFMPEG, "-y", "-v", "error", "-i", src, "-vn", "-map", "0:a:0", "-c:a", "copy", saved])
+    return src
 
 
 def step_cover(job, args):
@@ -258,9 +298,30 @@ def run_all(job, args=None):
         step_translate(job, a.get("mode"))
     if not job.done("render"):
         step_render(job, a.get("no_cover"))
+    import dub as dubmod
+    if job.cfg["dub"]["enabled"] and not a.get("no_dub"):
+        # chưa lồng tiếng, hoặc đã đổi giọng / tốc độ / độ rõ chữ từ lần trước → lồng lại
+        if not job.done("dub") or job.state.get("dub_sig") != dubmod.signature(job.cfg["dub"]):
+            step_dub(job)
+    elif job.done("dub"):
+        step_undub(job)
 
 
-# ---------- Bước 6 ----------
+def step_undub(job):
+    """Tắt lồng tiếng sau khi đã lồng → trả output.mp4 về audio gốc (không render lại hình)."""
+    out, tmp = job.dir / "output.mp4", job.dir / "dub.part.mp4"
+    src = job.video if job.video.exists() else job.dir / "orig_audio.m4a"
+    if not src.exists():
+        log.warning("[%s] không còn audio gốc → giữ bản đã lồng tiếng", job.video.name)
+        return
+    vid.run([vid.FFMPEG, "-y", "-v", "error", "-i", out, "-i", src, "-map", "0:v", "-map", "1:a:0?",
+             "-c", "copy", "-movflags", "+faststart", tmp])
+    tmp.replace(out)
+    job.reset_from("dub")
+    log.info("[%s] đã bỏ lồng tiếng → %s", job.video.name, out)
+
+
+# ---------- Watch ----------
 
 def watch(folder, cfg, mode=None):
     wc = cfg["watch"]
@@ -336,8 +397,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=HERE / "config.yaml")
     ap.add_argument("--work-dir", help="ghi đè work_dir trong config")
+    ap.add_argument("--dub-json", help='JSON ghi đè mục dub của config (app NTT Auto truyền cấu hình giọng đọc), vd {"vieneu_voice":"Mai Anh"}')
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("extract", "translate", "render", "run", "cover", "debug"):
+    p = sub.add_parser("say", help="nghe thử 1 câu với cấu hình giọng đọc → .wav")
+    p.add_argument("text")
+    p.add_argument("--out", required=True)
+    for name in ("extract", "translate", "render", "dub", "run", "cover", "debug"):
         p = sub.add_parser(name)
         p.add_argument("video")
         if name in ("extract", "run", "cover"):
@@ -349,6 +414,8 @@ def main(argv=None):
             p.add_argument("--captions", help="captions.json [{start,end,text}] của Douyin: nguồn sub khi không có sub mềm/hardsub")
         if name in ("render", "run"):
             p.add_argument("--no-cover", action="store_true", help="không vẽ ô che sub cũ")
+        if name == "run":
+            p.add_argument("--no-dub", action="store_true", help="không lồng tiếng (bỏ qua dub.enabled)")
         if name == "debug":
             p.add_argument("-n", type=int, default=6)
     p = sub.add_parser("watch")
@@ -357,6 +424,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     cfg = load_config(args.config)
+    if args.dub_json:
+        cfg["dub"].update(json.loads(args.dub_json))
     if args.work_dir:
         cfg["work_dir"] = Path(args.work_dir).resolve()
         cfg["log_file"] = cfg["work_dir"] / "subswap.log"
@@ -370,6 +439,10 @@ def main(argv=None):
     try:
         if args.cmd == "watch":
             return watch(args.folder, cfg, args.mode)
+        if args.cmd == "say":
+            import dub as dubmod
+            log.info("Nghe thử (%s) → %s", dubmod.say(args.text, args.out, cfg["dub"]), args.out)
+            return
         job = Job(args.video, cfg)
         if args.cmd == "extract":
             job.reset_from("extract"); step_extract(job, args.roi, args.fps)
@@ -377,6 +450,8 @@ def main(argv=None):
             job.reset_from("translate"); step_translate(job, args.mode)
         elif args.cmd == "render":
             step_render(job, args.no_cover)
+        elif args.cmd == "dub":
+            step_dub(job)
         elif args.cmd == "run":
             return run_cmd(job, args)
         elif args.cmd == "cover":

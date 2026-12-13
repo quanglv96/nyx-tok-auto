@@ -25,7 +25,7 @@ video ─► [0] ffmpeg -i: softsub? ──có──► trích .srt ────
    **GPU NVIDIA** (tùy chọn): gỡ `paddlepaddle`, cài bản GPU theo hướng dẫn tại paddlepaddle.org.cn (chọn đúng CUDA), ví dụ
    `pip install paddlepaddle-gpu==3.3.1 -i https://www.paddlepaddle.org.cn/packages/stable/cu126/`, rồi đặt `ocr.use_gpu: true` trong `config.yaml`.
 4. Lần chạy đầu PaddleOCR tự tải model (~100 MB) về `%USERPROFILE%\.paddlex\official_models`.
-5. Dịch tự động: `copy .env.example .env` rồi điền `ANTHROPIC_API_KEY`.
+5. Dịch tự động: cài Claude Code, chạy `claude` → `/login` một lần (dịch qua `claude -p`, không cần API key).
 
 ## Dùng
 

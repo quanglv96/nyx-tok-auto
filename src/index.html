@@ -306,9 +306,9 @@
                 <h3>Việt hóa Douyin</h3>
                 <div class="hint" id="douyinWarn" hidden>⚠️ Phiên Douyin hết hạn hoặc bị yêu cầu xác minh — <button id="btnDouyinRelogin">Đăng nhập lại</button></div>
                 <div class="row">
-                    <input id="tDouyinInput" placeholder="Link search / link video Douyin / v.douyin.com hoặc từ khóa (免手洗拖把)">
-                    <input id="tDouyinCount" type="number" min="1" max="20" value="1" style="max-width:90px" title="Số video">
-                    <select id="tDouyinQuality" title="Chất lượng">
+                    <input id="tDouyinInput" style="flex:1 1 auto; min-width:0" placeholder="Link search / link video Douyin / v.douyin.com hoặc từ khóa (免手洗拖把)">
+                    <input id="tDouyinCount" type="number" min="1" max="20" value="1" style="flex:0 0 70px" title="Số video (1–20)">
+                    <select id="tDouyinQuality" style="flex:0 0 90px" title="Chất lượng">
                         <option value="best">best</option>
                         <option value="1080">1080</option>
                         <option value="720" selected>720</option>
@@ -320,6 +320,63 @@
                     <button class="tbtn" data-test="douyin">▶ Test Việt hóa Douyin</button>
                 </div>
                 <div class="hint">Đăng nhập Douyin một lần bằng "Mở Chrome Douyin" (profile riêng). Kết quả: &lt;thư mục dữ liệu&gt;/subswap/douyin_&lt;id&gt;/output.mp4.</div>
+                <h3>🎙️ Giọng lồng tiếng</h3>
+                <label class="check"><input type="checkbox" id="dubEnabled"> Lồng tiếng Việt sau khi in sub</label>
+                <div class="row">
+                    <select id="dubEngine" style="flex:0 0 190px" title="Engine đọc">
+                        <option value="vieneu">VieNeu-TTS (máy, không cần mạng)</option>
+                        <option value="edge">edge-tts (cần mạng)</option>
+                    </select>
+                    <select id="dubVoice" style="flex:1 1 auto; min-width:0" title="Giọng VieNeu">
+                        <optgroup label="⭐ Nổi bật">
+                            <option value="Mai Anh">Mai Anh — Nữ · Bắc · Tin tức (rõ chữ)</option>
+                            <option value="Thùy Dung">Thùy Dung — Nữ · Nam · Tin tức</option>
+                            <option value="Trúc Ly">Trúc Ly — Nữ · Bắc · Tự nhiên</option>
+                            <option value="Ngọc Huyền">Ngọc Huyền — Nữ · Bắc · Tự nhiên</option>
+                            <option value="Ngọc Trân">Ngọc Trân — Nữ · Trung · Tự nhiên</option>
+                            <option value="Thiện Minh">Thiện Minh — Nam · Bắc · Kể chuyện</option>
+                            <option value="Hải Đăng">Hải Đăng — Nam · Bắc · Tự nhiên</option>
+                            <option value="Adam bựa">Adam bựa — Nam · Bắc · Tự nhiên</option>
+                            <option value="Thiền Tâm Đức">Thiền Tâm Đức — Nam · Bắc · Kể chuyện</option>
+                            <option value="Quang Sơn">Quang Sơn — Nam · Trung · Tự nhiên</option>
+                        </optgroup>
+                        <optgroup label="Khác">
+                            <option value="Minh Đức">Minh Đức — Nam · Bắc · Tin tức</option>
+                            <option value="Minh Triết">Minh Triết — Nam · Nam · Tin tức</option>
+                            <option value="Phạm Tuyên">Phạm Tuyên — Nam · Bắc · Tự nhiên</option>
+                            <option value="Xuân Vĩnh">Xuân Vĩnh — Nam · Bắc · Tự nhiên</option>
+                            <option value="Quốc Tuấn">Quốc Tuấn — Nam · Bắc · Tự nhiên</option>
+                            <option value="Adam">Adam — Nam · Nam · Tự nhiên</option>
+                            <option value="Thái Sơn">Thái Sơn — Nam · Nam · Kể chuyện</option>
+                            <option value="Thanh Bình">Thanh Bình — Nam · Bắc · Kể chuyện</option>
+                            <option value="Đức Trí">Đức Trí — Nam · Nam · Đọc truyện</option>
+                            <option value="Đoan Trang">Đoan Trang — Nữ · Bắc · Tự nhiên</option>
+                            <option value="Ngọc Linh">Ngọc Linh — Nữ · Bắc · Kể chuyện</option>
+                            <option value="Thục Đoan">Thục Đoan — Nữ · Nam · Kể chuyện</option>
+                            <option value="Quỳnh Anh">Quỳnh Anh — Nữ · Bắc · Đọc truyện</option>
+                            <option value="Mỹ Duyên">Mỹ Duyên — Nữ · Nam · Đọc truyện</option>
+                            <option value="Kim Thanh">Kim Thanh — Nữ · Nam · Đọc truyện</option>
+                        </optgroup>
+                    </select>
+                    <select id="dubEdgeVoice" style="flex:1 1 auto; min-width:0" title="Giọng edge-tts">
+                        <option value="vi-VN-HoaiMyNeural">Hoài My — Nữ</option>
+                        <option value="vi-VN-NamMinhNeural">Nam Minh — Nam</option>
+                    </select>
+                </div>
+                <div class="row">
+                    <select id="dubClarity" style="flex:0 0 190px" title="Độ rõ chữ">
+                        <option value="natural">Tự nhiên (biểu cảm hơn)</option>
+                        <option value="clear">Rõ chữ</option>
+                        <option value="very_clear">Tròn vành rõ chữ</option>
+                    </select>
+                    <label style="flex:0 0 auto; margin:0; align-self:center">Tốc độ ×<input id="dubSpeed" type="number" min="0.7" max="1.5" step="0.05" style="width:70px"></label>
+                    <label style="flex:0 0 auto; margin:0; align-self:center">Nhạc nền gốc <input id="dubBgVolume" type="number" min="0" max="100" step="5" style="width:65px">%</label>
+                </div>
+                <div class="row">
+                    <input id="dubPreviewText" style="flex:1 1 auto; min-width:0" value="Cây lau nhà tự vắt này siêu tiện, lau sạch mọi vết bẩn chỉ trong một nốt nhạc." title="Câu nghe thử">
+                    <button id="btnDubPreview">🔊 Nghe thử</button>
+                </div>
+                <div class="hint">"Tròn vành rõ chữ": đọc chắc từng chữ, đủ dấu, ít tăng tốc khi câu dài (có thể lấn sang câu sau). Đổi giọng / độ rõ / tốc độ → lần chạy sau tự lồng tiếng lại, không phải OCR/dịch lại.</div>
                 <div class="hint" id="douyinStatus"></div>
                 <div id="douyinResults"></div>
                 <div class="actions"><button id="btnTestStop" class="danger" disabled>■ Dừng test</button></div>

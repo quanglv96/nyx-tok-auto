@@ -143,7 +143,7 @@ export async function ensureSubEnv(onStatus) {
     if (fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === want) {
         // find_spec chỉ dò module, không import → nhanh (import paddleocr mất vài giây)
         const missing = (await run(py, ['-c',
-            'import importlib.util as u; print(" ".join(m for m in ("paddle", "paddleocr", "cv2", "numpy", "PIL", "yaml", "tqdm", "dotenv", "anthropic") if not u.find_spec(m)))'])
+            'import importlib.util as u; print(" ".join(m for m in ("paddle", "paddleocr", "cv2", "numpy", "PIL", "yaml", "tqdm", "dotenv", "anthropic", "edge_tts") if not u.find_spec(m)))'])
             .catch(() => 'python lỗi')).trim();
         if (!missing) return result;
         logWarn(TAG, `Môi trường OCR thiếu thư viện: ${missing} — cài lại`);

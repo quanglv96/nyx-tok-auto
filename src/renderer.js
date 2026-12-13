@@ -1,10 +1,21 @@
 const {ipcRenderer} = require('electron');
 
 const $ = id => document.getElementById(id);
+
+// Bug Electron/Windows: sau alert()/confirm() các ô input không nhận phím nữa → blur/focus lại cửa sổ
+for (const name of ['alert', 'confirm']) {
+    const native = window[name].bind(window);
+    window[name] = msg => {
+        const result = native(msg);
+        ipcRenderer.invoke('refocus');
+        return result;
+    };
+}
 const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnabled', 'caption', 'tiktokEnabled', 'fbEnabled', 'fbHashtags', 'videosPerUrl', 'delayMinutes', 'maxScrolls',
     'chromePath', 'chromeProfileDir', 'telegramToken', 'telegramAdmin', 'scheduleEnabled', 'scheduleTimes', 'humanEnabled', 'humanTiktok', 'humanFacebook', 'humanXhs', 'humanLikeRate', 'humanTimes','humanMinutes', 'autoStart', 'autoRun',
     'tfRandom', 'tfRotate', 'tfColor', 'tfFps', 'tfAudio', 'tfPip', 'reactionPath', 'subCover',
-    'fbCommentEnabled', 'fbProfileUrl', 'fbCommentCount', 'fbCommentTemplate', 'fbCommentMaxScrolls', 'fbCommentTimes'];
+    'fbCommentEnabled', 'fbProfileUrl', 'fbCommentCount', 'fbCommentTemplate', 'fbCommentMaxScrolls', 'fbCommentTimes',
+    'dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume'];
 const STEPS = ['B1 Truy cập nguồn', 'B2 Quét video', 'B3 Lọc video mới', 'B4 Tải video', 'B5 Đăng TikTok', 'B6 Đăng Facebook', 'B7 Thông báo & xoá'];
 const MAX_LOG_LINES = 1500;
 
@@ -47,6 +58,7 @@ async function loadConfig() {
     const cfg = await ipcRenderer.invoke('get-config');
     FIELDS.forEach(f => $(f).type === 'checkbox' ? $(f).checked = !!cfg[f] : $(f).value = cfg[f] ?? '');
     syncPlatforms();
+    syncDub();
     HOUR_GRIDS.forEach(g => g.load(cfg[g.field] ?? ''));
     URL_LISTS.forEach(l => l.load(cfg[l.field] ?? ''));
     $('version').textContent = `v${cfg.version}`;
@@ -332,15 +344,19 @@ async function testDouyin() {
     $('douyinResults').replaceChildren();
     let results;
     try {
+        await ipcRenderer.invoke('save-config', readForm()); // cấu hình giọng lồng tiếng đang chọn
         results = await ipcRenderer.invoke('test-douyin', $('tDouyinInput').value.trim(), $('tDouyinCount').value, $('tDouyinQuality').value);
     } catch (err) {
         const msg = err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
         const expired = msg.startsWith('SESSION_EXPIRED ');
         $('douyinWarn').hidden = !expired;
         const text = msg.replace(/^SESSION_EXPIRED /, '');
+        $('douyinStatus').textContent = `❌ ${text}`;
         addLog({type: 'error', msg: `❌ ${text}`});
         return alert(text);
     }
+    const done = results.filter(r => r.output).length;
+    $('douyinStatus').textContent = `${done ? '✅' : '⚠️'} Đã xong test — ${done}/${results.length} video Việt hóa thành công`;
     $('douyinResults').replaceChildren(...results.map(r => {
         const row = document.createElement('div');
         row.className = 'row';
@@ -357,11 +373,38 @@ async function testDouyin() {
     }));
 }
 $('btnDouyinLogin').onclick = $('btnDouyinRelogin').onclick = () => call('douyin-login');
+
+// ---------- Giọng lồng tiếng: chỉ hiện ô giọng của engine đang chọn, đổi là lưu ----------
+function syncDub() {
+    const vieneu = $('dubEngine').value === 'vieneu';
+    $('dubVoice').hidden = !vieneu;
+    $('dubEdgeVoice').hidden = vieneu;
+}
+for (const id of ['dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume'])
+    $(id).addEventListener('change', () => { syncDub(); call('save-config', readForm()); });
+let previewAudio = null;
+$('btnDubPreview').onclick = async () => {
+    const btn = $('btnDubPreview');
+    btn.disabled = true;
+    btn.textContent = '⏳ Đang tạo giọng…';
+    previewAudio?.pause();
+    try {
+        const file = await call('dub-preview', $('dubPreviewText').value, readForm());
+        if (file) {
+            previewAudio = new Audio(`file:///${file.replace(/\\/g, '/')}`);
+            await previewAudio.play();
+        }
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '🔊 Nghe thử';
+    }
+};
 document.querySelectorAll('[data-test]').forEach(btn => btn.onclick = async () => {
     const all = document.querySelectorAll('.tbtn');
     all.forEach(b => b.disabled = true);
     $('btnTestStop').disabled = false;
     $('testLogs').innerHTML = '';
+    $('testStatus').textContent = $('douyinStatus').textContent = `⏳ Đang chạy: ${btn.textContent.replace(/^▶\s*/, '')}…`;
     testBusy = true;
     try {
         await TESTS[btn.dataset.test]();
@@ -369,9 +412,17 @@ document.querySelectorAll('[data-test]').forEach(btn => btn.onclick = async () =
         testBusy = false;
         all.forEach(b => b.disabled = false);
         $('btnTestStop').disabled = true;
+        $('btnTestStop').textContent = '■ Dừng test';
+        // test-progress còn giữ dòng cuối ("… 100%") → trông như vẫn chạy; douyin tự ghi kết quả ở testDouyin
+        $('testStatus').textContent = '■ Test đã kết thúc';
+        if (btn.dataset.test !== 'douyin') $('douyinStatus').textContent = '';
     }
 });
-$('btnTestStop').onclick = () => call('test-stop');
+$('btnTestStop').onclick = () => {
+    $('btnTestStop').disabled = true;
+    $('btnTestStop').textContent = '⏳ Đang dừng…';
+    call('test-stop');
+};
 
 ipcRenderer.on('test-progress', (_, text) => $('testStatus').textContent = $('douyinStatus').textContent = text);
 

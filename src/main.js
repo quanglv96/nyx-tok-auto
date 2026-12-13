@@ -1,11 +1,13 @@
 import {app, BrowserWindow, ipcMain, dialog, shell, Menu} from 'electron';
 import fs from 'fs';
+import os from 'os';
+import {spawn} from 'child_process';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import {bus, log, logError, logOk, logWarn, setLogDir} from './logger.js';
 import {loadConfig, saveConfig} from './config.js';
 import {ensureEnv} from './ensureEnv.js';
-import {coverSub, vietSub} from './subswap.js';
+import {coverSub, dubSettings, sayPreview, vietSub} from './subswap.js';
 import {parseInput, cachedSearch, fetchDetail, findCaptions, DouyinSessionError} from './crawlers/douyin.js';
 import {douyinHeaders, fetchVideo, verifyDownload} from './douyinFetch.js';
 import crypto from 'crypto';
@@ -30,6 +32,7 @@ let loginCtx = null;
 let envPromise = null;
 let autoStarted = false;
 let testRunning = false; // test tính năng đang chạy — bấm Dừng test thì false
+let testChild = null;    // tiến trình subswap của test Douyin đang chạy — Dừng test thì kill
 
 const send = (channel, data) => win?.webContents.send(channel, data);
 for (const ch of ['log', 'step', 'stats', 'plan']) bus.on(ch, d => send(ch, d));
@@ -88,6 +91,11 @@ function createWindow() {
 // ======================
 // IPC
 // ======================
+ipcMain.handle('refocus', () => {
+    win?.blur();
+    win?.focus();
+});
+
 ipcMain.handle('get-config', () => {
     const cfg = loadConfig();
     return {...cfg, version: VERSION, total: countIds(cfg.dataDir)};
@@ -274,6 +282,14 @@ ipcMain.handle('douyin-login', async () => {
     log('DOUYIN', 'Đã mở Chrome profile Douyin — đăng nhập (quét QR) rồi để cửa sổ mở hoặc đóng');
 });
 
+// Claude Code CLI (`claude`) trong PATH hoặc ~/.local/bin — giống claude_cli() bên subswap/translate.py
+function hasClaudeCli() {
+    if (process.env.CLAUDE_BIN) return fs.existsSync(process.env.CLAUDE_BIN);
+    const exe = process.platform === 'win32' ? 'claude.exe' : 'claude';
+    const dirs = [...(process.env.PATH ?? '').split(path.delimiter), path.join(os.homedir(), '.local', 'bin')];
+    return dirs.some(d => d && fs.existsSync(path.join(d, exe)));
+}
+
 // Tìm/lấy video Douyin → tải → kiểm file → caption Douyin → Việt hóa sub (subswap run --mode auto)
 async function localizeOne(ctx, env, aweme, {quality, headers, dataDir}) {
     const progress = text => send('test-progress', `[${aweme.aweme_id}] ${text}`);
@@ -282,16 +298,21 @@ async function localizeOne(ctx, env, aweme, {quality, headers, dataDir}) {
         {quality, headers, dataDir, onProgress: progress, onLog: line => log('DOUYIN', line)});
     await verifyDownload(env.ffmpeg, file, info.video?.duration ?? info.duration);
     const captions = await findCaptions(info, file, {headers});
+    if (!testRunning) throw new Error('Đã dừng');
     const {output} = await vietSub(env.ffmpeg, file, path.join(dataDir, 'subswap'),
-        {captions, onProgress: progress, onLog: line => log('SUB', line)});
+        {captions, dub: dubSettings(loadConfig()), onProgress: progress, onLog: line => log('SUB', line), onChild: p => testChild = p})
+        .finally(() => testChild = null);
+    if (!testRunning) throw new Error('Đã dừng');
     if (output) logOk('DOUYIN', `${aweme.aweme_id} → ${output}`);
     else logWarn('DOUYIN', `${aweme.aweme_id}: video không có sub — không render`);
     return {awemeId: aweme.aweme_id, desc: aweme.desc ?? '', file, output, error: output ? null : 'Video không có sub'};
 }
 
 ipcMain.handle('test-douyin', (_, input, count, quality) => runTest(`Việt hóa Douyin ${input}`, async ctx => {
-    const env = await checkEnv();
     const {dataDir} = loadConfig();
+    // dịch sub bằng Claude Code CLI trên máy — chặn sớm nếu chưa cài (nếu không sẽ lỗi sau khi đã tải + OCR vài phút/video)
+    if (!hasClaudeCli()) throw new Error('Không tìm thấy Claude Code CLI (`claude`) để dịch sub — cài Claude Code rồi chạy `claude` → /login');
+    const env = await checkEnv();
     try {
         const target = parseInput(input);
         const n = Math.min(Math.max(1, Number(count) || 1), 20);
@@ -307,6 +328,7 @@ ipcMain.handle('test-douyin', (_, input, count, quality) => runTest(`Việt hóa
                 results.push(await localizeOne(ctx, env, aweme, {quality, headers, dataDir}));
             } catch (e) {
                 if (e instanceof DouyinSessionError) throw e;
+                if (!testRunning) throw new Error('Đã dừng'); // subswap bị kill do bấm Dừng test
                 logError('DOUYIN', `${aweme.aweme_id}: ${e.message}`);
                 results.push({awemeId: aweme.aweme_id, desc: aweme.desc ?? '', output: null, error: e.message});
             }
@@ -321,7 +343,32 @@ ipcMain.handle('test-douyin', (_, input, count, quality) => runTest(`Việt hóa
     }
 }, douyinChrome));
 
-ipcMain.handle('test-stop', () => { if (testRunning) log('TEST', '⏹️ Đang dừng test...'); testRunning = false; });
+// Nghe thử giọng lồng tiếng với cấu hình đang chọn trên form (chưa cần Lưu) → đường dẫn .wav để renderer phát
+ipcMain.handle('dub-preview', async (_, text, form) => {
+    const {dataDir} = loadConfig();
+    const env = await checkEnv();
+    const out = path.join(dataDir, 'subswap', 'preview', `preview_${Date.now()}.wav`);
+    fs.rmSync(path.dirname(out), {recursive: true, force: true}); // chỉ giữ bản nghe thử mới nhất
+    const dub = dubSettings({...loadConfig(), ...form});
+    log('DUB', `🔊 Nghe thử: ${dub.engine === 'vieneu' ? dub.vieneu_voice : dub.voice}, tốc độ ×${dub.speed}, ${dub.clarity}`);
+    await sayPreview(env.ffmpeg, String(text || '').trim() || 'Xin chào, đây là giọng đọc thử.', out, path.join(dataDir, 'subswap'), {
+        dub, startMsg: 'Nạp giọng đọc (VieNeu lần đầu tải model, ~30–60s)…',
+        onProgress: t => send('test-progress', `🔊 ${t}`), onLog: line => log('DUB', line),
+    });
+    send('test-progress', '🔊 Đã tạo giọng thử');
+    return out;
+});
+
+// Dừng test: tắt cờ + kill cả cây tiến trình subswap đang chạy (python → ffmpeg / claude), không chờ hết video
+ipcMain.handle('test-stop', () => {
+    if (testRunning) log('TEST', '⏹️ Đang dừng test...');
+    testRunning = false;
+    const p = testChild;
+    if (p?.pid && p.exitCode === null) {
+        if (process.platform === 'win32') spawn('taskkill', ['/pid', String(p.pid), '/T', '/F'], {windowsHide: true});
+        else p.kill('SIGKILL');
+    }
+});
 
 ipcMain.handle('test-telegram', async () => {
     if (!(await sendTelegram(loadConfig(), '🔔 Test thông báo từ NTT Auto'))) throw new Error('Chưa nhập Bot token / Admin');
