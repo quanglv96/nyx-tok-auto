@@ -191,17 +191,18 @@ def ocr_video(job, meta, roi, fps, ec, oc, tag=""):
 
 def step_translate(job, mode=None):
     tc = job.cfg["translate"]
-    mode = mode or tc["mode"]
+    mode = mode or tc.get("mode", "auto")
+    if mode != "auto":  # D-4: giữ tham số cho CLI cũ, mọi mode đều dịch qua server
+        log.warning("[%s] mode '%s' không còn dịch tay → dịch qua server", job.video.name, mode)
     segs = job.segments()
     out = job.dir / "translated.txt"
     if not segs:
         out.write_text("", encoding="utf-8")
-    elif mode == "auto" and not out.exists():
-        with tqdm(total=len(segs), desc="Dịch", unit="dòng") as bar:
-            res = tr.translate_auto(segs, tc["target_lang"], tc["batch_size"], tc["retries"], bar)
-        tr.write_pipe_file(res, out)
     elif not out.exists():
-        raise Waiting(f"Chờ bản dịch: gửi {job.dir / 'to_translate.txt'} đi dịch, trả về {out} (định dạng index|bản dịch)")
+        with tqdm(total=len(segs), desc="Dịch", unit="dòng") as bar:
+            res = tr.translate_auto(segs, tc["target_lang"], tc["batch_size"], tc["retries"], bar,
+                                    tc.get("server_url"), tc.get("timeout", tr.DEFAULT_TIMEOUT))
+        tr.write_pipe_file(res, out)
     tr.validate(tr.parse_pipe_file(out), segs)
     job.mark("translate")
     log.info("[%s] bản dịch hợp lệ (%d dòng)", job.video.name, len(segs))

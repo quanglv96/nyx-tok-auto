@@ -19,11 +19,13 @@ ocr:
   min_duration: 0.3       # giây; đoạn ngắn hơn bị gộp vào đoạn bên cạnh hoặc bỏ
   min_height_ratio: 0.6   # bỏ đoạn có chữ thấp hơn 60% cỡ sub trung vị (watermark/ID); 0 = tắt
 
-translate:
-  mode: manual            # manual | auto
-  batch_size: 50
-  retries: 3
+translate:                # dịch qua API ai-integration-service (Gemini) trong VPN WireGuard
+  mode: auto              # giữ cho lệnh cũ; mọi mode đều dịch qua server
+  batch_size: 50          # dòng/request, tối đa 50
+  retries: 3              # số lần gọi mỗi batch khi lỗi mạng/server (sai khoá, hết quota: dừng ngay)
   target_lang: tiếng Việt
+  server_url: ""          # vd http://<IP WireGuard server>:2060; biến môi trường NTT_TRANSLATE_URL ghi đè
+  timeout: 600            # giây chờ 1 batch; khoá đặt ở biến môi trường NTT_TRANSLATE_KEY (subswap/.env)
 
 render:
   cover: true             # ô che sub cũ, hiện/tắt cùng lúc với từng câu sub

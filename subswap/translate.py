@@ -1,14 +1,20 @@
-"""Bước 3–4: xuất file dịch, đọc/validate bản dịch, dịch tự động bằng Claude."""
+"""Bước 3–4: xuất file dịch, đọc/validate bản dịch, dịch qua API dịch của server (qua VPN)."""
+import http.client
 import json
 import logging
 import os
 import re
-import shutil
-import subprocess
-import tempfile
-from pathlib import Path
+import socket
+import urllib.error
+import urllib.request
 
 log = logging.getLogger(__name__)
+
+API_PATH = "/internal/ai/subtitle-translate"
+MAX_BATCH = 50  # server nhận tối đa 50 dòng/request (BR-5)
+DEFAULT_TIMEOUT = 600  # giây; Gemini có thể xử lý 1 batch vài phút, không dùng timeout mặc định (AC-12)
+KEY_ENV = "NTT_TRANSLATE_KEY"
+URL_ENV = "NTT_TRANSLATE_URL"
 
 
 class TranslationError(ValueError):
@@ -60,86 +66,73 @@ def _short(xs):
     return ", ".join(map(str, xs[:20])) + (" ..." if len(xs) > 20 else "")
 
 
-SCHEMA = {
-    "type": "object",
-    "properties": {"items": {"type": "array", "items": {
-        "type": "object",
-        "properties": {"index": {"type": "integer"}, "text": {"type": "string"}},
-        "required": ["index", "text"], "additionalProperties": False}}},
-    "required": ["items"], "additionalProperties": False,
-}
-
-
-def system_prompt(target_lang):
-    # BR-12: dịch đủ ý, không tóm tắt/rút gọn
-    return (f"Bạn dịch phụ đề video ngắn từ tiếng Trung sang {target_lang}, tự nhiên, dịch sát nghĩa, đủ ý, "
-            "không tóm tắt, không rút gọn, không bỏ chi tiết. "
-            "Mỗi phần tử đầu vào là 1 câu sub độc lập kèm index. Trả về đúng từng index đã nhận, "
-            "không gộp, không tách, không bỏ dòng, không thêm dòng. Text OCR có thể sai vài chữ — đoán theo ngữ cảnh.")
-
-
 class FatalTranslationError(TranslationError):
-    """Lỗi không nên thử lại (key sai, hết credit, chưa đăng nhập…)."""
+    """Lỗi không nên thử lại (thiếu cấu hình, khoá sai, hết quota dịch…)."""
 
 
-def claude_cli():
-    """Đường dẫn Claude Code CLI (`claude`) — CLAUDE_BIN ghi đè; None nếu không tìm thấy."""
-    found = os.getenv("CLAUDE_BIN") or shutil.which("claude")
-    if found:
-        return found
-    local = Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude")
-    return str(local) if local.exists() else None
+def _server_caller(server_url, key, target_lang, timeout=DEFAULT_TIMEOUT):
+    """POST từng batch lên API dịch của server (qua VPN) → {"items": [{index, text}]}.
 
+    400/401/503 → FatalTranslationError (không thử lại); mạng, quá thời gian, 502/5xx khác → TranslationError.
+    Không bao giờ ghi khoá vào log/thông báo lỗi (BR-9)."""
+    if not server_url:
+        raise FatalTranslationError(f"Chưa cấu hình URL server dịch: đặt translate.server_url trong config.yaml "
+                                    f"hoặc biến môi trường {URL_ENV}")
+    if not key:
+        raise FatalTranslationError(f"Thiếu khoá server dịch: đặt biến môi trường {KEY_ENV}")
+    url = server_url.rstrip("/") + API_PATH
+    headers = {"Content-Type": "application/json; charset=utf-8", "X-Internal-Key": key}
 
-def _cli_caller(system, model, exe):
-    """Claude Code CLI đã đăng nhập (`claude` → /login) — dùng gói Claude của máy, không cần API key."""
-    base = [exe, "-p", "--output-format", "json", "--model", model, "--tools", "",
-            "--no-session-persistence", "--setting-sources", "",
-            "--system-prompt", system, "--json-schema", json.dumps(SCHEMA)]
-    env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
-
-    def call(payload):
+    def call(items):
+        body = json.dumps({"targetLang": target_lang, "items": items}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            p = subprocess.run(base, input=payload, capture_output=True, text=True, encoding="utf-8",
-                               timeout=600, env=env, cwd=tempfile.gettempdir(),
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except subprocess.TimeoutExpired:
-            raise TranslationError("Claude CLI quá 10 phút không trả lời")
-        try:
-            out = json.loads(p.stdout)
-        except json.JSONDecodeError:
-            msg = (p.stderr or p.stdout).strip()[-500:]
-            if re.search(r"log ?in|auth|credential", msg, re.I):
-                raise FatalTranslationError(f"Claude CLI chưa đăng nhập — mở terminal chạy `claude` rồi /login. ({msg})")
-            raise TranslationError(f"Claude CLI lỗi (exit {p.returncode}): {msg}")
-        if out.get("is_error") or out.get("subtype") != "success":
-            msg = str(out.get("result") or out.get("subtype"))
-            if re.search(r"log ?in|auth|credential|usage limit|limit reached", msg, re.I):
-                raise FatalTranslationError(f"Claude CLI: {msg}")
-            raise TranslationError(f"Claude CLI: {msg}")
-        if out.get("structured_output") is not None:
-            return out["structured_output"]
-        return json.loads(out["result"])
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = _error_detail(e)
+            if e.code == 401:
+                raise FatalTranslationError(f"Server dịch từ chối khoá (401): kiểm tra biến {KEY_ENV}")
+            if e.code == 503:
+                raise FatalTranslationError(f"Server dịch hết quota dịch (503): {detail}")
+            if e.code == 400:
+                raise FatalTranslationError(f"Server dịch từ chối request (400): {detail}")
+            raise TranslationError(f"Server dịch lỗi HTTP {e.code}: {detail}")
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (TimeoutError, socket.timeout)):
+                raise TranslationError(f"Server dịch quá thời gian {timeout}s không trả lời")
+            raise TranslationError(f"Không gọi được server dịch {url} (VPN đã bật?): {e.reason!r}")
+        except (TimeoutError, socket.timeout):
+            raise TranslationError(f"Server dịch quá thời gian {timeout}s không trả lời")
+        except (OSError, http.client.HTTPException) as e:
+            raise TranslationError(f"Không gọi được server dịch {url}: {e!r}")
 
     return call
 
 
-def translate_auto(segments, target_lang="tiếng Việt", batch_size=50, retries=3, progress=None):
-    # Luôn dịch bằng Claude Code CLI đã đăng nhập trên máy — không dùng API key
-    exe = claude_cli()
-    if not exe:
-        raise TranslationError("Không tìm thấy Claude Code CLI (`claude`) — cài Claude Code rồi chạy `claude` → /login")
-    call = _cli_caller(system_prompt(target_lang), os.getenv("LLM_MODEL", "opus"), exe)
-    log.info("Dịch bằng Claude Code CLI: %s", exe)
+def _error_detail(e):
+    try:
+        return json.loads(e.read().decode("utf-8")).get("message") or e.reason
+    except (OSError, ValueError, AttributeError):
+        return e.reason
+
+
+def translate_auto(segments, target_lang="tiếng Việt", batch_size=50, retries=3, progress=None,
+                   server_url=None, timeout=DEFAULT_TIMEOUT):
+    """Dịch qua API dịch của server (ai-integration-service, Gemini), từng batch ≤ 50 dòng (BR-1)."""
+    server_url = os.getenv(URL_ENV) or server_url
+    call = _server_caller(server_url, os.getenv(KEY_ENV), target_lang, timeout)
+    log.info("Dịch qua server: %s", server_url)
+    batch_size = min(batch_size, MAX_BATCH)
 
     result = {}
     for start in range(0, len(segments), batch_size):
         batch = segments[start:start + batch_size]
         want = {s["index"] for s in batch}
-        payload = json.dumps([{"index": s["index"], "text": s["text"]} for s in batch], ensure_ascii=False)
+        items = [{"index": s["index"], "text": s["text"]} for s in batch]
         for attempt in range(1, retries + 1):
             try:
-                got = {it["index"]: it["text"] for it in call(payload)["items"]}
+                got = {it["index"]: it["text"] for it in call(items)["items"]}
                 validate(got, batch)
                 result.update(got)
                 break
@@ -157,4 +150,6 @@ def translate_auto(segments, target_lang="tiếng Việt", batch_size=50, retrie
 def write_pipe_file(translations, path):
     with open(path, "w", encoding="utf-8") as f:
         for i in sorted(translations):
-            f.write(f"{i}|{translations[i]}\n")
+            # bản dịch có xuống dòng → nối bằng dấu cách, giữ 1 dòng index|bản dịch (TC-20)
+            text = re.sub(r"\s*[\r\n]+\s*", " ", translations[i]).strip()
+            f.write(f"{i}|{text}\n")

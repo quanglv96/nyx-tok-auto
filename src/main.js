@@ -282,14 +282,6 @@ ipcMain.handle('douyin-login', async () => {
     log('DOUYIN', 'Đã mở Chrome profile Douyin — đăng nhập (quét QR) rồi để cửa sổ mở hoặc đóng');
 });
 
-// Claude Code CLI (`claude`) trong PATH hoặc ~/.local/bin — giống claude_cli() bên subswap/translate.py
-function hasClaudeCli() {
-    if (process.env.CLAUDE_BIN) return fs.existsSync(process.env.CLAUDE_BIN);
-    const exe = process.platform === 'win32' ? 'claude.exe' : 'claude';
-    const dirs = [...(process.env.PATH ?? '').split(path.delimiter), path.join(os.homedir(), '.local', 'bin')];
-    return dirs.some(d => d && fs.existsSync(path.join(d, exe)));
-}
-
 // Tìm/lấy video Douyin → tải → kiểm file → caption Douyin → Việt hóa sub (subswap run --mode auto)
 async function localizeOne(ctx, env, aweme, {quality, headers, dataDir}) {
     const progress = text => send('test-progress', `[${aweme.aweme_id}] ${text}`);
@@ -310,8 +302,6 @@ async function localizeOne(ctx, env, aweme, {quality, headers, dataDir}) {
 
 ipcMain.handle('test-douyin', (_, input, count, quality) => runTest(`Việt hóa Douyin ${input}`, async ctx => {
     const {dataDir} = loadConfig();
-    // dịch sub bằng Claude Code CLI trên máy — chặn sớm nếu chưa cài (nếu không sẽ lỗi sau khi đã tải + OCR vài phút/video)
-    if (!hasClaudeCli()) throw new Error('Không tìm thấy Claude Code CLI (`claude`) để dịch sub — cài Claude Code rồi chạy `claude` → /login');
     const env = await checkEnv();
     try {
         const target = parseInput(input);
