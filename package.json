@@ -8,7 +8,7 @@
   "scripts": {
     "start": "electron .",
     "build": "electron-builder",
-    "test": "node --test test/pipeline.test.js test/douyin.test.js"
+    "test": "node --test test/pipeline.test.js test/douyin.test.js test/subswap.test.js"
   },
   "build": {
     "appId": "nyxhub.ntt-auto",

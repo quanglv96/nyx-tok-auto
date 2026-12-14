@@ -291,8 +291,9 @@ async function localizeOne(ctx, env, aweme, {quality, headers, dataDir}) {
     await verifyDownload(env.ffmpeg, file, info.video?.duration ?? info.duration);
     const captions = await findCaptions(info, file, {headers});
     if (!testRunning) throw new Error('Đã dừng');
+    const cfg = loadConfig();
     const {output} = await vietSub(env.ffmpeg, file, path.join(dataDir, 'subswap'),
-        {captions, dub: dubSettings(loadConfig()), onProgress: progress, onLog: line => log('SUB', line), onChild: p => testChild = p})
+        {captions, dub: dubSettings(cfg), translate: cfg, onProgress: progress, onLog: line => log('SUB', line), onChild: p => testChild = p})
         .finally(() => testChild = null);
     if (!testRunning) throw new Error('Đã dừng');
     if (output) logOk('DOUYIN', `${aweme.aweme_id} → ${output}`);

@@ -15,7 +15,8 @@ const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnab
     'chromePath', 'chromeProfileDir', 'telegramToken', 'telegramAdmin', 'scheduleEnabled', 'scheduleTimes', 'humanEnabled', 'humanTiktok', 'humanFacebook', 'humanXhs', 'humanLikeRate', 'humanTimes','humanMinutes', 'autoStart', 'autoRun',
     'tfRandom', 'tfRotate', 'tfColor', 'tfFps', 'tfAudio', 'tfPip', 'reactionPath', 'subCover',
     'fbCommentEnabled', 'fbProfileUrl', 'fbCommentCount', 'fbCommentTemplate', 'fbCommentMaxScrolls', 'fbCommentTimes',
-    'dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume'];
+    'dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume',
+    'translateUrl', 'translateKey'];
 const STEPS = ['B1 Truy cập nguồn', 'B2 Quét video', 'B3 Lọc video mới', 'B4 Tải video', 'B5 Đăng TikTok', 'B6 Đăng Facebook', 'B7 Thông báo & xoá'];
 const MAX_LOG_LINES = 1500;
 

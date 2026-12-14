@@ -57,6 +57,9 @@ const defaults = () => ({
     dubSpeed: 1.0,         // 0.7–1.5
     dubClarity: 'clear',   // natural | clear | very_clear (tròn vành rõ chữ)
     dubBgVolume: 15,       // % âm lượng audio gốc làm nền
+    // Server dịch phụ đề (ai-integration-service); trống = lấy từ biến môi trường / subswap/config.yaml
+    translateUrl: '',
+    translateKey: '',      // X-KEY, gửi ở header X-Internal-Key
     telegramToken: '',
     telegramAdmin: '',     // chat id hoặc username (admin phải /start bot trước)
 });

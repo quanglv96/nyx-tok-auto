@@ -148,6 +148,12 @@
                 <div class="row"><input id="dataDir"><button data-pick="dataDir">…</button></div>
                 <label class="check"><input type="checkbox" id="autoStart"> Khởi động cùng Windows</label>
                 <label class="check"><input type="checkbox" id="autoRun"> Mở app là tự bắt đầu chạy</label>
+                <h3>Server dịch phụ đề (Việt hóa Douyin)</h3>
+                <label>URL server dịch</label>
+                <input id="translateUrl" placeholder="http://10.8.0.1:2060 — trống = lấy từ biến môi trường / config.yaml">
+                <label>X-KEY</label>
+                <input id="translateKey" type="password" autocomplete="off">
+                <div class="hint">Trống = dùng NTT_TRANSLATE_URL / NTT_TRANSLATE_KEY hoặc subswap/config.yaml như cũ.</div>
                 <div class="actions">
                     <button id="btnData">📁 Mở thư mục</button>
                     <button id="btnEnv">🔄 Kiểm tra lại môi trường</button>

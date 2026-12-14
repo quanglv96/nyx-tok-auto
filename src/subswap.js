@@ -20,9 +20,10 @@ export async function coverSub(ffmpeg, input, workDir, opts = {}) {
 // Việt hóa sub: OCR/sub mềm/caption Douyin → dịch (Claude) → che sub cũ + in sub Việt
 // → {output: <workDir>/<tên video>/output.mp4, hoặc null nếu video không có sub, cmd}
 // dub: cấu hình giọng lồng tiếng (dubSettings) → ghi đè mục dub của subswap/config.yaml
-export async function vietSub(ffmpeg, input, workDir, {captions, dub, ...opts} = {}) {
+// translate: cấu hình app → URL/khoá server dịch qua biến môi trường (không qua dòng lệnh để khoá không lộ)
+export async function vietSub(ffmpeg, input, workDir, {captions, dub, translate, ...opts} = {}) {
     const args = ['--work-dir', workDir, ...dubArgs(dub), 'run', input, '--mode', 'auto', ...(captions ? ['--captions', captions] : [])];
-    const {code, cmd} = await runSubswap(ffmpeg, args, opts);
+    const {code, cmd} = await runSubswap(ffmpeg, args, {...opts, env: translateEnv(translate)});
     return {output: code === NO_SUB ? null : path.join(workDir, path.parse(input).name, 'output.mp4'), cmd};
 }
 
@@ -45,14 +46,24 @@ export const dubSettings = cfg => ({
     bg_volume: Math.min(Math.max(Number(cfg.dubBgVolume) || 0, 0), 100) / 100,
 });
 
-async function runSubswap(ffmpeg, subArgs, {onChild, onProgress, onLog, startMsg} = {}) {
+// cấu hình app → biến môi trường subswap đọc; ô trống/khoảng trắng thì không đặt (giữ env/config.yaml cũ)
+export const translateEnv = (cfg = {}) => {
+    const env = {};
+    const url = String(cfg?.translateUrl ?? '').trim();
+    const key = String(cfg?.translateKey ?? '').trim();
+    if (url) env.NTT_TRANSLATE_URL = url;
+    if (key) env.NTT_TRANSLATE_KEY = key;
+    return env;
+};
+
+async function runSubswap(ffmpeg, subArgs, {onChild, onProgress, onLog, startMsg, env} = {}) {
     onProgress?.('Kiểm tra môi trường OCR…');
     const sub = await subEnv(onProgress);
     const args = [sub.script, ...subArgs];
     const cmd = [sub.python, ...args].map(a => /\s/.test(a) ? `"${a}"` : a).join(' ');
     onProgress?.(startMsg ?? 'Đọc video + khởi tạo OCR (~10–30s, lần đầu tải thêm model ~100 MB)…');
     const code = await new Promise((resolve, reject) => {
-        const p = spawn(sub.python, args, {windowsHide: true, env: {...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', FFMPEG: ffmpeg}});
+        const p = spawn(sub.python, args, {windowsHide: true, env: {...process.env, ...env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', FFMPEG: ffmpeg}});
         onChild?.(p);
         let tail = '';
         const onData = d => {
