@@ -205,7 +205,7 @@ test('TC-2 parseBeacons: bỏ nút thiếu name/href, bỏ trùng link', () => {
     assert.deepEqual(parseBeacons(''), []);
 });
 
-test('TC-3/TC-5 needRefresh: <24h false, >24h / không có file / file hỏng true', () => {
+test('TC-3/TC-5 needRefresh: <24h false, >24h / không có file / file hỏng true', async () => {
     const file = path.join(tmpDir(), 'link.update');
     const now = Date.now(), H = 3_600_000;
     assert.equal(needRefresh(file, now), true);
@@ -218,7 +218,7 @@ test('TC-3/TC-5 needRefresh: <24h false, >24h / không có file / file hỏng tr
     assert.equal(needRefresh(file, now), true);
     fs.writeFileSync(file, '{hỏng');
     assert.equal(needRefresh(file, now), true);
-    assert.deepEqual(loadLinks(path.dirname(file)), []);
+    assert.deepEqual(await loadLinks({dataDir: path.dirname(file)}), []);
 });
 
 test('TC-4 refreshLinks: lỗi hoặc 0 link → giữ file cũ; có link → ghi file', async () => {
@@ -235,7 +235,7 @@ test('TC-4 refreshLinks: lỗi hoặc 0 link → giữ file cũ; có link → gh
     assert.equal(fs.readFileSync(file, 'utf8'), old);
     const items = await refreshLinks(ctx(btn('https://s.shopee.vn/x', 'X', 'Tên X')), dir);
     assert.deepEqual(items, [{link: 'https://s.shopee.vn/x', name: 'Tên X'}]);
-    assert.deepEqual(loadLinks(dir), items);
+    assert.deepEqual(await loadLinks({dataDir: dir}), items);
     assert.equal(needRefresh(file), false);
 });
 

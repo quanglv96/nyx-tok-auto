@@ -46,7 +46,65 @@ export function needRefresh(file, now = Date.now()) {
     return !data?.items.length || !(now - Date.parse(data.updatedAt) < DAY_MS);
 }
 
-export const loadLinks = dataDir => readFile(linksFile(dataDir))?.items ?? [];
+const readItems = dataDir => readFile(linksFile(dataDir))?.items ?? [];
+
+// Ghi file tạm rồi đổi tên → tắt giữa chừng không hỏng file cũ
+function writeLinks(dataDir, items) {
+    fs.mkdirSync(dataDir, {recursive: true});
+    const file = linksFile(dataDir);
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify({updatedAt: new Date().toISOString(), items}, null, 2));
+    fs.renameSync(`${file}.tmp`, file);
+    return file;
+}
+
+// affApiUrl là gốc API admin-service gồm tiền tố /api (qua Kong: .../api/admin) → GET /api/tunnel/aff-products
+const ADMIN_PATH = '/tunnel/aff-products';
+const ADMIN_TIMEOUT_MS = 15_000;
+
+// FEAT-019: GET danh sách SP từ admin-service theo loại nội dung + sàn → [{link, name}].
+// Lỗi ném kèm err.code: HTTP_<status>, mã mạng (ECONNREFUSED…), TimeoutError, BAD_BODY.
+export async function fetchAdminLinks(cfg, {timeoutMs = ADMIN_TIMEOUT_MS} = {}) {
+    const params = new URLSearchParams({category: cfg.affCategory || 'meo'});
+    if (cfg.affMarketplace) params.set('marketplace', cfg.affMarketplace);
+    const url = `${String(cfg.affApiUrl).replace(/\/+$/, '')}${ADMIN_PATH}?${params}`;
+    let res;
+    try {
+        res = await fetch(url, {
+            headers: {'X-API-Key': cfg.affApiKey ?? '', Accept: 'application/json'},
+            signal: AbortSignal.timeout(timeoutMs),
+        });
+    } catch (err) {
+        throw Object.assign(new Error(err.message), {code: err.cause?.code ?? err.name});
+    }
+    if (!res.ok) throw Object.assign(new Error(`admin trả HTTP ${res.status}`), {code: `HTTP_${res.status}`});
+    let data;
+    try {
+        data = await res.json();
+    } catch (err) {
+        throw Object.assign(new Error(`body không đọc được: ${err.message}`), {code: err.name === 'TimeoutError' ? err.name : 'BAD_BODY'});
+    }
+    if (!Array.isArray(data)) throw Object.assign(new Error('body không phải danh sách'), {code: 'BAD_BODY'});
+    return data.filter(p => p?.link && p?.name).map(p => ({link: String(p.link), name: String(p.name)}));
+}
+
+// Link cho lượt comment (BR-9). Chưa cấu hình admin → đọc link.update như cũ.
+// Admin trả danh sách (kể cả rỗng, D-4) → ghi đè link.update và dùng luôn; admin lỗi → cảnh báo kèm mã + dùng file cũ.
+export async function loadLinks(cfg, opts) {
+    if (!cfg.affApiUrl) return readItems(cfg.dataDir);
+    let items;
+    try {
+        items = await fetchAdminLinks(cfg, opts);
+    } catch (err) {
+        logWarn(TAG, `Lấy link aff từ admin lỗi [${err.code ?? 'UNKNOWN'}], dùng link.update cũ: ${err.message}`);
+        return readItems(cfg.dataDir);
+    }
+    try {
+        logOk(TAG, `🔗 Lấy ${items.length} link affiliate từ admin → ${writeLinks(cfg.dataDir, items)}`);
+    } catch (err) {
+        logWarn(TAG, `Không ghi được link.update (vẫn dùng link từ admin): ${err.message}`);
+    }
+    return items;
+}
 
 // Crawl Beacons bằng ctx (Playwright BrowserContext) → ghi link.update. Lỗi / 0 link: giữ file cũ, trả null.
 export async function refreshLinks(ctx, dataDir, url = BEACONS_URL) {
@@ -58,10 +116,7 @@ export async function refreshLinks(ctx, dataDir, url = BEACONS_URL) {
         await page.waitForSelector('a .text-sm-normal', {timeout: 30_000}).catch(() => {});
         const items = parseBeacons(await page.content());
         if (!items.length) throw new Error('không tìm thấy link sản phẩm nào');
-        fs.mkdirSync(dataDir, {recursive: true});
-        const file = linksFile(dataDir);
-        fs.writeFileSync(`${file}.tmp`, JSON.stringify({updatedAt: new Date().toISOString(), items}, null, 2));
-        fs.renameSync(`${file}.tmp`, file); // ghi file tạm rồi đổi tên → tắt giữa chừng không hỏng file cũ
+        const file = writeLinks(dataDir, items);
         logOk(TAG, `🔗 Đã cập nhật ${items.length} link affiliate → ${file}`);
         return items;
     } catch (err) {
@@ -74,6 +129,7 @@ export async function refreshLinks(ctx, dataDir, url = BEACONS_URL) {
 
 // Gọi lúc khởi động (chạy nền): Chrome headless riêng, không đụng Chrome profile của pipeline
 export async function refreshOnStartup(cfg) {
+    if (cfg.affApiUrl) return log(TAG, '🔗 Đã cấu hình lấy link từ admin — không crawl Beacons');
     if (!needRefresh(linksFile(cfg.dataDir))) return log(TAG, '🔗 link.update còn mới (<24h) — không crawl lại');
     const executablePath = findChrome(cfg);
     if (!executablePath) return logWarn(TAG, 'Không tìm thấy Chrome — bỏ qua cập nhật link affiliate');

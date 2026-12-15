@@ -40,6 +40,11 @@ const defaults = () => ({
     fbCommentTemplate: '{name} 👉 {link}',
     fbCommentMaxScrolls: 3,
     fbCommentTimes: '10:00-11:00, 19:00-20:00', // tick theo giờ trên UI, mỗi khung 1 lượt
+    // Lấy link aff từ admin-service (FEAT-019); trống = crawl Beacons như cũ
+    affApiUrl: '',          // gốc API admin-service gồm /api, vd https://admin.xvibe.me/api/admin (qua Kong)
+    affApiKey: '',          // X-API-Key (AFF_API_KEY của admin-service)
+    affCategory: 'meo',     // mã loại nội dung
+    affMarketplace: 'SHOPEE', // SHOPEE | TIKTOK_SHOP | trống = mọi sàn
     // Xử lý video bằng ffmpeg — các tuỳ chọn kết hợp tự do (xem src/transform.js)
     tfRandom: true,        // mỗi video random ≥1 hiệu ứng trong các ô đã tick (không tick = tất cả)
     tfRotate: false,

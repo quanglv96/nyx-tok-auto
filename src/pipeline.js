@@ -523,7 +523,7 @@ ID video: ${v.id}`);
         }
         setStep(0, 'wait', '💬 comment link aff');
         try {
-            await commentReels(this.ctx, this.cfg, loadLinks(this.cfg.dataDir), {notify: t => this.#notify(t), isRunning: () => this.running});
+            await commentReels(this.ctx, this.cfg, await loadLinks(this.cfg), {notify: t => this.#notify(t), isRunning: () => this.running});
         } catch (err) {
             if (!this.running) return;
             logError('FBCMT', `Lượt comment link aff lỗi: ${err.message}`);

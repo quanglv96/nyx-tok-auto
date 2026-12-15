@@ -1,0 +1,141 @@
+// FEAT-019: lấy link aff từ admin-service (stub HTTP thật trên cổng ngẫu nhiên)
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'fs';
+import http from 'http';
+import os from 'os';
+import path from 'path';
+import {loadLinks, linksFile, refreshOnStartup} from '../src/affLinks.js';
+import {bus} from '../src/logger.js';
+
+const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ntt-aff-admin-'));
+const OLD = [{link: 'https://s.shopee.vn/old', name: 'Cũ'}];
+const writeOld = dir => fs.writeFileSync(linksFile(dir), JSON.stringify({updatedAt: '2020-01-01T00:00:00.000Z', items: OLD}));
+
+// handler(req, res) → {url, close}; ghi lại request đã nhận
+async function stub(handler) {
+    const requests = [];
+    const sockets = new Set();
+    const server = http.createServer((req, res) => {
+        requests.push({url: req.url, key: req.headers['x-api-key']});
+        handler(req, res);
+    });
+    server.on('connection', s => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const close = () => new Promise(r => { sockets.forEach(s => s.destroy()); server.close(r); });
+    return {url: `http://127.0.0.1:${server.address().port}`, requests, close};
+}
+
+const json = body => (req, res) => { res.writeHead(200, {'Content-Type': 'application/json'}); res.end(JSON.stringify(body)); };
+const cfgFor = (dataDir, url) => ({dataDir, affApiUrl: url, affApiKey: 'k-aff', affCategory: 'meo', affMarketplace: 'SHOPEE'});
+
+function captureWarn() {
+    const lines = [];
+    const on = e => { if (e.type === 'warn') lines.push(e.msg); };
+    bus.on('log', on);
+    return {lines, stop: () => bus.off('log', on)};
+}
+
+test('TC-27 loadLinks: admin trả 2 SP → {link,name}, ghi đè link.update, gửi X-API-Key + filter', async () => {
+    const dir = tmpDir();
+    writeOld(dir);
+    const s = await stub(json([
+        {id: 1, name: 'Pate', link: 'https://s.shopee.vn/a', marketplace: 'SHOPEE', platforms: ['FACEBOOK']},
+        {id: 2, name: 'Cát', link: 'https://s.shopee.vn/b', marketplace: 'SHOPEE', platforms: ['FACEBOOK']},
+    ]));
+    try {
+        const items = await loadLinks(cfgFor(dir, `${s.url}/api/`));
+        const expected = [{link: 'https://s.shopee.vn/a', name: 'Pate'}, {link: 'https://s.shopee.vn/b', name: 'Cát'}];
+        assert.deepEqual(items, expected);
+        assert.deepEqual(JSON.parse(fs.readFileSync(linksFile(dir), 'utf8')).items, expected);
+        assert.equal(s.requests[0].url, '/api/tunnel/aff-products?category=meo&marketplace=SHOPEE');
+        assert.equal(s.requests[0].key, 'k-aff');
+    } finally {
+        await s.close();
+    }
+});
+
+test('TC-28 loadLinks: admin trả 200 rỗng → rỗng, không dùng file cũ (D-4)', async () => {
+    const dir = tmpDir();
+    writeOld(dir);
+    const s = await stub(json([]));
+    try {
+        assert.deepEqual(await loadLinks(cfgFor(dir, s.url)), []);
+    } finally {
+        await s.close();
+    }
+});
+
+test('TC-29 loadLinks: admin 500 / 401 / từ chối kết nối / giữ header quá giờ → link.update cũ, log có mã', async () => {
+    const dir = tmpDir();
+    writeOld(dir);
+    const warn = captureWarn();
+    try {
+        for (const status of [500, 401]) {
+            const s = await stub((req, res) => { res.writeHead(status); res.end(); });
+            assert.deepEqual(await loadLinks(cfgFor(dir, s.url)), OLD);
+            await s.close();
+        }
+        const dead = await stub(() => {});
+        const deadUrl = dead.url;
+        await dead.close();
+        assert.deepEqual(await loadLinks(cfgFor(dir, deadUrl)), OLD);
+        const hang = await stub(() => {}); // không bao giờ gửi header
+        assert.deepEqual(await loadLinks(cfgFor(dir, hang.url), {timeoutMs: 200}), OLD);
+        await hang.close();
+    } finally {
+        warn.stop();
+    }
+    assert.equal(warn.lines.length, 4);
+    assert.match(warn.lines[0], /\[HTTP_500\]/);
+    assert.match(warn.lines[1], /\[HTTP_401\]/);
+    assert.match(warn.lines[2], /\[ECONNREFUSED\]/);
+    assert.match(warn.lines[3], /\[TimeoutError\]/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(linksFile(dir), 'utf8')).items, OLD); // file cũ không bị đổi
+});
+
+test('TC-29 loadLinks: body không phải danh sách → link.update cũ', async () => {
+    const dir = tmpDir();
+    writeOld(dir);
+    const s = await stub(json({code: 'X'}));
+    try {
+        assert.deepEqual(await loadLinks(cfgFor(dir, s.url)), OLD);
+    } finally {
+        await s.close();
+    }
+});
+
+test('TC-30 loadLinks: admin lỗi và chưa có link.update → rỗng, không văng lỗi', async () => {
+    const s = await stub((req, res) => { res.writeHead(503); res.end(); });
+    try {
+        assert.deepEqual(await loadLinks(cfgFor(tmpDir(), s.url)), []);
+    } finally {
+        await s.close();
+    }
+});
+
+test('TC-31 loadLinks: chưa cấu hình admin → đọc link.update, không gọi HTTP', async () => {
+    const dir = tmpDir();
+    writeOld(dir);
+    const s = await stub(json([]));
+    try {
+        assert.deepEqual(await loadLinks({dataDir: dir, affApiUrl: ''}), OLD);
+        assert.equal(s.requests.length, 0);
+    } finally {
+        await s.close();
+    }
+});
+
+test('TC-32 refreshOnStartup: đã cấu hình admin → không crawl Beacons', async () => {
+    // findChrome/needRefresh không được gọi: dataDir không tồn tại cũng không lỗi, không mở Chrome
+    const logs = [];
+    const on = e => logs.push(e.msg);
+    bus.on('log', on);
+    try {
+        await refreshOnStartup({dataDir: path.join(tmpDir(), 'khong-co'), affApiUrl: 'http://127.0.0.1:1'});
+    } finally {
+        bus.off('log', on);
+    }
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /không crawl Beacons/);
+});
