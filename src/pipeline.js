@@ -122,7 +122,19 @@ export function downloadVideo(env, url, dir, filename, {onChild, onProgress, onL
     });
 }
 
+const MUSIC_URL = 'https://www.youtube.com/watch?v=NstTz8iyl-c';
+const MUSIC_FILE = 'bgm_NstTz8iyl-c.mp4';
+
+// Nhạc nền B4: tải 1 lần vào dir rồi dùng lại; lỗi → null (lần sau thử tải lại)
+export async function ensureMusic(env, dir, {download = downloadVideo, onChild, onLog} = {}) {
+    const file = path.join(dir, MUSIC_FILE);
+    if (fs.existsSync(file)) return file;
+    onLog?.(`🎵 Tải nhạc nền: ${MUSIC_URL}`);
+    return await download(env, MUSIC_URL, dir, MUSIC_FILE, {onChild, onLog});
+}
+
 export class Pipeline {
+    io = {transformVideo, ensureMusic}; // thay được trong test
     running = false;
     stats = {found: 0, downloaded: 0, uploaded: 0, failed: 0};
     lastPostAt = 0;
@@ -264,7 +276,7 @@ export class Pipeline {
             this.stats.found++;
             this.ids.add(v.id, crawler.name); // lưu ngay, kể cả khi tải/đăng lỗi
             this.#emitStats();
-            const file = await this.#transform(await this.#download(v), v);
+            const file = await this.transform(await this.#download(v), v);
             if (!file || !await this.#upload(file, v)) continue; // lỗi → lấy video khác
             posted++;
             if (this.running && !this.slots.length) await this.#wait(); // có lịch thì khung giờ quyết định
@@ -300,9 +312,10 @@ export class Pipeline {
         return null;
     }
 
-    // B4b: có sub thì che (subswap), rồi ffmpeg biến đổi video (theo các tuỳ chọn tf*) — lỗi thì bỏ video, không đăng bản gốc
-    async #transform(file, v) {
-        if (!file || (!this.cfg.subCover && !tfEnabled(this.cfg))) return file;
+    // B4b: có sub thì che (subswap), rồi ffmpeg biến đổi video (theo các tuỳ chọn tf*) + chèn nhạc nền — lỗi thì bỏ video,
+    // không đăng bản gốc. Public để test.
+    async transform(file, v) {
+        if (!file) return file;
         const temps = [file]; // file trung gian, xoá hết trừ file trả về
         let cur = file;
         try {
@@ -320,11 +333,19 @@ export class Pipeline {
                     logOk('B4', '⬛ Đã che sub');
                 } else log('B4', 'Không có sub → bỏ qua che sub');
             }
-            if (tfEnabled(this.cfg)) {
-                const opts = randomOpts(this.cfg);
+            setStep(4, 'running', `video ${v.id} — nhạc nền`);
+            const musicPath = await this.io.ensureMusic(this.env, path.join(this.cfg.dataDir, 'music'), {
+                onChild: p => this.child = p,
+                onLog: line => log('B4', line),
+            });
+            if (!this.running) throw new Error('Đã dừng');
+            if (!musicPath) logWarn('B4', '⚠️ Không tải được nhạc nền → video này không chèn nhạc (video sau thử tải lại)');
+            const opts = randomOpts(this.cfg);
+            // Không hiệu ứng và không có nhạc → giữ nguyên file như trước
+            if (tfEnabled(opts) || musicPath) {
                 setStep(4, 'running', `video ${v.id} — xử lý ffmpeg (${tfTag(opts)})`);
                 if (opts !== this.cfg) log('B4', `🎲 Hiệu ứng random: ${tfTag(opts)}`);
-                ({output: cur} = await transformVideo(this.env.ffmpeg, cur, opts, {
+                ({output: cur} = await this.io.transformVideo(this.env.ffmpeg, cur, {...opts, musicPath}, {
                     onChild: p => this.child = p,
                     onProgress: pct => setStep(4, 'running', `video ${v.id} — xử lý ffmpeg ${pct}%`),
                     onLog: msg => log('B4', msg),

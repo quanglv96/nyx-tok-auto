@@ -127,6 +127,143 @@ test('transform: tuỳ chọn kết hợp + zoom che hết viền đen khi xoay'
     assert.equal(tfTag({tfRotate: true, tfAudio: true, tfPip: true}), 'xoay-pitch-pip');
 });
 
+test('nhạc nền: 15% khi có tiếng, trộn không làm nhỏ tiếng gốc (TC-1)', async () => {
+    const {buildArgs} = await import('../src/transform.js');
+    const s = buildArgs({input: 'a.mp4', output: 'o.mp4', main: {audio: true, duration: 60}, opts: {tfColor: true},
+        music: 'm.mp4', rand: () => 0}).join(' ');
+    assert.match(s, /\[0:a\]aresample=44100\[orig\];\[1:a\].*volume=0\.15,/);
+    assert.match(s, /\[orig\]\[bgm\]amix=inputs=2:duration=first:dropout_transition=0:normalize=0\[a\]/);
+    assert.match(s, /-map \[a\] -c:a aac/);
+});
+
+test('nhạc nền: video câm thì nhạc 80% là audio duy nhất; reaction có tiếng thì 15% (TC-2, TC-3)', async () => {
+    const {buildArgs} = await import('../src/transform.js');
+    const a = buildArgs({input: 'a.mp4', output: 'o.mp4', main: {audio: false, duration: 10}, opts: {tfColor: true},
+        music: 'm.mp4', rand: () => 0});
+    const s = a.join(' ');
+    assert.match(s, /;\[1:a\]aresample=44100,atrim=[^;]*volume=0\.8,[^;]*\[a\]/);
+    assert.ok(!s.includes('[orig]') && !a.includes('-an'));
+    assert.match(s, /-map \[a\]/);
+    const p = buildArgs({input: 'a.mp4', output: 'o.mp4', main: {audio: false, duration: 10},
+        pip: {file: 'p.mp4', audio: true}, opts: {tfPip: true}, music: 'm.mp4', rand: () => 0}).join(' ');
+    assert.match(p, /\[2:a\].*volume=0\.15/);
+});
+
+test('nhạc nền: lặp vô hạn, đúng chỉ số input (TC-4)', async () => {
+    const {buildArgs} = await import('../src/transform.js');
+    const a = buildArgs({input: 'a.mp4', output: 'o.mp4', main: {audio: true, duration: 10}, opts: {tfColor: true},
+        music: 'm.mp4', rand: () => 0}).join(' ');
+    assert.match(a, /-i a\.mp4 -stream_loop -1 -i m\.mp4 /);
+    assert.match(a, /\[1:a\]aresample=44100,atrim/);
+    const p = buildArgs({input: 'a.mp4', output: 'o.mp4', main: {audio: true, duration: 10},
+        pip: {file: 'p.mp4', audio: false}, opts: {tfPip: true}, music: 'm.mp4', rand: () => 0}).join(' ');
+    assert.match(p, /-i a\.mp4 -stream_loop -1 -i p\.mp4 -stream_loop -1 -i m\.mp4 /);
+    assert.match(p, /\[2:a\]aresample=44100,atrim/);
+});
+
+test('nhạc nền: đổi tốc độ thì nhạc cắt theo độ dài đầu ra, không qua asetrate (TC-5)', async () => {
+    const {buildArgs} = await import('../src/transform.js');
+    const s = buildArgs({input: 'a.mp4', output: 'o.mp4', main: {audio: true, duration: 60}, opts: {tfAudio: true},
+        music: 'm.mp4', rand: () => 0}).join(' '); // rand=0 → speed 0.98
+    const outDur = (60 / 0.98).toFixed(3);
+    assert.match(s, /\[0:a\]aresample=44100,asetrate=\d+,aresample=44100\[orig\]/);
+    const bgm = /\[1:a\][^;]*\[bgm\]/.exec(s)[0];
+    assert.ok(bgm.includes(`atrim=0:${outDur}`) && !bgm.includes('asetrate'), bgm);
+    assert.match(s, new RegExp(`-t ${outDur} `));
+});
+
+test('nhạc nền: fade 1,5s, video ngắn thì mỗi fade bằng nửa độ dài (TC-6, TC-7)', async () => {
+    const {buildArgs} = await import('../src/transform.js');
+    const g = d => buildArgs({input: 'a.mp4', output: 'o.mp4', main: {audio: true, duration: d}, opts: {tfColor: true},
+        music: 'm.mp4', rand: () => 0}).join(' ');
+    assert.match(g(60), /afade=t=in:d=1\.5,afade=t=out:st=58\.5:d=1\.5\[bgm\]/);
+    assert.match(g(2), /afade=t=in:d=1,afade=t=out:st=1:d=1\[bgm\]/);
+});
+
+test('nhạc nền: không có nhạc thì args như cũ; không hiệu ứng thì copy hình (TC-8, D-2)', async () => {
+    const {buildArgs} = await import('../src/transform.js');
+    const old = buildArgs({input: 'a.mp4', output: 'o.mp4', main: {audio: true, duration: 10}, opts: {tfColor: true},
+        rand: () => 0});
+    assert.deepEqual(buildArgs({input: 'a.mp4', output: 'o.mp4', main: {audio: true, duration: 10}, opts: {tfColor: true},
+        music: null, rand: () => 0}), old);
+    assert.ok(!old.includes('-t') && !old.join(' ').includes('m.mp4'));
+    assert.match(old.join(' '), /-filter_complex \[0:v\]split.*\[a\] -map \[v\] -map \[a\] .*-c:v libx264/);
+    const c = buildArgs({input: 'a.mp4', output: 'o.mp4', main: {audio: true, duration: 10}, opts: {}, music: 'm.mp4'});
+    const s = c.join(' ');
+    assert.ok(!s.includes('split') && !s.includes('libx264'), s);
+    assert.match(s, /-filter_complex \[0:a\]aresample=44100\[orig\];.*\[a\] -map 0:v -map \[a\] .*-c:v copy /);
+});
+
+test('nhạc nền: file không có audio hoặc không tồn tại → bỏ nhạc, log cảnh báo (TC-12)', async () => {
+    const {probeMusic} = await import('../src/transform.js');
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ntt-')), 'm.mp4');
+    fs.writeFileSync(file, '');
+    const logs = [];
+    assert.equal(await probeMusic('ff', file, l => logs.push(l), async () => ({audio: false, duration: 5})), null);
+    assert.equal(await probeMusic('ff', file + '.x', l => logs.push(l), async () => ({audio: true, duration: 5})), null);
+    assert.equal(logs.length, 2);
+    assert.ok(logs.every(l => l.startsWith('⚠️')));
+    assert.equal(await probeMusic('ff', file, null, async () => ({audio: true, duration: 5})), file);
+    assert.equal(await probeMusic('ff', null), null);
+});
+
+test('ensureMusic: có cache thì không tải; chưa có tải đúng 1 lần; lỗi thì lần sau tải lại (TC-9, TC-10)', async () => {
+    const {ensureMusic} = await import('../src/pipeline.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntt-'));
+    const calls = [];
+    let ok = false;
+    const download = async (env, url, d, name) => {
+        calls.push(url);
+        if (!ok) return null;
+        fs.writeFileSync(path.join(d, name), 'x');
+        return path.join(d, name);
+    };
+    assert.equal(await ensureMusic({}, dir, {download}), null);
+    ok = true;
+    const f = await ensureMusic({}, dir, {download});
+    assert.equal(f, path.join(dir, 'bgm_NstTz8iyl-c.mp4'));
+    assert.equal(await ensureMusic({}, dir, {download}), f);
+    assert.deepEqual(calls, Array(2).fill('https://www.youtube.com/watch?v=NstTz8iyl-c'));
+});
+
+test('B4 luôn gọi transformVideo kèm nhạc kể cả không hiệu ứng; không có nhạc và không hiệu ứng thì giữ file (TC-11, TC-10)',
+    async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntt-'));
+        const make = (music, cfg = {}) => {
+            const p = new Pipeline({tiktokEnabled: true, dataDir: dir, ...cfg}, {ffmpeg: 'ff'});
+            Object.assign(p, {running: true, videoDir: dir, subDir: path.join(dir, 'sub')});
+            p.calls = [];
+            p.io = {
+                ensureMusic: async () => music,
+                transformVideo: async (ff, input, opts) => {
+                    p.calls.push(opts);
+                    const output = input.replace(/\.mp4$/, '_tf.mp4');
+                    fs.writeFileSync(output, 'x');
+                    return {output};
+                },
+            };
+            return p;
+        };
+        const input = () => {
+            const f = path.join(dir, 'v1.mp4');
+            fs.writeFileSync(f, 'x');
+            return f;
+        };
+        let p = make('/m.mp4');
+        assert.equal(await p.transform(input(), {id: 'v1'}), path.join(dir, 'v1_tf.mp4'));
+        assert.equal(p.calls.length, 1);
+        assert.equal(p.calls[0].musicPath, '/m.mp4');
+
+        p = make(null);
+        assert.equal(await p.transform(input(), {id: 'v1'}), path.join(dir, 'v1.mp4'));
+        assert.equal(p.calls.length, 0);
+
+        p = make(null, {tfColor: true});
+        await p.transform(input(), {id: 'v1'});
+        assert.equal(p.calls.length, 1);
+        assert.equal(p.calls[0].musicPath, null);
+    });
+
 test('randomOpts: chọn ≥1 hiệu ứng trong các ô đã tick', async () => {
     const {randomOpts, tfTag} = await import('../src/transform.js');
     const off = {tfRotate: false, tfColor: true, tfFps: false, tfAudio: true};

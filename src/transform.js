@@ -41,11 +41,13 @@ export function randomOpts(o, rand = Math.random) {
 export const tfTag = o => [o.tfRotate && 'xoay', o.tfColor && 'mau', o.tfFps && 'fps', o.tfAudio && 'pitch',
     o.tfPip && 'pip'].filter(Boolean).join('-') || 'fit';
 
-// main = {audio, duration}; pip = {file, audio, duration} hoặc null
-export function buildArgs({input, output, main, pip, opts, rand = Math.random}) {
+// main = {audio, duration}; pip = {file, audio, duration} hoặc null; music = đường dẫn nhạc nền hoặc null
+export function buildArgs({input, output, main, pip, opts, music = null, rand = Math.random}) {
     const args = ['-hide_banner', '-nostats', '-progress', 'pipe:1', '-i', input];
-    // reaction ngắn hơn video gốc → lặp lại
+    // reaction / nhạc nền ngắn hơn video gốc → lặp lại
     if (pip) args.push('-stream_loop', '-1', '-i', pip.file);
+    if (music) args.push('-stream_loop', '-1', '-i', music);
+    const fx = tfEnabled(opts); // không hiệu ứng → giữ nguyên luồng hình, chỉ trộn nhạc
 
     // 1. Vừa khung → [base] 1080x1920
     let graph = fitBlur('0:v', 'base');
@@ -78,13 +80,26 @@ export function buildArgs({input, output, main, pip, opts, rand = Math.random}) 
     // 4. Audio: gốc + reaction (nếu có tiếng) trộn chung, rồi đổi pitch
     const chain = 'aresample=44100' + (speed !== 1 ? `,asetrate=${Math.round(44100 * speed)},aresample=44100` : '');
     const ins = [main.audio && '[0:a]', pip?.audio && '[1:a]'].filter(Boolean);
-    const audio = ins.length > 1 ? `${ins.join('')}amix=inputs=${ins.length}:duration=first:dropout_transition=0,${chain}[a]`
-        : ins.length ? `${ins[0]}${chain}[a]` : null;
+    const out = music ? '[orig]' : '[a]';
+    let audio = ins.length > 1 ? `${ins.join('')}amix=inputs=${ins.length}:duration=first:dropout_transition=0,${chain}${out}`
+        : ins.length ? `${ins[0]}${chain}${out}` : null;
 
-    if (pip) args.push('-t', (main.duration / speed).toFixed(3)); // dài đúng bằng video gốc
-    args.push('-filter_complex', audio ? `${graph};${audio}` : graph, '-map', '[v]');
+    // 5. Nhạc nền: trộn sau pitch (không đổi tốc độ), từ giây 0, dài đúng video đầu ra, fade in/out
+    const outDur = main.duration / speed;
+    if (music) {
+        const f = +Math.min(1.5, outDur / 2).toFixed(3);
+        const bgm = `[${pip ? 2 : 1}:a]aresample=44100,atrim=0:${outDur.toFixed(3)},asetpts=PTS-STARTPTS,` +
+            `volume=${ins.length ? 0.15 : 0.8},afade=t=in:d=${f},afade=t=out:st=${+(outDur - f).toFixed(3)}:d=${f}`;
+        audio = audio ? `${audio};${bgm}[bgm];[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]`
+            : `${bgm}[a]`;
+    }
+
+    if (pip || music) args.push('-t', outDur.toFixed(3)); // dài đúng bằng video gốc
+    const filters = [fx && graph, audio].filter(Boolean).join(';');
+    if (filters) args.push('-filter_complex', filters);
+    args.push('-map', fx ? '[v]' : '0:v');
     args.push(...(audio ? ['-map', '[a]', '-c:a', 'aac', '-b:a', '192k', '-ar', '44100'] : ['-an']));
-    args.push('-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p',
+    args.push(...(fx ? ['-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p'] : ['-c:v', 'copy']),
         '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', '-y', output);
     return args;
 }
@@ -124,8 +139,19 @@ export function pickReaction(p, rand = Math.random) {
     return files.length ? path.join(p, files[Math.floor(rand() * files.length)]) : null;
 }
 
+// Nhạc nền dùng được (có file, có track audio) → đường dẫn; không → null + log cảnh báo (video đi tiếp không nhạc)
+export async function probeMusic(ffmpeg, file, onLog, probeFn = probe) {
+    if (!file) return null;
+    const info = fs.existsSync(file) ? await probeFn(ffmpeg, file).catch(() => null) : null;
+    if (info?.audio) return file;
+    onLog?.(`⚠️ Nhạc nền không dùng được (${path.basename(file)}: không có file/audio) → bỏ nhạc`);
+    return null;
+}
+
 export async function transformVideo(ffmpeg, input, opts, {output, onChild, onProgress, onLog} = {}) {
     const main = await probe(ffmpeg, input);
+    const music = await probeMusic(ffmpeg, opts.musicPath, onLog);
+    if (music) onLog?.(`🎵 Nhạc nền: ${path.basename(music)}`);
     let pip = null;
     if (opts.tfPip) {
         const file = pickReaction(opts.reactionPath);
@@ -138,7 +164,7 @@ export async function transformVideo(ffmpeg, input, opts, {output, onChild, onPr
         }
     }
     output ??= input.replace(/\.mp4$/i, '') + '_tf.mp4';
-    const args = buildArgs({input, output, main, pip, opts});
+    const args = buildArgs({input, output, main, pip, opts, music});
     onLog?.(`🎞️ Áp dụng hiệu ứng: ${tfTag(opts)} (${main.duration.toFixed(1)}s)`);
     let mark = 0; // log tiến trình mỗi 25%
     try {
