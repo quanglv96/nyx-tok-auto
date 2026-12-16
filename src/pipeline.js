@@ -13,6 +13,7 @@ import {transformVideo, tfEnabled, tfTag, randomOpts} from './transform.js';
 import {coverSub} from './subswap.js';
 import {commentReels} from './fbComment.js';
 import {loadLinks} from './affLinks.js';
+import {groupRun} from './fbGroupPost.js';
 
 const DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
 const DAY_MS = 86_400_000;
@@ -94,7 +95,7 @@ export function shuffle(arr, rand = Math.random) {
     return a;
 }
 
-const fmtTime = ts => new Date(ts).toLocaleString('vi-VN', {hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit'});
+export const fmtTime = ts => new Date(ts).toLocaleString('vi-VN', {hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit'});
 
 // Gọi downloader.py (yt-dlp + ffmpeg) → đường dẫn .mp4 hoặc null nếu lỗi
 export function downloadVideo(env, url, dir, filename, {onChild, onProgress, onLog} = {}) {
@@ -133,9 +134,13 @@ export async function ensureMusic(env, dir, {download = downloadVideo, onChild, 
     return await download(env, MUSIC_URL, dir, MUSIC_FILE, {onChild, onLog});
 }
 
+// Vòng chờ của pipeline: như cũ, riêng lúc đang đăng group (groupRun.busy) thì chờ tiếp dù đã tới mốc (BR-8)
+export const keepWaiting = (p, end, now = Date.now()) => p.running && (groupRun.busy || (now < end && !p.replanned));
+
 export class Pipeline {
     io = {transformVideo, ensureMusic}; // thay được trong test
     running = false;
+    waiting = false; // đang ngủ trong #waitUntil → lượt đăng group được chạy
     stats = {found: 0, downloaded: 0, uploaded: 0, failed: 0};
     lastPostAt = 0;
     slotOpen = false; // đã tới giờ của khung hiện tại, đang crawl/đăng
@@ -241,6 +246,8 @@ export class Pipeline {
                     if (!this.running) break;
                     this.slotOpen = true;
                 }
+                await this.waitGroup();
+                if (!this.running) break;
                 try {
                     const n = await this.#crawlUrl(url);
                     posted += n;
@@ -494,16 +501,29 @@ ID video: ${v.id}`);
         } while (this.running && this.replanned); // cập nhật lịch chỉ cần tính lại phiên lướt, vẫn chờ đủ
     }
 
+    // BR-8: không lịch / chờ 0 thì không qua #waitSlot, #wait → trước khi crawl vẫn đứng chờ lượt group đang đăng
+    async waitGroup() {
+        await this.#waitUntil(0, '');
+    }
+
+    // waiting = đang ngủ chờ (đăng group FEAT-021 được chen vào); đang đăng group thì chờ tiếp, không lướt/comment
     async #waitUntil(end, label) {
-        while (this.running && Date.now() < end && !this.replanned) {
-            if (this.humanSlot && Date.now() >= this.humanSlot.at) await this.#human(end);
-            if (this.running && this.commentSlot && Date.now() >= this.commentSlot.at) await this.#comment();
-            // Chỉ hiện mục sắp tới gần nhất: phiên lướt (nếu tới trước) hoặc lượt chờ hiện tại
-            const h = this.humanSlot;
-            const [at, text] = h && h.at > Date.now() && h.at < end ? [h.at, `🧍 lướt ${h.site} lúc ${fmtTime(h.at)}`] : [end, label];
-            setStep(0, 'wait', `${text} (còn ${Math.ceil((at - Date.now()) / 60_000)} phút)`);
+        while (keepWaiting(this, end)) {
+            if (groupRun.busy) {
+                setStep(0, 'wait', '👥 Đang đăng group Facebook — chờ xong');
+            } else {
+                this.waiting = false;
+                if (this.humanSlot && Date.now() >= this.humanSlot.at) await this.#human(end);
+                if (this.running && this.commentSlot && Date.now() >= this.commentSlot.at) await this.#comment();
+                // Chỉ hiện mục sắp tới gần nhất: phiên lướt (nếu tới trước) hoặc lượt chờ hiện tại
+                const h = this.humanSlot;
+                const [at, text] = h && h.at > Date.now() && h.at < end ? [h.at, `🧍 lướt ${h.site} lúc ${fmtTime(h.at)}`] : [end, label];
+                setStep(0, 'wait', `${text} (còn ${Math.ceil((at - Date.now()) / 60_000)} phút)`);
+            }
+            this.waiting = true;
             await new Promise(r => setTimeout(r, 1000));
         }
+        this.waiting = false;
     }
 
     #planHuman() {

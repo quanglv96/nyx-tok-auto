@@ -83,6 +83,12 @@
         .compare video { width: 100%; height: 52vh; background: #000; border-radius: 6px; }
         #testCmd { background: #0a0c0f; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: 11px/1.5 Consolas, monospace; white-space: pre-wrap; word-break: break-all; color: #c3c9d3; }
         #testCmd:empty { display: none; }
+        dialog.cfg { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; width: min(860px, 92vw); max-height: 86vh; overflow-y: auto; padding: 0 18px 14px; }
+        dialog.cfg::backdrop { background: rgba(0, 0, 0, .6); }
+        .dlg-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; background: var(--panel); border-bottom: 1px solid var(--line); }
+        .dlg-head h2 { flex: 1; }
+        .feat { overflow-y: auto; }
+        #logs { flex: 0 0 28vh; }
         .logbox .warn { color: var(--warn); } .logbox .error { color: var(--err); } .logbox .ok { color: var(--ok); } .logbox .info { color: #c3c9d3; }
     </style>
 </head>
@@ -92,62 +98,26 @@
     <span class="chip" id="version"></span>
     <button id="btnUpdate" title="Kiểm tra bản mới">🔄 Kiểm tra cập nhật</button>
     <span class="chip" id="envChip">Đang kiểm tra môi trường…</span>
+    <button data-dialog="dlgCommon" title="Thư mục dữ liệu, tự chạy, server dịch, Chrome, Telegram">⚙️ Cấu hình chung</button>
     <span class="chip" id="stateChip">Đang dừng</span>
     <span class="chip" id="updChip" hidden></span>
     <div class="spacer"></div>
-    <button id="btnStart" class="primary">▶ Bắt đầu</button>
-    <button id="btnReplan" title="Lưu cấu hình và lên lại lịch đăng / lướt / comment ngay, không cần dừng">🗓️ Cập nhật lịch</button>
-    <button id="btnStop" class="danger" disabled>■ Dừng</button>
 </header>
-<nav class="top">
-    <button data-view="dashView" class="active">📊 Tiến trình</button>
-    <button data-view="cfgView">⚙️ Cấu hình</button>
-    <button data-view="testView">🧪 Test</button>
+<!-- ================= TAB CHỨC NĂNG (FEAT-021) ================= -->
+<nav class="top" id="featNav">
+    <button data-view="featVideo" class="active">🎬 Đăng video Facebook</button>
+    <button data-view="featTiktok">🎵 Đăng TikTok</button>
+    <button data-view="featGroup">👥 Đăng group Facebook</button>
 </nav>
-<main>
-    <aside>
-        <h2>Lịch đã lên</h2>
-        <div id="plan" class="plan"><span class="hint">Chưa có lịch — bật Lịch đăng / Human action / Comment link aff rồi bấm Bắt đầu.</span></div>
-    </aside>
-    <section>
-        <div class="view" id="dashView">
-        <h2>Tiến trình</h2>
-        <div class="steps" id="steps"></div>
-        <h2>Thống kê</h2>
-        <div class="stats">
-            <div class="stat"><div id="st-total">0</div><span>ID đã crawl (tổng)</span></div>
-            <div class="stat"><div id="st-found">0</div><span>Video mới tìm thấy</span></div>
-            <div class="stat"><div id="st-downloaded">0</div><span>Đã tải</span></div>
-            <div class="stat"><div id="st-uploaded">0</div><span>Đã đăng</span></div>
-            <div class="stat"><div id="st-failed">0</div><span>Lỗi</span></div>
-        </div>
-        <div class="logbar">
-            <h2>Log</h2>
-            <label><input type="checkbox" id="autoScroll" checked style="width:auto"> Tự cuộn</label>
-            <button id="btnClear">Xoá</button>
-        </div>
-        <div id="logs" class="logbox"></div>
-        </div>
-
-        <!-- ================= CẤU HÌNH ================= -->
-        <div class="view" id="cfgView" hidden>
-            <nav class="tabs">
-                <button data-view="cfgGeneral" class="active">Chung</button>
-                <button data-view="cfgCrawl">Nguồn crawl</button>
-                <button data-view="cfgPost">Đăng bài</button>
-                <button data-view="cfgSchedule">Lịch đăng</button>
-                <button data-view="cfgTransform">Xử lý video</button>
-                <button data-view="cfgHuman">Human action</button>
-                <button data-view="cfgComment">Comment link aff</button>
-                <button data-view="cfgChrome">Chrome</button>
-                <button data-view="cfgTelegram">Telegram</button>
-            </nav>
-
+<!-- Cấu hình chung cho mọi tab -->
+<dialog class="cfg" id="dlgCommon">
+    <div class="dlg-head"><h2>⚙️ Cấu hình chung</h2><button data-close>✕ Đóng</button></div>
             <div class="panel" id="cfgGeneral">
                 <label>Thư mục dữ liệu (video, id đã crawl, log, chrome profile)</label>
                 <div class="row"><input id="dataDir"><button data-pick="dataDir">…</button></div>
                 <label class="check"><input type="checkbox" id="autoStart"> Khởi động cùng Windows</label>
-                <label class="check"><input type="checkbox" id="autoRun"> Mở app là tự bắt đầu chạy</label>
+                <label class="check"><input type="checkbox" id="autoRun"> Tự chạy tab Đăng video khi mở app</label>
+                <label class="check"><input type="checkbox" id="fbGroupAutoRun"> Tự chạy tab Đăng group khi mở app</label>
                 <h3>Server dịch phụ đề (Việt hóa Douyin)</h3>
                 <label>URL server dịch</label>
                 <input id="translateUrl" placeholder="http://10.8.0.1:2060 — trống = lấy từ biến môi trường / config.yaml">
@@ -160,7 +130,72 @@
                 </div>
             </div>
 
-            <div class="panel" id="cfgCrawl" hidden>
+            <div class="panel" id="cfgChrome">
+                <h3>Chrome</h3>
+                <label>Đường dẫn chrome.exe (trống = tự tìm)</label>
+                <div class="row"><input id="chromePath"><button data-pick-file="chromePath">…</button></div>
+                <label>Chrome profile luồng video (trống = &lt;thư mục dữ liệu&gt;/chrome-profile)</label>
+                <div class="row"><input id="chromeProfileDir"><button data-pick="chromeProfileDir">…</button></div>
+                <div class="hint">Chrome 136+ chặn tự động hoá trên profile mặc định "User Data" — nên dùng profile riêng và đăng nhập Pinterest / TikTok / Facebook 1 lần bằng nút bên dưới. Đóng mọi cửa sổ Chrome đang dùng profile này trước khi chạy.</div>
+                <div class="actions"><button id="btnChrome">🔐 Mở Chrome đăng nhập</button></div>
+            </div>
+
+            <div class="panel" id="cfgTelegram">
+                <h3>Telegram</h3>
+                <label>Bot token</label>
+                <input id="telegramToken" type="password">
+                <label>Admin (chat id hoặc username)</label>
+                <input id="telegramAdmin">
+                <div class="hint">Dùng username thì admin phải nhắn /start cho bot trước.</div>
+                <div class="actions"><button id="btnTele">🔔 Test Telegram</button></div>
+            </div>
+            <div class="actions"><button id="btnSaveCommon" class="primary">💾 Lưu cấu hình</button></div>
+</dialog>
+<main>
+    <aside>
+        <h2>Lịch đã lên</h2>
+        <div id="plan" class="plan"><span class="hint">Chưa có lịch — bật Lịch đăng / Human action / Comment link aff rồi bấm Bắt đầu.</span></div>
+    </aside>
+    <section>
+        <!-- ================= ĐĂNG VIDEO FACEBOOK (luồng crawl → đăng) ================= -->
+        <div class="view feat" id="featVideo">
+        <div class="actions">
+            <button id="btnStart" class="primary">▶ Bắt đầu</button>
+            <button id="btnStop" class="danger" disabled>■ Dừng</button>
+            <button data-dialog="dlgVideo">⚙️ Cấu hình</button>
+            <button id="btnReplan" title="Lưu cấu hình và lên lại lịch đăng / lướt / comment ngay, không cần dừng">🗓️ Cập nhật lịch</button>
+        </div>
+        <nav class="tabs">
+            <button data-view="dashView" class="active">📊 Tiến trình</button>
+            <button data-view="testView">🧪 Test</button>
+        </nav>
+        <div class="view" id="dashView">
+        <h2>Tiến trình</h2>
+        <div class="steps" id="steps"></div>
+        <h2>Thống kê</h2>
+        <div class="stats">
+            <div class="stat"><div id="st-total">0</div><span>ID đã crawl (tổng)</span></div>
+            <div class="stat"><div id="st-found">0</div><span>Video mới tìm thấy</span></div>
+            <div class="stat"><div id="st-downloaded">0</div><span>Đã tải</span></div>
+            <div class="stat"><div id="st-uploaded">0</div><span>Đã đăng</span></div>
+            <div class="stat"><div id="st-failed">0</div><span>Lỗi</span></div>
+        </div>
+        </div>
+
+        <!-- ================= CẤU HÌNH ================= -->
+        <dialog class="cfg" id="dlgVideo">
+        <div class="dlg-head"><h2>⚙️ Cấu hình đăng video Facebook</h2><button data-close>✕ Đóng</button></div>
+        <div id="cfgView">
+            <nav class="tabs">
+                <button data-view="cfgCrawl" class="active">Nguồn crawl</button>
+                <button data-view="cfgPost">Đăng bài</button>
+                <button data-view="cfgSchedule">Lịch đăng</button>
+                <button data-view="cfgTransform">Xử lý video</button>
+                <button data-view="cfgHuman">Human action</button>
+                <button data-view="cfgComment">Comment link aff</button>
+            </nav>
+
+            <div class="panel" id="cfgCrawl">
                 <h3>Pinterest</h3>
                 <label class="check"><input type="checkbox" id="pinterestEnabled"> Crawl Pinterest</label>
                 <label>URL Pinterest (<span id="pinCount">0</span>) — trang tìm kiếm / board</label>
@@ -249,26 +284,9 @@
                 <div class="hint">Mỗi khung đã tick 1 lượt vào phút ngẫu nhiên. ~70% reel mới (10 reel đầu) / 30% reel cũ, mỗi reel 1 SP chưa từng comment vào reel đó. Link SP cập nhật từ beacons.ai/pinmeow khi mở app (file cũ hơn 24h).</div>
             </div>
 
-            <div class="panel" id="cfgChrome" hidden>
-                <label>Đường dẫn chrome.exe (trống = tự tìm)</label>
-                <div class="row"><input id="chromePath"><button data-pick-file="chromePath">…</button></div>
-                <label>Chrome profile (trống = &lt;thư mục dữ liệu&gt;/chrome-profile)</label>
-                <div class="row"><input id="chromeProfileDir"><button data-pick="chromeProfileDir">…</button></div>
-                <div class="hint">Chrome 136+ chặn tự động hoá trên profile mặc định "User Data" — nên dùng profile riêng và đăng nhập Pinterest / TikTok / Facebook 1 lần bằng nút bên dưới. Đóng mọi cửa sổ Chrome đang dùng profile này trước khi chạy.</div>
-                <div class="actions"><button id="btnChrome">🔐 Mở Chrome đăng nhập</button></div>
-            </div>
-
-            <div class="panel" id="cfgTelegram" hidden>
-                <label>Bot token</label>
-                <input id="telegramToken" type="password">
-                <label>Admin (chat id hoặc username)</label>
-                <input id="telegramAdmin">
-                <div class="hint">Dùng username thì admin phải nhắn /start cho bot trước.</div>
-                <div class="actions"><button id="btnTele">🔔 Test Telegram</button></div>
-            </div>
-
             <div class="actions"><button id="btnSave" class="primary">💾 Lưu cấu hình</button></div>
         </div>
+        </dialog>
 
         <!-- ================= TEST ================= -->
         <div class="view" id="testView" hidden>
@@ -309,6 +327,46 @@
                 <div class="hint">Mở link, lấy tên SP + link → ghi đè &lt;thư mục dữ liệu&gt;/link.update (lỗi / 0 link thì giữ file cũ).</div>
                 <div class="row"><button class="tbtn" data-test="fb-comment">▶ Comment link aff</button></div>
                 <div class="hint">⚠️ Comment thật vào reels theo Cấu hình → Comment link aff (tự Lưu cấu hình trước khi chạy).</div>
+                <div class="actions"><button id="btnTestStop" class="danger" disabled>■ Dừng test</button></div>
+                <div class="hint">Dừng có hiệu lực với crawl / human; đang đăng thì đóng cửa sổ Chrome để huỷ.</div>
+                <div id="testLogs" class="logbox"></div>
+            </div>
+
+            <div class="panel" id="testTf" hidden style="max-width:none">
+                <label>Link pin Pinterest / link video (m3u8, mp4…) hoặc file trên máy</label>
+                <div class="row">
+                    <input id="testSource" placeholder="https://www.pinterest.com/pin/...">
+                    <button data-pick-file="testSource" data-kind="video">📂 File</button>
+                    <button id="btnTest" class="primary">▶ Tải & xử lý</button>
+                    <button class="subbtn" data-sub="cover" title="Che sub tiếng Trung in cứng bằng ô che theo thời gian từng câu, không chèn sub mới">⬛ Che sub</button>
+                </div>
+                <div class="hint">Dùng các tuỳ chọn ở Cấu hình → Xử lý video (không cần Lưu). Link đã tải sẽ dùng lại bản gốc, chỉ xử lý lại. Mỗi lần chạy random góc xoay/màu/FPS/pitch khác nhau; bật 🎲 thì random cả bộ hiệu ứng.</div>
+                <div class="hint" id="testStatus"></div>
+                <div class="compare">
+                    <figure><figcaption>Gốc <small id="testInInfo"></small></figcaption><video id="testIn" controls loop muted></video></figure>
+                    <figure><figcaption>Đã xử lý <small id="testOutInfo"></small></figcaption><video id="testOut" controls loop></video></figure>
+                </div>
+                <div class="actions">
+                    <button id="btnTestPlay">⏯ Phát / dừng cả 2</button>
+                    <button id="btnTestRestart">⏮ Chạy lại từ đầu</button>
+                    <button id="btnTestAudio">🔊 Tiếng: đã xử lý</button>
+                    <button id="btnTestShow" disabled>📁 Mở file đã xử lý</button>
+                    <button id="btnTestCopy" disabled>📋 Copy lệnh</button>
+                </div>
+                <pre id="testCmd"></pre>
+            </div>
+        </div>
+        </div>
+
+        <!-- ================= ĐĂNG TIKTOK (Việt hóa Douyin) ================= -->
+        <div class="view feat" id="featTiktok" hidden>
+            <div class="actions">
+                <button class="tbtn primary" data-test="douyin" title="Việt hóa Douyin">▶ Bắt đầu</button>
+                <button id="btnDouyinStop" class="danger" disabled>■ Dừng</button>
+                <button data-dialog="dlgTiktok">⚙️ Cấu hình</button>
+                <button id="btnDouyinLogin">🌐 Mở Chrome Douyin</button>
+            </div>
+            <div class="panel">
                 <h3>Việt hóa Douyin</h3>
                 <div class="hint" id="douyinWarn" hidden>⚠️ Phiên Douyin hết hạn hoặc bị yêu cầu xác minh — <button id="btnDouyinRelogin">Đăng nhập lại</button></div>
                 <div class="row">
@@ -321,11 +379,12 @@
                         <option value="540">540</option>
                     </select>
                 </div>
-                <div class="row">
-                    <button id="btnDouyinLogin">🌐 Mở Chrome Douyin</button>
-                    <button class="tbtn" data-test="douyin">▶ Test Việt hóa Douyin</button>
-                </div>
-                <div class="hint">Đăng nhập Douyin một lần bằng "Mở Chrome Douyin" (profile riêng). Kết quả: &lt;thư mục dữ liệu&gt;/subswap/douyin_&lt;id&gt;/output.mp4.</div>
+                <div class="hint">Đăng nhập Douyin một lần bằng "Mở Chrome Douyin" (profile riêng). Kết quả: &lt;thư mục dữ liệu&gt;/subswap/douyin_&lt;id&gt;/output.mp4. Giọng lồng tiếng: ⚙️ Cấu hình.</div>
+                <div class="hint" id="douyinStatus"></div>
+                <div id="douyinResults"></div>
+            </div>
+            <dialog class="cfg" id="dlgTiktok">
+                <div class="dlg-head"><h2>⚙️ Cấu hình đăng TikTok</h2><button data-close>✕ Đóng</button></div>
                 <h3>🎙️ Giọng lồng tiếng</h3>
                 <label class="check"><input type="checkbox" id="dubEnabled"> Lồng tiếng Việt sau khi in sub</label>
                 <div class="row">
@@ -383,37 +442,48 @@
                     <button id="btnDubPreview">🔊 Nghe thử</button>
                 </div>
                 <div class="hint">"Tròn vành rõ chữ": đọc chắc từng chữ, đủ dấu, ít tăng tốc khi câu dài (có thể lấn sang câu sau). Đổi giọng / độ rõ / tốc độ → lần chạy sau tự lồng tiếng lại, không phải OCR/dịch lại.</div>
-                <div class="hint" id="douyinStatus"></div>
-                <div id="douyinResults"></div>
-                <div class="actions"><button id="btnTestStop" class="danger" disabled>■ Dừng test</button></div>
-                <div class="hint">Dừng có hiệu lực với crawl / human; đang đăng thì đóng cửa sổ Chrome để huỷ.</div>
-                <div id="testLogs" class="logbox"></div>
-            </div>
-
-            <div class="panel" id="testTf" hidden style="max-width:none">
-                <label>Link pin Pinterest / link video (m3u8, mp4…) hoặc file trên máy</label>
-                <div class="row">
-                    <input id="testSource" placeholder="https://www.pinterest.com/pin/...">
-                    <button data-pick-file="testSource" data-kind="video">📂 File</button>
-                    <button id="btnTest" class="primary">▶ Tải & xử lý</button>
-                    <button class="subbtn" data-sub="cover" title="Che sub tiếng Trung in cứng bằng ô che theo thời gian từng câu, không chèn sub mới">⬛ Che sub</button>
-                </div>
-                <div class="hint">Dùng các tuỳ chọn ở Cấu hình → Xử lý video (không cần Lưu). Link đã tải sẽ dùng lại bản gốc, chỉ xử lý lại. Mỗi lần chạy random góc xoay/màu/FPS/pitch khác nhau; bật 🎲 thì random cả bộ hiệu ứng.</div>
-                <div class="hint" id="testStatus"></div>
-                <div class="compare">
-                    <figure><figcaption>Gốc <small id="testInInfo"></small></figcaption><video id="testIn" controls loop muted></video></figure>
-                    <figure><figcaption>Đã xử lý <small id="testOutInfo"></small></figcaption><video id="testOut" controls loop></video></figure>
-                </div>
-                <div class="actions">
-                    <button id="btnTestPlay">⏯ Phát / dừng cả 2</button>
-                    <button id="btnTestRestart">⏮ Chạy lại từ đầu</button>
-                    <button id="btnTestAudio">🔊 Tiếng: đã xử lý</button>
-                    <button id="btnTestShow" disabled>📁 Mở file đã xử lý</button>
-                    <button id="btnTestCopy" disabled>📋 Copy lệnh</button>
-                </div>
-                <pre id="testCmd"></pre>
-            </div>
+                <div class="actions"><button id="btnTiktokSave" class="primary">💾 Lưu cấu hình</button></div>
+            </dialog>
         </div>
+
+        <!-- ================= ĐĂNG GROUP FACEBOOK ================= -->
+        <div class="view feat" id="featGroup" hidden>
+            <div class="actions">
+                <button id="btnGroupStart" class="primary">▶ Bắt đầu</button>
+                <button id="btnGroupStop" class="danger" disabled>■ Dừng</button>
+                <button data-dialog="dlgGroup">⚙️ Cấu hình</button>
+                <button id="btnGroupTest">🧪 Đăng thử 1 lượt</button>
+                <button id="btnGroupLogin">🔐 Mở Chrome đăng nhập</button>
+                <span class="chip" id="groupChip">Đang dừng</span>
+            </div>
+            <div class="panel">
+                <div class="hint">Chrome profile riêng &lt;thư mục dữ liệu&gt;/fbgroup-profile — đăng nhập Facebook (tài khoản quản trị Page) 1 lần bằng "Mở Chrome đăng nhập". Không chạy cùng lúc luồng video: tới giờ mà luồng video đang crawl/đăng thì chờ nó rảnh. Page, group, bài, khung giờ: ⚙️ Cấu hình.</div>
+            </div>
+            <dialog class="cfg" id="dlgGroup">
+                <div class="dlg-head"><h2>⚙️ Cấu hình đăng group Facebook</h2><button data-close>✕ Đóng</button></div>
+                <label>Link quản trị Page (đăng group với tư cách Page)</label>
+                <input id="fbGroupPageUrl" placeholder="https://www.facebook.com/profile.php?id=...">
+                <label>Danh sách group (mỗi dòng 1 URL — mỗi lượt đăng 10 group đầu, giữa 2 group lướt Facebook theo Human action tab video)</label>
+                <textarea id="fbGroupUrls" placeholder="https://www.facebook.com/groups/..."></textarea>
+                <label>File nội dung bài (.txt)</label>
+                <div class="row"><input id="fbGroupTextFile"><button data-pick-file="fbGroupTextFile" data-kind="text" title="Chọn file">📄</button></div>
+                <label>Thư mục ảnh (đăng mọi ảnh jpg / jpeg / png / webp trong thư mục)</label>
+                <div class="row"><input id="fbGroupImageDir"><button data-pick="fbGroupImageDir" title="Chọn thư mục">📁</button></div>
+                <label>Khung giờ đăng</label>
+                <input id="fbGroupTimes" type="hidden">
+                <div id="groupHourGrid" class="hour-grid"></div>
+                <div class="hour-picked" id="groupHourCount"></div>
+                <div class="hint">Số giờ đã chọn = <b>số lượt / ngày</b>. Mỗi khung đăng 1 lượt vào một phút ngẫu nhiên trong giờ đó, lặp lại hằng ngày. Mỗi lượt đăng cùng 1 bài, báo Telegram số group thành công / lỗi.</div>
+                <div class="actions"><button id="btnGroupSave" class="primary">💾 Lưu cấu hình</button></div>
+            </dialog>
+        </div>
+
+        <div class="logbar">
+            <h2>Log</h2>
+            <label><input type="checkbox" id="autoScroll" checked style="width:auto"> Tự cuộn</label>
+            <button id="btnClear">Xoá</button>
+        </div>
+        <div id="logs" class="logbox"></div>
     </section>
 </main>
 <script src="renderer.js"></script>

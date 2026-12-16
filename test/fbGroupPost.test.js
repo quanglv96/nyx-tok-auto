@@ -1,0 +1,388 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import {register} from 'node:module';
+import {keepWaiting, Pipeline} from '../src/pipeline.js';
+import {groupRun, loadPost, checkGroupConfig, groupGap, runRound, waitTurn, exclusiveRound, testRound, stopTestRound, GroupScheduler} from '../src/fbGroupPost.js';
+
+const PAGE_URL = 'https://www.facebook.com/profile.php?id=1';
+const groupsOf = n => Array.from({length: n}, (_, i) => `https://www.facebook.com/groups/g${i + 1}`);
+
+function postDir({text = 'Xin chào\nBài test', images = ['b.jpg', 'a.png']} = {}) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fbgroup-'));
+    const imgDir = path.join(dir, 'img');
+    fs.mkdirSync(imgDir);
+    for (const name of images) fs.writeFileSync(path.join(imgDir, name), 'x');
+    fs.writeFileSync(path.join(dir, 'post.txt'), text);
+    return {textFile: path.join(dir, 'post.txt'), imageDir: imgDir};
+}
+
+const cfgOf = (n, extra = {}) => {
+    const {textFile, imageDir} = postDir();
+    return {fbGroupUrls: groupsOf(n).join('\n'), fbGroupPageUrl: PAGE_URL, fbGroupTextFile: textFile, fbGroupImageDir: imageDir,
+        fbGroupTimes: '08:00-09:00, 20:00-21:00', ...extra};
+};
+
+// Page Playwright giả: ghi lại URL đã mở; group trong failOn không có ô viết bài; failGoto ném lỗi khi mở URL đó
+function fakePage({failOn = [], failGoto = ''} = {}) {
+    let url = '';
+    const calls = {goto: [], typed: [], files: []};
+    const el = {click: async () => {}, getAttribute: async () => null, setInputFiles: async f => calls.files.push(f)};
+    return {
+        calls,
+        goto: async u => {
+            if (u === failGoto) throw new Error('net::ERR_FAILED');
+            url = u;
+            calls.goto.push(u);
+        },
+        waitForTimeout: async () => {},
+        waitForNavigation: async () => {},
+        $: async sel => (sel.includes('Chuyển ngay') ? null : el),
+        waitForSelector: async sel => (failOn.includes(url) && sel.includes('Bạn viết') ? Promise.reject(new Error('timeout')) : el),
+        keyboard: {type: async t => calls.typed.push(t)},
+    };
+}
+const fakeCtx = page => ({closed: false, pages: () => [page], newPage: async () => page, async close() { this.closed = true; }});
+const groupGotos = page => page.calls.goto.filter(u => u !== PAGE_URL);
+
+test('loadPost: lấy nội dung và đúng các ảnh, bỏ file không phải ảnh (TC-2)', () => {
+    const {textFile, imageDir} = postDir({images: ['2.jpg', '10.webp', 'ghi-chu.txt', '1.PNG']});
+    const post = loadPost(textFile, imageDir);
+    assert.equal(post.content, 'Xin chào\nBài test');
+    assert.deepEqual(post.images.map(f => path.basename(f)), ['1.PNG', '2.jpg', '10.webp']);
+});
+
+test('loadPost: file text rỗng / chỉ khoảng trắng → lỗi nội dung trống (TC-3)', () => {
+    for (const text of ['', '  \n\t ']) {
+        const {textFile, imageDir} = postDir({text});
+        assert.throws(() => loadPost(textFile, imageDir), /Nội dung trống/);
+    }
+    assert.throws(() => loadPost('', postDir().imageDir), /Chưa chọn file/);
+});
+
+test('loadPost: thư mục ảnh không tồn tại hoặc không có ảnh → lỗi (TC-4)', () => {
+    const {textFile} = postDir();
+    assert.throws(() => loadPost(textFile, path.join(os.tmpdir(), 'khong-co-thu-muc-nay-021')), /Không mở được thư mục ảnh/);
+    const empty = postDir({images: ['a.txt']});
+    assert.throws(() => loadPost(empty.textFile, empty.imageDir), /không có ảnh/);
+});
+
+test('checkGroupConfig: thiếu khung giờ / group / link Page → báo đủ mục thiếu (TC-5)', () => {
+    assert.throws(() => checkGroupConfig(cfgOf(2, {fbGroupTimes: ''})), /chưa có khung giờ$/);
+    assert.throws(() => checkGroupConfig(cfgOf(2, {fbGroupUrls: '  '})), /chưa có danh sách group$/);
+    assert.throws(() => checkGroupConfig(cfgOf(2, {fbGroupPageUrl: ''})), /chưa có link quản trị Page$/);
+    assert.throws(() => checkGroupConfig(cfgOf(2, {fbGroupTimes: '', fbGroupUrls: '', fbGroupPageUrl: ''})),
+        /khung giờ, danh sách group, link quản trị Page/);
+    assert.throws(() => checkGroupConfig(cfgOf(2, {fbGroupTextFile: ''})), /Chưa chọn file/);
+    assert.equal(checkGroupConfig(cfgOf(2)).length, 2);
+});
+
+test('runRound: 12 group → chỉ 10 group đầu đúng thứ tự, mỗi group gõ bài và gắn mọi ảnh (TC-6)', async () => {
+    const page = fakePage();
+    const cfg = cfgOf(12);
+    const res = await runRound(fakeCtx(page), cfg, {sleep: async () => {}});
+    assert.deepEqual(groupGotos(page), groupsOf(10));
+    assert.equal(page.calls.goto[0], PAGE_URL); // chuyển Page trước khi đăng
+    assert.equal(page.calls.typed.length, 10);
+    assert.ok(page.calls.files.every(f => f.length === 2));
+    assert.deepEqual(res, {ok: 10, fail: 0});
+});
+
+// Đồng hồ giả: sleep tua giờ; browse ghi phiên lướt rồi (mặc định) lướt đủ tới until
+function fakeClock(page, browseImpl) {
+    const clock = {t: 0, sleeps: [], sessions: []};
+    clock.deps = {
+        now: () => clock.t,
+        sleep: async ms => { clock.sleeps.push(ms); clock.t += ms; },
+        browse: async (ctx, site, until, isRunning, likeRate) => {
+            clock.sessions.push({site, ms: until - clock.t, likeRate, posted: groupGotos(page).length});
+            if (browseImpl) return browseImpl(until);
+            clock.t = until;
+        },
+    };
+    return clock;
+}
+
+test('runRound: 3 group → đúng 2 phiên lướt facebook bằng tab đăng, không lướt sau group cuối (TC-7)', async () => {
+    const page = fakePage();
+    const c = fakeClock(page);
+    const res = await runRound(fakeCtx(page), cfgOf(3, {humanMinutes: '3-12', humanLikeRate: 20}), {...c.deps, rand: () => 0.5});
+    assert.deepEqual(res, {ok: 3, fail: 0});
+    assert.deepEqual(c.sessions.map(s => [s.site, s.posted, s.likeRate, s.ms]),
+        [['facebook', 1, 20, 7.5 * 60_000], ['facebook', 2, 20, 7.5 * 60_000]]);
+    assert.deepEqual(c.sleeps, []); // lướt đủ giờ → không chờ thêm
+});
+
+test('runRound: 1 group → đăng 1 lần, không lướt, không chờ (TC-8)', async () => {
+    const page = fakePage();
+    const c = fakeClock(page);
+    await runRound(fakeCtx(page), cfgOf(1, {humanMinutes: '3-12'}), c.deps);
+    assert.equal(groupGotos(page).length, 1);
+    assert.deepEqual(c.sessions, []);
+    assert.deepEqual(c.sleeps, []);
+});
+
+test('groupGap: "3-12" → phiên lướt trong [3, 12] phút (TC-22)', () => {
+    for (const r of [0, 0.5, 0.9999]) {
+        const gap = groupGap({humanMinutes: '3-12'}, () => r);
+        assert.equal(gap.browse, true);
+        assert.ok(gap.ms >= 3 * 60_000 && gap.ms <= 12 * 60_000, `${gap.ms}`);
+    }
+});
+
+test('groupGap: "5" → phiên đúng 5 phút (TC-23)', () => {
+    for (const r of [0, 0.9999]) assert.deepEqual(groupGap({humanMinutes: '5'}, () => r), {ms: 5 * 60_000, browse: true});
+});
+
+test('runRound: thời lượng lướt trống/sai dạng → không lướt, chờ im 2–5 phút, lượt vẫn chạy tiếp (TC-24)', async () => {
+    for (const humanMinutes of ['', 'abc', '12-3', undefined]) {
+        for (const r of [0, 0.9999]) {
+            const gap = groupGap({humanMinutes}, () => r);
+            assert.equal(gap.browse, false);
+            assert.ok(gap.ms >= 2 * 60_000 && gap.ms <= 5 * 60_000, `${gap.ms}`);
+        }
+        const page = fakePage();
+        const c = fakeClock(page);
+        const res = await runRound(fakeCtx(page), cfgOf(3, {humanMinutes}), {...c.deps, rand: () => 0.5});
+        assert.deepEqual(res, {ok: 3, fail: 0});
+        assert.deepEqual(c.sessions, []);
+        assert.equal(c.sleeps.length, 2);
+        assert.ok(c.sleeps.every(ms => ms >= 2 * 60_000 && ms <= 5 * 60_000), `${c.sleeps}`);
+    }
+});
+
+test('runRound: phiên lướt ném lỗi hoặc về sớm → chờ nốt thời lượng rồi mới đăng group kế, không tính lỗi (TC-25)', async () => {
+    const cfg = cfgOf(2, {humanMinutes: '10'});
+    const page1 = fakePage();
+    const c1 = fakeClock(page1, async () => { throw new Error('newPage lỗi'); });
+    assert.deepEqual(await runRound(fakeCtx(page1), cfg, c1.deps), {ok: 2, fail: 0});
+    assert.deepEqual(c1.sleeps, [10 * 60_000]);
+    const page2 = fakePage();
+    const c2 = fakeClock(page2, async until => { c2.t = until - 4 * 60_000; });
+    assert.deepEqual(await runRound(fakeCtx(page2), cfg, c2.deps), {ok: 2, fail: 0});
+    assert.deepEqual(c2.sleeps, [4 * 60_000]);
+});
+
+test('runRound: Dừng giữa phiên lướt → ngắt ngay, không chờ nốt, không đăng group kế (TC-26)', async () => {
+    const page = fakePage();
+    let running = true;
+    const c = fakeClock(page, async () => { running = false; });
+    await runRound(fakeCtx(page), cfgOf(3, {humanMinutes: '3-12'}), {...c.deps, isRunning: () => running});
+    assert.deepEqual(groupGotos(page), groupsOf(1));
+    assert.equal(c.sessions.length, 1);
+    assert.deepEqual(c.sleeps, []);
+});
+
+test('runRound: group 2 lỗi → group 3 vẫn đăng, Telegram "2 thành công, 1 lỗi" (TC-9)', async () => {
+    const page = fakePage({failOn: [groupsOf(3)[1]]});
+    const msgs = [];
+    const res = await runRound(fakeCtx(page), cfgOf(3), {sleep: async () => {}, notify: async t => msgs.push(t)});
+    assert.deepEqual(groupGotos(page), groupsOf(3));
+    assert.equal(page.calls.typed.length, 2);
+    assert.deepEqual(res, {ok: 2, fail: 1});
+    assert.equal(msgs.length, 1);
+    assert.match(msgs[0], /2 thành công, 1 lỗi/);
+    assert.match(msgs[0], /g2: Không thấy ô viết bài/);
+});
+
+test('runRound: chuyển Page lỗi hoặc thiếu link → không đăng group nào, Telegram báo bỏ lượt (TC-10)', async () => {
+    for (const [cfg, page] of [[cfgOf(3), fakePage({failGoto: PAGE_URL})], [cfgOf(3, {fbGroupPageUrl: ''}), fakePage()]]) {
+        const msgs = [];
+        const res = await runRound(fakeCtx(page), cfg, {sleep: async () => {}, notify: async t => msgs.push(t)});
+        assert.deepEqual(groupGotos(page), []);
+        assert.ok(res.skipped);
+        assert.match(msgs[0], /bỏ lượt/);
+    }
+});
+
+test('runRound: Dừng sau group 1 → không mở group 2 (TC-16)', async () => {
+    const page = fakePage();
+    let running = true;
+    await runRound(fakeCtx(page), cfgOf(3), {isRunning: () => running, sleep: async () => { running = false; }});
+    assert.deepEqual(groupGotos(page), groupsOf(1));
+});
+
+test('GroupScheduler: mở app sau khung 1 → chỉ hẹn khung 2, giờ hẹn nằm trong khung (TC-11, TC-12)', () => {
+    const at = (h, m) => new Date(2026, 11, 16, h, m).getTime();
+    const late = new GroupScheduler(cfgOf(2), {now: () => at(10, 0), rand: () => 0.5});
+    assert.deepEqual(late.nextPlan().map(s => s.start), [at(20, 0)]);
+    for (const r of [0, 0.5, 0.9999]) {
+        const plan = new GroupScheduler(cfgOf(2), {now: () => at(7, 0), rand: () => r}).nextPlan();
+        assert.equal(plan.length, 2);
+        assert.ok(plan.every(s => s.at >= s.start && s.at <= s.end));
+    }
+});
+
+test('GroupScheduler: cấu hình thiếu → không tạo được lịch (AC-5)', () => {
+    assert.throws(() => new GroupScheduler(cfgOf(2, {fbGroupUrls: ''})), /danh sách group/);
+});
+
+test('GroupScheduler: Dừng lúc đang chờ lượt → thoát ngay, không chạy lượt nào (AC-10)', async () => {
+    let opened = 0;
+    const s = new GroupScheduler(cfgOf(2, {fbGroupTimes: '23:59'}), {now: () => new Date(2026, 11, 16, 0, 0).getTime(),
+        openCtx: async () => { opened++; return fakeCtx(fakePage()); }});
+    const done = s.start();
+    await new Promise(r => setTimeout(r, 20));
+    s.stop();
+    await done;
+    assert.equal(s.running, false);
+    assert.equal(opened, 0);
+});
+
+test('waitTurn: luồng video đang làm việc → chưa chạy; về trạng thái chờ → giữ cờ bận (TC-13)', async () => {
+    groupRun.busy = false;
+    const pipeline = {running: true, waiting: false};
+    let ticks = 0;
+    const ok = await waitTurn(() => pipeline, {sleep: async () => { ticks++; if (ticks === 3) pipeline.waiting = true; }});
+    assert.equal(ok, true);
+    assert.equal(ticks, 3);
+    assert.equal(groupRun.busy, true);
+    groupRun.busy = false;
+    // luồng video không chạy → chạy ngay; đã dừng lịch → không giữ cờ
+    assert.equal(await waitTurn(() => null), true);
+    groupRun.busy = false;
+    assert.equal(await waitTurn(() => ({running: true}), {isRunning: () => false}), false);
+    assert.equal(groupRun.busy, false);
+});
+
+test('keepWaiting: đang đăng group thì luồng video chờ tiếp dù tới giờ; không đăng group thì như cũ (TC-14, TC-15)', () => {
+    const p = {running: true, replanned: false};
+    groupRun.busy = true;
+    assert.equal(keepWaiting(p, 1000, 5000), true);
+    assert.equal(keepWaiting({...p, running: false}, 1000, 5000), false);
+    groupRun.busy = false;
+    assert.equal(keepWaiting(p, 1000, 5000), false);
+    assert.equal(keepWaiting(p, 9000, 5000), true);
+    assert.equal(keepWaiting({...p, replanned: true}, 9000, 5000), false);
+});
+
+test('Pipeline.waitGroup: không lịch, đang đăng group → chưa crawl tới khi nhả cờ, lúc chờ waiting=true (TC-18)', async () => {
+    const p = new Pipeline({tiktokEnabled: true, delayMinutes: 0}, {});
+    assert.equal(p.slots.length, 0);
+    p.running = true;
+    groupRun.busy = true;
+    let passed = false;
+    const gate = p.waitGroup().then(() => { passed = true; });
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(passed, false);
+    assert.equal(p.waiting, true);
+    groupRun.busy = false;
+    await gate;
+    assert.equal(p.waiting, false);
+    // không đăng group → qua ngay như cũ
+    const t = Date.now();
+    await p.waitGroup();
+    assert.ok(Date.now() - t < 100);
+});
+
+// config.js import electron: thay bằng stub có app.getPath trỏ vào thư mục tạm
+const electronStub = 'export const app = {getPath: n => globalThis.__electronPaths[n]};';
+const hooks = `export async function resolve(s, c, next) {
+    return s === 'electron' ? {shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(${JSON.stringify(electronStub)})} : next(s, c);
+}`;
+
+test('loadConfig: .env cũ chưa có khoá group → khoá group mặc định rỗng, khoá cũ giữ; lưu thêm 5 khoá (TC-1)', async () => {
+    register('data:text/javascript,' + encodeURIComponent(hooks));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fbgroup-cfg-'));
+    globalThis.__electronPaths = {userData: path.join(tmp, 'user'), documents: tmp};
+    fs.mkdirSync(path.join(tmp, 'user'));
+    const dataDir = path.join(tmp, 'NTT Auto');
+    fs.mkdirSync(dataDir);
+    fs.writeFileSync(path.join(dataDir, '.env'), 'TELEGRAM_ADMIN="admin1"\nDELAY_MINUTES=7\n');
+    const {loadConfig, saveConfig} = await import('../src/config.js');
+    const cfg = loadConfig();
+    assert.equal(cfg.telegramAdmin, 'admin1');
+    assert.equal(cfg.delayMinutes, 7);
+    for (const k of ['fbGroupTimes', 'fbGroupUrls', 'fbGroupPageUrl', 'fbGroupTextFile', 'fbGroupImageDir']) assert.equal(cfg[k], '', k);
+    saveConfig({fbGroupUrls: groupsOf(2).join('\n')});
+    const env = fs.readFileSync(path.join(dataDir, '.env'), 'utf8');
+    assert.match(env, /^TELEGRAM_ADMIN="admin1"$/m);
+    for (const k of ['FB_GROUP_TIMES', 'FB_GROUP_URLS', 'FB_GROUP_PAGE_URL', 'FB_GROUP_TEXT_FILE', 'FB_GROUP_IMAGE_DIR']) assert.match(env, new RegExp(`^${k}=`, 'm'));
+    assert.equal(loadConfig().fbGroupUrls, groupsOf(2).join('\n'));
+});
+
+test('autoRunTabs: chỉ tab được bật tự chạy, thứ tự video → group (TC-27, TC-28)', async () => {
+    register('data:text/javascript,' + encodeURIComponent(hooks));
+    const {autoRunTabs} = await import('../src/config.js');
+    assert.deepEqual(autoRunTabs({autoRun: false, fbGroupAutoRun: true}), ['fbgroup']);
+    assert.deepEqual(autoRunTabs({autoRun: true, fbGroupAutoRun: true}), ['video', 'fbgroup']);
+    assert.deepEqual(autoRunTabs({autoRun: false, fbGroupAutoRun: false}), []);
+});
+
+test('autoRunTabs: .env cũ có AUTO_RUN=true, chưa có khoá mới → chỉ tab video như trước (TC-29)', async () => {
+    register('data:text/javascript,' + encodeURIComponent(hooks));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fbgroup-auto-'));
+    globalThis.__electronPaths = {userData: path.join(tmp, 'user'), documents: tmp};
+    fs.mkdirSync(path.join(tmp, 'user'));
+    fs.mkdirSync(path.join(tmp, 'NTT Auto'));
+    fs.writeFileSync(path.join(tmp, 'NTT Auto', '.env'), 'AUTO_RUN=true\n');
+    const {loadConfig, autoRunTabs} = await import('../src/config.js');
+    const cfg = loadConfig();
+    assert.equal(cfg.fbGroupAutoRun, false);
+    assert.deepEqual(autoRunTabs(cfg), ['video']);
+});
+
+test('exclusiveRound: xong lượt (kể cả lỗi mở Chrome) thì nhả cờ và đóng Chrome group', async () => {
+    groupRun.busy = false;
+    const ctx = fakeCtx(fakePage());
+    const res = await exclusiveRound(cfgOf(1), {openCtx: async () => ctx, sleep: async () => {}});
+    assert.deepEqual(res, {ok: 1, fail: 0});
+    assert.equal(ctx.closed, true);
+    assert.equal(groupRun.busy, false);
+    const msgs = [];
+    assert.equal(await exclusiveRound(cfgOf(1), {openCtx: async () => { throw new Error('Chrome lỗi'); }, notify: async t => msgs.push(t)}), null);
+    assert.equal(groupRun.busy, false);
+    assert.match(msgs[0], /Chrome lỗi/);
+});
+
+test('testRound: đang có lượt chạy → báo đang chạy, không chạy chồng (TC-17)', async () => {
+    let opened = 0;
+    const deps = {openCtx: async () => { opened++; return fakeCtx(fakePage()); }, sleep: async () => {}};
+    groupRun.busy = true;
+    await assert.rejects(testRound(cfgOf(1), deps), /Đang có lượt đăng group chạy/);
+    assert.equal(opened, 0);
+    groupRun.busy = false;
+    assert.deepEqual(await testRound(cfgOf(1), deps), {ok: 1, fail: 0});
+    assert.equal(groupRun.testing, false);
+});
+
+test('testRound: group 1 lỗi, Dừng lúc nghỉ trước group 2 → thoát trong ~1 giây, không đăng group 2 (TC-32)', async () => {
+    groupRun.busy = groupRun.testing = false;
+    assert.equal(stopTestRound(), false); // không có lượt thử
+    const page = fakePage({failOn: [groupsOf(3)[0]]});
+    const t = Date.now();
+    const done = testRound(cfgOf(3, {humanMinutes: ''}), {openCtx: async () => fakeCtx(page)}); // nghỉ thật 2–5 phút
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(stopTestRound(), true);
+    assert.deepEqual(await done, {ok: 0, fail: 1});
+    assert.ok(Date.now() - t < 1500, `${Date.now() - t}ms`);
+    assert.deepEqual(groupGotos(page), groupsOf(1));
+    assert.equal(groupRun.testing, false);
+    assert.equal(groupRun.busy, false);
+});
+
+test('testRound: lượt thử trước lỗi/bỏ lượt → đăng thử lần 2 chạy được (TC-33)', async () => {
+    groupRun.busy = groupRun.testing = false;
+    const deps = page => ({openCtx: async () => fakeCtx(page), sleep: async () => {}});
+    assert.ok((await testRound(cfgOf(2, {fbGroupPageUrl: ''}), deps(fakePage()))).skipped);
+    assert.deepEqual(await testRound(cfgOf(1), deps(fakePage({failOn: groupsOf(1)}))), {ok: 0, fail: 1});
+    assert.deepEqual(await testRound(cfgOf(1), deps(fakePage())), {ok: 1, fail: 0});
+    assert.equal(groupRun.testing, false);
+});
+
+test('testRound: luồng video đang bận, Dừng lúc chờ lượt → thoát, không đăng group nào, nhả cờ (TC-34)', async () => {
+    groupRun.busy = groupRun.testing = false;
+    let opened = 0;
+    const t = Date.now();
+    const done = testRound(cfgOf(2), {openCtx: async () => { opened++; return fakeCtx(fakePage()); },
+        getPipeline: () => ({running: true, waiting: false})});
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(stopTestRound(), true);
+    assert.equal(await done, null);
+    assert.ok(Date.now() - t < 1500, `${Date.now() - t}ms`);
+    assert.equal(opened, 0);
+    assert.equal(groupRun.busy, false);
+    assert.equal(groupRun.testing, false);
+});

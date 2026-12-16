@@ -5,7 +5,7 @@ import {spawn} from 'child_process';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import {bus, log, logError, logOk, logWarn, setLogDir} from './logger.js';
-import {loadConfig, saveConfig} from './config.js';
+import {loadConfig, saveConfig, autoRunTabs} from './config.js';
 import {ensureEnv} from './ensureEnv.js';
 import {coverSub, dubSettings, sayPreview, vietSub} from './subswap.js';
 import {parseInput, cachedSearch, fetchDetail, findCaptions, DouyinSessionError} from './crawlers/douyin.js';
@@ -21,6 +21,7 @@ import {openChrome} from './chrome.js';
 import {sendTelegram} from './telegram.js';
 import {refreshOnStartup, loadLinks, refreshLinks} from './affLinks.js';
 import {commentReels} from './fbComment.js';
+import {GroupScheduler, testRound, stopTestRound} from './fbGroupPost.js';
 import {setupAutoUpdater} from './updater.js';
 import {VERSION} from './version.js';
 
@@ -79,11 +80,15 @@ function createWindow() {
     win.webContents.on('did-finish-load', () => {
         setupAutoUpdater(win);
         send('state', {running: !!pipeline?.running});
+        send('fbgroup-state', {running: !!groupScheduler?.running});
         checkEnv().catch(() => {});
-        if (!autoStarted && loadConfig().autoRun) {
-            autoStarted = true;
-            log('RUN', '🚀 Tự động bắt đầu');
-            startPipeline().catch(err => logError('RUN', err.message));
+        // BR-15: chỉ một lần mỗi lần mở app; mỗi tab khởi động độc lập, tab lỗi không chặn tab khác
+        const tabs = autoStarted ? [] : autoRunTabs(loadConfig());
+        if (tabs.length) autoStarted = true;
+        for (const tab of tabs) {
+            log('RUN', `🚀 Tự động bắt đầu tab ${tab === 'video' ? 'Đăng video' : 'Đăng group'}`);
+            if (tab === 'video') startPipeline().catch(err => logError('RUN', err.message));
+            else try { startGroupScheduler(); } catch { /* startGroupScheduler đã log FBGROUP */ }
         }
     });
 }
@@ -111,7 +116,8 @@ ipcMain.handle('save-config', (_, cfg) => {
 ipcMain.handle('pick-dir', async () =>
     (await dialog.showOpenDialog(win, {properties: ['openDirectory', 'createDirectory']})).filePaths[0]);
 
-const FILE_FILTERS = {chrome: {name: 'Chrome', extensions: ['exe']}, video: {name: 'Video', extensions: ['mp4', 'mov', 'webm', 'mkv', 'm4v']}};
+const FILE_FILTERS = {chrome: {name: 'Chrome', extensions: ['exe']}, video: {name: 'Video', extensions: ['mp4', 'mov', 'webm', 'mkv', 'm4v']},
+    text: {name: 'Text', extensions: ['txt']}};
 ipcMain.handle('pick-file', async (_, kind = 'chrome') =>
     (await dialog.showOpenDialog(win, {properties: ['openFile'], filters: [FILE_FILTERS[kind]]})).filePaths[0]);
 
@@ -281,6 +287,52 @@ ipcMain.handle('douyin-login', async () => {
     const ctx = await douyinChrome();
     await (ctx.pages()[0] ?? await ctx.newPage()).goto('https://www.douyin.com/');
     log('DOUYIN', 'Đã mở Chrome profile Douyin — đăng nhập (quét QR) rồi để cửa sổ mở hoặc đóng');
+});
+
+// ---------- Đăng group Facebook (FEAT-021): profile Chrome riêng <dataDir>/fbgroup-profile, xếp hàng với pipeline ----------
+let fbGroupCtx = null;
+let groupScheduler = null;
+async function fbGroupChrome() {
+    if (!fbGroupCtx) {
+        const cfg = loadConfig();
+        fbGroupCtx = await openChrome({...cfg, chromeProfileDir: path.join(cfg.dataDir, 'fbgroup-profile')});
+        fbGroupCtx.on('close', () => fbGroupCtx = null);
+    }
+    return fbGroupCtx;
+}
+const groupDeps = cfg => ({openCtx: fbGroupChrome, getPipeline: () => pipeline, notify: text => sendTelegram(cfg, text).catch(() => {})});
+
+ipcMain.handle('fbgroup-login', async () => {
+    const ctx = await fbGroupChrome();
+    await (ctx.pages()[0] ?? await ctx.newPage()).goto('https://www.facebook.com/');
+    log('FBGROUP', 'Đã mở Chrome profile đăng group — đăng nhập Facebook (tài khoản quản trị Page) rồi đóng cửa sổ');
+});
+
+ipcMain.handle('fbgroup-start', () => startGroupScheduler());
+
+// Dùng chung cho nút Bắt đầu tab group và tự chạy khi mở app (BR-15)
+function startGroupScheduler() {
+    if (groupScheduler?.running) return;
+    const cfg = loadConfig();
+    try {
+        groupScheduler = new GroupScheduler(cfg, groupDeps(cfg));
+    } catch (err) {
+        logError('FBGROUP', err.message);
+        throw err;
+    }
+    send('fbgroup-state', {running: true});
+    groupScheduler.start().finally(() => send('fbgroup-state', {running: false}));
+}
+
+ipcMain.handle('fbgroup-stop', () => {
+    groupScheduler?.stop();
+    stopTestRound();
+});
+
+ipcMain.handle('fbgroup-test', () => {
+    const cfg = loadConfig();
+    log('FBGROUP', '🧪 Đăng thử 1 lượt group');
+    return testRound(cfg, groupDeps(cfg));
 });
 
 // Chèn nhạc nền như pipeline B4: hình giữ nguyên (-c:v copy), chỉ trộn nhạc; không tải được nhạc → giữ file cũ

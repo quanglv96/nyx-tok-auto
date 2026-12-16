@@ -16,7 +16,8 @@ const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnab
     'tfRandom', 'tfRotate', 'tfColor', 'tfFps', 'tfAudio', 'tfPip', 'reactionPath', 'subCover',
     'fbCommentEnabled', 'fbProfileUrl', 'fbCommentCount', 'fbCommentTemplate', 'fbCommentMaxScrolls', 'fbCommentTimes',
     'dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume',
-    'translateUrl', 'translateKey'];
+    'translateUrl', 'translateKey',
+    'fbGroupTimes', 'fbGroupUrls', 'fbGroupPageUrl', 'fbGroupTextFile', 'fbGroupImageDir', 'fbGroupAutoRun'];
 const STEPS = ['B1 Truy cập nguồn', 'B2 Quét video', 'B3 Lọc video mới', 'B4 Tải video', 'B5 Đăng TikTok', 'B6 Đăng Facebook', 'B7 Thông báo & xoá'];
 const MAX_LOG_LINES = 1500;
 
@@ -79,6 +80,7 @@ async function call(channel, ...args) {
         const msg = err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
         addLog({type: 'error', msg: `❌ ${msg}`});
         alert(msg);
+        return false; // nơi gọi phân biệt được lỗi với thành công (B1-PMO#39)
     }
 }
 
@@ -201,9 +203,16 @@ function hourGrid(gridId, field, countId) {
     return {field, load};
 }
 const HOUR_GRIDS = [hourGrid('hourGrid', 'scheduleTimes', 'hourCount'), hourGrid('humanHourGrid', 'humanTimes', 'humanHourCount'),
-    hourGrid('commentHourGrid', 'fbCommentTimes', 'commentHourCount')];
+    hourGrid('commentHourGrid', 'fbCommentTimes', 'commentHourCount'), hourGrid('groupHourGrid', 'fbGroupTimes', 'groupHourCount')];
 
-$('btnSave').onclick =() => call('save-config', readForm());
+$('btnSave').onclick = $('btnSaveCommon').onclick = $('btnGroupSave').onclick = $('btnTiktokSave').onclick =
+    async e => {
+        const dialog = e.currentTarget.closest('dialog'); // lấy trước await: currentTarget mất sau khi event xử lý xong
+        if (await call('save-config', readForm()) !== false) dialog?.close();
+    };
+// Modal cấu hình (FEAT-021): nút data-dialog mở modal, nút data-close đóng
+document.querySelectorAll('[data-dialog]').forEach(btn => btn.onclick = () => $(btn.dataset.dialog).showModal());
+document.querySelectorAll('dialog [data-close]').forEach(btn => btn.onclick = () => btn.closest('dialog').close());
 $('btnStart').onclick = async () => {
     await call('save-config', readForm());
     $('btnStart').disabled = true;
@@ -257,6 +266,39 @@ document.querySelectorAll('[data-view]').forEach(btn => btn.onclick = () => {
         b.classList.toggle('active', b === btn);
         $(b.dataset.view).hidden = b !== btn;
     });
+});
+// Tab chức năng (FEAT-021): nhớ tab đang mở cho lần mở app sau
+document.querySelectorAll('#featNav [data-view]').forEach(btn => btn.addEventListener('click', () => localStorage.setItem('featTab', btn.dataset.view)));
+document.querySelector(`#featNav [data-view="${localStorage.getItem('featTab')}"]`)?.click();
+
+// ---------- Đăng group Facebook (FEAT-021) ----------
+$('btnGroupLogin').onclick = async () => { await call('save-config', readForm()); await call('fbgroup-login'); };
+$('btnGroupStart').onclick = async () => {
+    await call('save-config', readForm());
+    $('btnGroupStart').disabled = true;
+    await call('fbgroup-start');
+    if ($('btnGroupStop').disabled) $('btnGroupStart').disabled = false; // start lỗi
+};
+$('btnGroupStop').onclick = () => call('fbgroup-stop');
+$('btnGroupTest').onclick = async () => {
+    if (!confirm('Đăng THẬT bài này vào các group đã cấu hình?')) return;
+    await call('save-config', readForm());
+    $('btnGroupTest').disabled = true;
+    $('btnGroupStop').disabled = false; // T-35: Dừng ngắt được lượt thử
+    try {
+        await call('fbgroup-test');
+    } finally {
+        $('btnGroupTest').disabled = false;
+        $('btnGroupStop').disabled = !groupRunning;
+    }
+};
+let groupRunning = false; // trạng thái lịch cuối từ fbgroup-state
+ipcRenderer.on('fbgroup-state', (_, {running}) => {
+    groupRunning = running;
+    $('btnGroupStart').disabled = running;
+    $('btnGroupStop').disabled = !running;
+    $('groupChip').className = `chip ${running ? 'run' : ''}`;
+    $('groupChip').textContent = running ? 'Đang chạy lịch' : 'Đang dừng';
 });
 
 // ---------- Test chỉnh sửa video ----------
@@ -400,30 +442,36 @@ $('btnDubPreview').onclick = async () => {
         btn.textContent = '🔊 Nghe thử';
     }
 };
+const TEST_STOPS = [$('btnTestStop'), $('btnDouyinStop')]; // tab Test (video) và tab Đăng TikTok (Douyin)
+TEST_STOPS.forEach(b => b.dataset.label = b.textContent.trim()); // nhãn gốc từng nút, khôi phục sau test (B2-PMO#39)
 document.querySelectorAll('[data-test]').forEach(btn => btn.onclick = async () => {
     const all = document.querySelectorAll('.tbtn');
     all.forEach(b => b.disabled = true);
-    $('btnTestStop').disabled = false;
+    TEST_STOPS.forEach(b => b.disabled = false);
     $('testLogs').innerHTML = '';
-    $('testStatus').textContent = $('douyinStatus').textContent = `⏳ Đang chạy: ${btn.textContent.replace(/^▶\s*/, '')}…`;
+    $('testStatus').textContent = $('douyinStatus').textContent = `⏳ Đang chạy: ${btn.title || btn.textContent.replace(/^▶\s*/, '')}…`;
     testBusy = true;
     try {
         await TESTS[btn.dataset.test]();
     } finally {
         testBusy = false;
         all.forEach(b => b.disabled = false);
-        $('btnTestStop').disabled = true;
-        $('btnTestStop').textContent = '■ Dừng test';
+        TEST_STOPS.forEach(b => {
+            b.disabled = true;
+            b.textContent = b.dataset.label;
+        });
         // test-progress còn giữ dòng cuối ("… 100%") → trông như vẫn chạy; douyin tự ghi kết quả ở testDouyin
         $('testStatus').textContent = '■ Test đã kết thúc';
         if (btn.dataset.test !== 'douyin') $('douyinStatus').textContent = '';
     }
 });
-$('btnTestStop').onclick = () => {
-    $('btnTestStop').disabled = true;
-    $('btnTestStop').textContent = '⏳ Đang dừng…';
+TEST_STOPS.forEach(btn => btn.onclick = () => {
+    TEST_STOPS.forEach(b => {
+        b.disabled = true;
+        b.textContent = '⏳ Đang dừng…';
+    });
     call('test-stop');
-};
+});
 
 ipcRenderer.on('test-progress', (_, text) => $('testStatus').textContent = $('douyinStatus').textContent = text);
 

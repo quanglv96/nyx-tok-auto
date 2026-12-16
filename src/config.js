@@ -23,7 +23,8 @@ const defaults = () => ({
     delayMinutes: 15,
     maxScrolls: 20,
     autoStart: true,       // khởi động cùng Windows
-    autoRun: false,        // mở app là tự bấm Bắt đầu
+    autoRun: false,        // mở app là tự bấm Bắt đầu tab Đăng video
+    fbGroupAutoRun: false, // mở app là tự bấm Bắt đầu tab Đăng group
     scheduleEnabled: true,
     scheduleTimes: '05:00-06:00, 12:00-13:00, 20:00-21:00', // tick theo giờ trên UI, mỗi khung 1 video
     humanEnabled: true,    // lúc chờ thỉnh thoảng lướt TikTok/Facebook như người thật (src/human.js)
@@ -67,6 +68,12 @@ const defaults = () => ({
     translateKey: '',      // X-KEY, gửi ở header X-Internal-Key
     telegramToken: '',
     telegramAdmin: '',     // chat id hoặc username (admin phải /start bot trước)
+    // Đăng bài kèm ảnh vào group Facebook theo khung giờ (src/fbGroupPost.js, Chrome profile <dataDir>/fbgroup-profile)
+    fbGroupTimes: '',      // tick theo giờ trên UI, mỗi khung 1 lượt
+    fbGroupUrls: '',       // URL group, mỗi dòng 1 URL (mỗi lượt tối đa 10 group đầu)
+    fbGroupPageUrl: '',    // link quản trị Page để chuyển sang Page trước khi đăng
+    fbGroupTextFile: '',   // file .txt nội dung bài
+    fbGroupImageDir: '',   // thư mục ảnh (jpg/jpeg/png/webp)
 });
 
 const readJson = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return {}; } };
@@ -91,6 +98,9 @@ export function loadConfig() {
     const dataDir = pointer.dataDir || def.dataDir;
     return {...def, ...pointer, ...readEnv(dataDir, Object.keys(def)), dataDir};
 }
+
+// BR-15: các tab được bật "tự chạy khi mở app", theo thứ tự video → group
+export const autoRunTabs = cfg => [cfg.autoRun && 'video', cfg.fbGroupAutoRun && 'fbgroup'].filter(Boolean);
 
 export function saveConfig(cfg) {
     const {dataDir, ...rest} = {...loadConfig(), ...cfg};
