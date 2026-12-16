@@ -243,9 +243,11 @@ def build_track(segments, translations, duration, workdir, dc, progress=None):
     paths, used, base = synthesize({s["index"]: translations[s["index"]] for s, _, _ in items}, clips, st, progress)
     items = [it for it in items if it[0]["index"] in paths]
     raw = {s["index"]: trim_silence(decode(paths[s["index"]], base)) for s, _, _ in items}
-    track = np.zeros(int(duration * SR) + SR, dtype=np.float32)
+    n = int(duration * SR)
     if not items:
-        return track[:int(duration * SR)], 0, used
+        return np.zeros(n, dtype=np.float32), 0, used
+    # chỗ cho phần tràn quá cuối video (câu đọc trễ) → không cắt cụt, nén lại sau
+    track = np.zeros(n + sum(len(x) for x in raw.values()) + SR, dtype=np.float32)
     cap = max(st["max_speed"], base)  # tempo tổng không vượt trần
     # 1 tốc độ chung cho cả video (nghe đều, rõ hơn câu nhanh câu chậm): đủ để tổng giọng vừa tổng thời gian có sub
     total = sum(len(x) for x in raw.values()) / SR
@@ -266,7 +268,20 @@ def build_track(segments, translations, duration, workdir, dc, progress=None):
         x = x[:max(len(track) - a, 0)]
         track[a:a + len(x)] += x * st["voice_volume"]
         cursor = t0 + len(x) / SR
-    return np.clip(track[:int(duration * SR)], -1, 1), late, used
+    return fit_length(np.clip(track[:max(int(cursor * SR), n)], -1, 1), duration, clips), late, used
+
+
+def fit_length(track, duration, workdir):
+    """Giọng dài hơn video → tăng tốc cả track (atempo, giữ cao độ) cho vừa đúng video; video gốc không đổi."""
+    n = int(duration * SR)
+    if len(track) > n:
+        f = len(track) / n
+        log.info("Giọng Việt dài %.1fs > video %.1fs → đọc nhanh ×%.3f cho khớp", len(track) / SR, duration, f)
+        tmp = Path(workdir) / "track.part.wav"
+        write_wav(track, tmp)
+        track = decode(tmp, f)
+        tmp.unlink(missing_ok=True)
+    return np.pad(track[:n], (0, max(n - len(track), 0)))
 
 
 LEAD = 0.3  # giây được đọc trước mốc sub

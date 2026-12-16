@@ -131,6 +131,17 @@ def test_detect_roi():
     assert detect_roi([[], []], 720, 1280) == []
 
 
+
+def test_dub_fit_length():
+    import numpy as np
+    from dub import SR, fit_length
+    with tempfile.TemporaryDirectory() as d:
+        long = np.sin(np.arange(int(12 * SR)) / 10).astype(np.float32) * 0.5  # 12s giọng cho video 10s
+        assert len(fit_length(long, 10, d)) == 10 * SR
+        assert np.abs(fit_length(long, 10, d)[-SR:]).max() > 0.1  # đuôi giọng còn, không bị cắt thành lặng
+        assert len(fit_length(long[:5 * SR], 10, d)) == 10 * SR  # ngắn hơn → đệm lặng
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
