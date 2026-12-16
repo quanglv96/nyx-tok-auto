@@ -36,7 +36,7 @@ let testRunning = false; // test tính năng đang chạy — bấm Dừng test 
 let testChild = null;    // tiến trình subswap của test Douyin đang chạy — Dừng test thì kill
 
 const send = (channel, data) => win?.webContents.send(channel, data);
-for (const ch of ['log', 'step', 'stats', 'plan']) bus.on(ch, d => send(ch, d));
+for (const ch of ['log', 'step', 'stats', 'plan', 'groupPlan']) bus.on(ch, d => send(ch, d));
 
 function checkEnv() {
     envPromise ??= ensureEnv(loadConfig())

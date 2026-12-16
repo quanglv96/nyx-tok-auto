@@ -8,6 +8,29 @@ import path from 'path';
 import {loadLinks, linksFile, refreshOnStartup} from '../src/affLinks.js';
 import {bus} from '../src/logger.js';
 
+// FEAT-021 (PMO trả về #86): giao diện thiếu ô link admin + API key → khoá cấu hình phải có trong FIELDS và có ô nhập
+const readSrc = f => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
+const defaultKeys = () => [.../const defaults = \(\) => \(\{([\s\S]*?)\n\}\);/.exec(readSrc('config.js'))[1].matchAll(/^\s+(\w+):/gm)]
+    .map(m => m[1]);
+const formFields = () => [.../const FIELDS = \[([\s\S]*?)\];/.exec(readSrc('renderer.js'))[1].matchAll(/'(\w+)'/g)].map(m => m[1]);
+const htmlIds = () => new Set([...readSrc('index.html').matchAll(/\bid="([\w-]+)"/g)].map(m => m[1]));
+
+test('form cấu hình có ô link API admin, API key, loại nội dung, sàn để lấy SP affiliate', () => {
+    const fields = formFields();
+    const ids = htmlIds();
+    for (const k of ['affApiUrl', 'affApiKey', 'affCategory', 'affMarketplace']) {
+        assert.ok(fields.includes(k), `${k} thiếu trong FIELDS`);
+        assert.ok(ids.has(k), `${k} thiếu ô nhập`);
+    }
+});
+
+test('mọi khoá cấu hình mặc định đều được form đọc/lưu và có ô nhập cùng id', () => {
+    const fields = formFields();
+    const ids = htmlIds();
+    assert.deepEqual(defaultKeys().filter(k => !fields.includes(k)), []);
+    assert.deepEqual(fields.filter(f => !ids.has(f)), []);
+});
+
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ntt-aff-admin-'));
 const OLD = [{link: 'https://s.shopee.vn/old', name: 'Cũ'}];
 const writeOld = dir => fs.writeFileSync(linksFile(dir), JSON.stringify({updatedAt: '2020-01-01T00:00:00.000Z', items: OLD}));

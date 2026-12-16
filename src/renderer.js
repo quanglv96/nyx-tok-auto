@@ -15,6 +15,7 @@ const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnab
     'chromePath', 'chromeProfileDir', 'telegramToken', 'telegramAdmin', 'scheduleEnabled', 'scheduleTimes', 'humanEnabled', 'humanTiktok', 'humanFacebook', 'humanXhs', 'humanLikeRate', 'humanTimes','humanMinutes', 'autoStart', 'autoRun',
     'tfRandom', 'tfRotate', 'tfColor', 'tfFps', 'tfAudio', 'tfPip', 'reactionPath', 'subCover',
     'fbCommentEnabled', 'fbProfileUrl', 'fbCommentCount', 'fbCommentTemplate', 'fbCommentMaxScrolls', 'fbCommentTimes',
+    'affApiUrl', 'affApiKey', 'affCategory', 'affMarketplace',
     'dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume',
     'translateUrl', 'translateKey',
     'fbGroupTimes', 'fbGroupUrls', 'fbGroupPageUrl', 'fbGroupTextFile', 'fbGroupImageDir', 'fbGroupAutoRun'];
@@ -240,10 +241,17 @@ ipcRenderer.on('step', (_, d) => setStep(d));
 ipcRenderer.on('env', (_, d) => setEnv(d));
 ipcRenderer.on('stats', (_, s) => Object.entries(s).forEach(([k, v]) => $(`st-${k}`) && ($(`st-${k}`).textContent = v)));
 const fmtTime = ts => new Date(ts).toLocaleString('vi-VN', {hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit'});
-ipcRenderer.on('plan', (_, plan) => $('plan').replaceChildren(...plan.map(e => Object.assign(document.createElement('div'), {
-    className: e.status,
-    textContent: `${{done: '✅', skip: '⏭️', pending: '⬜'}[e.status]} ${fmtTime(e.at)} ${e.text}`,
-}))));
+// BUG-01 (BR-16, D-6): "Lịch đã lên" gộp lịch luồng video và lịch đăng group, xếp theo giờ
+const plans = {plan: [], groupPlan: []};
+const renderPlan = () => $('plan').replaceChildren(...[...plans.plan, ...plans.groupPlan].sort((a, b) => a.at - b.at)
+    .map(e => Object.assign(document.createElement('div'), {
+        className: e.status,
+        textContent: `${{done: '✅', skip: '⏭️', pending: '⬜'}[e.status]} ${fmtTime(e.at)} ${e.text}`,
+    })));
+for (const ch of Object.keys(plans)) ipcRenderer.on(ch, (_, list) => {
+    plans[ch] = list;
+    renderPlan();
+});
 ipcRenderer.on('state', (_, {running}) => {
     $('btnStart').disabled = running;
     $('btnStop').disabled = !running;

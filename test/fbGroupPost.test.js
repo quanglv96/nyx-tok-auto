@@ -5,6 +5,7 @@ import os from 'os';
 import path from 'path';
 import {register} from 'node:module';
 import {keepWaiting, Pipeline} from '../src/pipeline.js';
+import {bus} from '../src/logger.js';
 import {groupRun, loadPost, checkGroupConfig, groupGap, runRound, waitTurn, exclusiveRound, testRound, stopTestRound, GroupScheduler} from '../src/fbGroupPost.js';
 
 const PAGE_URL = 'https://www.facebook.com/profile.php?id=1';
@@ -229,6 +230,62 @@ test('GroupScheduler: Dừng lúc đang chờ lượt → thoát ngay, không ch
     await done;
     assert.equal(s.running, false);
     assert.equal(opened, 0);
+});
+
+// BUG-01: chạy lịch group với đồng hồ giả; onPlan(list, i, s) gọi mỗi lần phát groupPlan (đổi giờ / Dừng ngay trong đó)
+async function runGroupPlan(cfg, t0, onPlan, preset = []) {
+    groupRun.busy = false;
+    let t = t0;
+    const s = new GroupScheduler(cfg, {now: () => t, rand: () => 0.5, openCtx: async () => { throw new Error('không mở được Chrome'); }});
+    s.plan = preset;
+    const emits = [];
+    const listener = list => {
+        emits.push(list);
+        const next = onPlan(list, emits.length - 1, s);
+        if (next) t = next;
+    };
+    bus.on('groupPlan', listener);
+    try {
+        await s.start();
+    } finally {
+        bus.off('groupPlan', listener);
+    }
+    return emits;
+}
+const at = (d, h, m = 0) => new Date(2026, 11, d, h, m).getTime();
+
+test('GroupScheduler: Bắt đầu 2 khung → phát lịch 2 lượt pending đúng giờ hẹn; Dừng → bỏ lượt chưa chạy (TC-36, TC-38)', async () => {
+    const cfg = cfgOf(2);
+    const expected = new GroupScheduler(cfg, {now: () => at(16, 7), rand: () => 0.5}).nextPlan().map(p => p.at);
+    const emits = await runGroupPlan(cfg, at(16, 7), (_, i, s) => i === 0 && s.stop());
+    assert.deepEqual(emits[0].map(e => [e.at, e.status, e.text]), expected.map(a => [a, 'pending', 'Đăng group Facebook']));
+    assert.deepEqual(emits.at(-1), []);
+});
+
+test('GroupScheduler: lượt 1 chạy xong (kể cả lỗi) → mục 1 done, mục 2 pending; Dừng → còn mục done (TC-37, TC-38)', async () => {
+    const emits = await runGroupPlan(cfgOf(2), at(16, 7), (list, i, s) => {
+        if (i === 0) return list[0].at;
+        s.stop();
+    });
+    assert.deepEqual(emits[1].map(e => e.status), ['done', 'pending']);
+    assert.deepEqual(emits.at(-1).map(e => e.status), ['done']);
+    assert.equal(emits.at(-1)[0].at, emits[0][0].at);
+});
+
+test('GroupScheduler: hết lượt trong ngày → thêm lượt ngày sau, bỏ mục done cũ hơn 24h (TC-39)', async () => {
+    const old = {at: at(15, 6), status: 'done', text: 'Đăng group Facebook'};
+    const recent = {at: at(15, 20), status: 'done', text: 'Đăng group Facebook'};
+    const emits = await runGroupPlan(cfgOf(1, {fbGroupTimes: '08:00-09:00'}), at(16, 7), (list, i, s) => {
+        if (i === 0) return list.at(-1).at;
+        if (i === 2) s.stop();
+    }, [old, recent]);
+    assert.deepEqual(emits[0].map(e => e.status), ['done', 'pending']);
+    assert.equal(emits[0][0].at, recent.at);
+    const [, first, next] = emits[2];
+    assert.equal(emits[2].length, 3);
+    assert.equal(first.status, 'done');
+    assert.equal(next.status, 'pending');
+    assert.ok(next.at >= at(17, 8) && next.at <= at(17, 9));
 });
 
 test('waitTurn: luồng video đang làm việc → chưa chạy; về trạng thái chờ → giữ cờ bận (TC-13)', async () => {

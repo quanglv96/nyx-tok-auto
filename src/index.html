@@ -282,6 +282,20 @@
                 <div id="commentHourGrid" class="hour-grid"></div>
                 <div class="hour-picked" id="commentHourCount"></div>
                 <div class="hint">Mỗi khung đã tick 1 lượt vào phút ngẫu nhiên. ~70% reel mới (10 reel đầu) / 30% reel cũ, mỗi reel 1 SP chưa từng comment vào reel đó. Link SP cập nhật từ beacons.ai/pinmeow khi mở app (file cũ hơn 24h).</div>
+                <h3>Lấy danh sách sản phẩm affiliate từ admin</h3>
+                <label>Link API admin (gồm /api, vd https://admin.xvibe.me/api/admin)</label>
+                <input id="affApiUrl" placeholder="Trống = lấy link từ beacons.ai như cũ">
+                <label>API key (X-API-Key)</label>
+                <input id="affApiKey" type="password" autocomplete="off">
+                <div class="grid2">
+                    <div><label>Mã loại nội dung</label><input id="affCategory" placeholder="meo"></div>
+                    <div><label>Sàn</label><select id="affMarketplace">
+                        <option value="SHOPEE">Shopee</option>
+                        <option value="TIKTOK_SHOP">TikTok Shop</option>
+                        <option value="">Mọi sàn</option>
+                    </select></div>
+                </div>
+                <div class="hint">Có link admin thì mỗi lượt comment lấy danh sách sản phẩm từ admin; admin lỗi thì dùng link đã lưu lần trước.</div>
             </div>
 
             <div class="actions"><button id="btnSave" class="primary">💾 Lưu cấu hình</button></div>

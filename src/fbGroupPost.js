@@ -3,7 +3,7 @@
 // Không chạy cùng lúc luồng video: lượt group chờ pipeline.waiting rồi giữ groupRun.busy, pipeline thấy busy thì đứng chờ.
 import fs from 'fs';
 import path from 'path';
-import {log, logOk, logWarn, logError} from './logger.js';
+import {bus, log, logOk, logWarn, logError} from './logger.js';
 import {parseSchedule, planDay, fmtTime} from './pipeline.js';
 import {parseMinutes, humanSession} from './human.js';
 
@@ -11,6 +11,8 @@ const TAG = 'FBGROUP';
 const MAX_GROUPS = 10;
 const GAP_MIN_MS = 2 * 60_000;
 const GAP_MAX_MS = 5 * 60_000;
+const DAY_MS = 24 * 3600_000;
+const PLAN_TEXT = 'Đăng group Facebook';
 const IMAGE_EXT = /\.(jpe?g|png|webp)$/i;
 const SWITCH_BTN = 'span:has-text("Chuyển ngay"), span:has-text("Switch Now")';
 const POST_BOX = 'span:has-text("Bạn viết gì đi..."), span:has-text("Write something"), span:has-text("What\'s on your mind")';
@@ -252,6 +254,7 @@ export function stopTestRound() {
 export class GroupScheduler {
     running = false;
     after = 0; // mốc bắt đầu khung đã dùng gần nhất
+    plan = []; // {at, status, text} cho "Lịch đã lên"
     #wakers = new Set();
 
     constructor(cfg, deps = {}) {
@@ -274,20 +277,33 @@ export class GroupScheduler {
                 const plan = this.nextPlan();
                 if (!plan.length) throw new Error('Không lên được lịch đăng group');
                 log(TAG, `🗓️ Hẹn ${plan.length} lượt đăng group: ${plan.map(s => fmtTime(s.at)).join(', ')}`);
-                for (const s of plan) {
+                const entries = plan.map(s => ({at: s.at, status: 'pending', text: PLAN_TEXT}));
+                const cutoff = this.now() - DAY_MS;
+                this.plan = this.plan.filter(e => e.status === 'pending' || e.at > cutoff).concat(entries);
+                this.#emitPlan();
+                for (const [i, s] of plan.entries()) {
                     await this.#sleepUntil(s.at);
                     if (!this.running) break;
                     this.after = s.start;
                     log(TAG, `▶️ Tới lượt đăng group (hẹn ${fmtTime(s.at)})`);
                     await exclusiveRound(this.cfg, {...this.deps, isRunning: () => this.running, sleep: ms => this.#sleep(ms), rand: this.rand});
+                    entries[i].status = 'done';
+                    this.#emitPlan();
                 }
             }
         } catch (err) {
             logError(TAG, err.message);
         } finally {
             this.running = false;
+            this.plan = this.plan.filter(e => e.status !== 'pending');
+            this.#emitPlan();
             log(TAG, '⏹️ Đã dừng lịch đăng group');
         }
+    }
+
+    // BUG-01 (BR-16, D-6): lượt group cho mục "Lịch đã lên", kênh riêng để không đụng lịch của Pipeline
+    #emitPlan() {
+        bus.emit('groupPlan', this.plan.map(e => ({...e})));
     }
 
     stop() {
