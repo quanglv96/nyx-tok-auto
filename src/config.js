@@ -74,8 +74,10 @@ const defaults = () => ({
     fbGroupPageUrl: '',    // link quản trị Page để chuyển sang Page trước khi đăng
     fbGroupTextFile: '',   // file .txt nội dung bài
     fbGroupImageDir: '',   // thư mục ảnh (jpg/jpeg/png/webp)
-    // Douyin đăng xen kẽ (FEAT-022): sản phẩm theo từ khoá + vlog từ kênh, chỉ đăng TikTok, Chrome profile <dataDir>/douyin-profile
-    douyinEnabled: false,
+    // Lịch đăng TikTok bằng video Douyin (src/tiktokSchedule.js): sản phẩm theo từ khoá + vlog từ kênh, Chrome profile <dataDir>/douyin-profile
+    douyinAutoRun: false,  // mở app là tự bấm Chạy lịch tab Đăng TikTok
+    douyinTimes: '',       // tick theo giờ trên UI, mỗi khung 1 video
+    douyinCaption: '',     // trống = dùng caption
     douyinChannels: '',    // link kênh douyin.com/user/…, mỗi dòng 1 link — kiểm video mới mỗi giờ
     douyinKeywords: '',    // từ khoá tìm video sản phẩm, mỗi dòng 1 từ khoá
 });
@@ -103,8 +105,9 @@ export function loadConfig() {
     return {...def, ...pointer, ...readEnv(dataDir, Object.keys(def)), dataDir};
 }
 
-// BR-15: các tab được bật "tự chạy khi mở app", theo thứ tự video → group
-export const autoRunTabs = cfg => [cfg.autoRun && 'video', cfg.fbGroupAutoRun && 'fbgroup'].filter(Boolean);
+// BR-15: các tab được bật "tự chạy khi mở app", theo thứ tự video → group → TikTok
+export const autoRunTabs = cfg =>
+    [cfg.autoRun && 'video', cfg.fbGroupAutoRun && 'fbgroup', cfg.douyinAutoRun && 'tiktok'].filter(Boolean);
 
 export function saveConfig(cfg) {
     const {dataDir, ...rest} = {...loadConfig(), ...cfg};

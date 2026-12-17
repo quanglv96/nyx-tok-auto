@@ -19,7 +19,7 @@ const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnab
     'dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume',
     'translateUrl', 'translateKey',
     'fbGroupTimes', 'fbGroupUrls', 'fbGroupPageUrl', 'fbGroupTextFile', 'fbGroupImageDir', 'fbGroupAutoRun',
-    'douyinEnabled', 'douyinChannels', 'douyinKeywords'];
+    'douyinChannels', 'douyinKeywords', 'douyinTimes', 'douyinCaption', 'douyinAutoRun'];
 const STEPS = ['B1 Truy cập nguồn', 'B2 Quét video', 'B3 Lọc video mới', 'B4 Tải video', 'B5 Đăng TikTok', 'B6 Đăng Facebook', 'B7 Thông báo & xoá'];
 const MAX_LOG_LINES = 1500;
 
@@ -205,7 +205,8 @@ function hourGrid(gridId, field, countId) {
     return {field, load};
 }
 const HOUR_GRIDS = [hourGrid('hourGrid', 'scheduleTimes', 'hourCount'), hourGrid('humanHourGrid', 'humanTimes', 'humanHourCount'),
-    hourGrid('commentHourGrid', 'fbCommentTimes', 'commentHourCount'), hourGrid('groupHourGrid', 'fbGroupTimes', 'groupHourCount')];
+    hourGrid('commentHourGrid', 'fbCommentTimes', 'commentHourCount'), hourGrid('groupHourGrid', 'fbGroupTimes', 'groupHourCount'),
+    hourGrid('tiktokHourGrid', 'douyinTimes', 'tiktokHourCount')];
 
 $('btnSave').onclick = $('btnSaveCommon').onclick = $('btnGroupSave').onclick = $('btnTiktokSave').onclick =
     async e => {
@@ -242,9 +243,9 @@ ipcRenderer.on('step', (_, d) => setStep(d));
 ipcRenderer.on('env', (_, d) => setEnv(d));
 ipcRenderer.on('stats', (_, s) => Object.entries(s).forEach(([k, v]) => $(`st-${k}`) && ($(`st-${k}`).textContent = v)));
 const fmtTime = ts => new Date(ts).toLocaleString('vi-VN', {hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit'});
-// BUG-01 (BR-16, D-6): "Lịch đã lên" gộp lịch luồng video và lịch đăng group, xếp theo giờ
-const plans = {plan: [], groupPlan: []};
-const renderPlan = () => $('plan').replaceChildren(...[...plans.plan, ...plans.groupPlan].sort((a, b) => a.at - b.at)
+// BUG-01 (BR-16, D-6): "Lịch đã lên" gộp lịch luồng video, lịch đăng group và lịch đăng TikTok, xếp theo giờ
+const plans = {plan: [], groupPlan: [], douyinPlan: []};
+const renderPlan = () => $('plan').replaceChildren(...Object.values(plans).flat().sort((a, b) => a.at - b.at)
     .map(e => Object.assign(document.createElement('div'), {
         className: e.status,
         textContent: `${{done: '✅', skip: '⏭️', pending: '⬜'}[e.status]} ${fmtTime(e.at)} ${e.text}`,
@@ -308,6 +309,21 @@ ipcRenderer.on('fbgroup-state', (_, {running}) => {
     $('btnGroupStop').disabled = !running;
     $('groupChip').className = `chip ${running ? 'run' : ''}`;
     $('groupChip').textContent = running ? 'Đang chạy lịch' : 'Đang dừng';
+});
+
+// ---------- Lịch đăng TikTok (FEAT-024 LOGIC-02) ----------
+$('btnTiktokStart').onclick = async () => {
+    await call('save-config', readForm());
+    $('btnTiktokStart').disabled = true;
+    await call('tiktok-start');
+    if ($('btnTiktokStop').disabled) $('btnTiktokStart').disabled = false; // start lỗi
+};
+$('btnTiktokStop').onclick = () => call('tiktok-stop');
+ipcRenderer.on('tiktok-state', (_, {running}) => {
+    $('btnTiktokStart').disabled = running;
+    $('btnTiktokStop').disabled = !running;
+    $('tiktokChip').className = `chip ${running ? 'run' : ''}`;
+    $('tiktokChip').textContent = running ? 'Đang chạy lịch' : 'Đang dừng';
 });
 
 // ---------- Test chỉnh sửa video ----------

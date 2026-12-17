@@ -118,6 +118,7 @@
                 <label class="check"><input type="checkbox" id="autoStart"> Khởi động cùng Windows</label>
                 <label class="check"><input type="checkbox" id="autoRun"> Tự chạy tab Đăng video khi mở app</label>
                 <label class="check"><input type="checkbox" id="fbGroupAutoRun"> Tự chạy tab Đăng group khi mở app</label>
+                <label class="check"><input type="checkbox" id="douyinAutoRun"> Tự chạy tab Đăng TikTok khi mở app</label>
                 <h3>Server dịch phụ đề (Việt hóa Douyin)</h3>
                 <label>URL server dịch</label>
                 <input id="translateUrl" placeholder="http://10.8.0.1:2060 — trống = lấy từ biến môi trường / config.yaml">
@@ -213,13 +214,6 @@
                     <div><label>Video / URL</label><input id="videosPerUrl" type="number" min="1"></div>
                     <div><label>Cuộn tối đa (không thấy video mới thì sang URL khác)</label><input id="maxScrolls" type="number" min="1"></div>
                 </div>
-                <h3>Douyin (đăng xen kẽ sản phẩm / vlog, chỉ đăng TikTok)</h3>
-                <label class="check"><input type="checkbox" id="douyinEnabled"> Crawl Douyin</label>
-                <label>Link kênh Douyin (vlog) — mỗi dòng 1 link dạng https://www.douyin.com/user/…</label>
-                <textarea id="douyinChannels" placeholder="https://www.douyin.com/user/MS4wLjABAAAA..."></textarea>
-                <label>Từ khoá video sản phẩm — mỗi dòng 1 từ khoá</label>
-                <textarea id="douyinKeywords" placeholder="免手洗拖把"></textarea>
-                <div class="hint">Mỗi giờ kiểm các kênh lấy video mới nhất vào hàng chờ; hàng chờ trống thì lấy video cũ của 1 kênh bất kỳ. Mỗi khung giờ chọn ngẫu nhiên đăng sản phẩm hay vlog. Cần đăng nhập Chrome profile Douyin 1 lần trước khi chạy.</div>
             </div>
 
             <div class="panel" id="cfgPost" hidden>
@@ -383,10 +377,13 @@
         <!-- ================= ĐĂNG TIKTOK (Việt hóa Douyin) ================= -->
         <div class="view feat" id="featTiktok" hidden>
             <div class="actions">
-                <button class="tbtn primary" data-test="douyin" title="Việt hóa Douyin">▶ Bắt đầu</button>
-                <button id="btnDouyinStop" class="danger" disabled>■ Dừng</button>
+                <button id="btnTiktokStart" class="primary">▶ Chạy lịch</button>
+                <button id="btnTiktokStop" class="danger" disabled>■ Dừng lịch</button>
                 <button data-dialog="dlgTiktok">⚙️ Cấu hình</button>
-                <button id="btnDouyinLogin">🌐 Mở Chrome Douyin</button>
+                <button id="btnDouyinLogin">🔐 Mở Chrome đăng nhập (Douyin + TikTok)</button>
+                <button class="tbtn" data-test="douyin" title="Việt hóa Douyin">▶ Việt hóa video</button>
+                <button id="btnDouyinStop" class="danger" disabled>■ Dừng</button>
+                <span class="chip" id="tiktokChip">Đang dừng</span>
             </div>
             <div class="panel">
                 <h3>Việt hóa Douyin</h3>
@@ -401,7 +398,7 @@
                         <option value="540">540</option>
                     </select>
                 </div>
-                <div class="hint">Đăng nhập Douyin một lần bằng "Mở Chrome Douyin" (profile riêng). Kết quả: &lt;thư mục dữ liệu&gt;/subswap/douyin_&lt;id&gt;/output.mp4. Giọng lồng tiếng: ⚙️ Cấu hình.</div>
+                <div class="hint">Đăng nhập Douyin và TikTok một lần bằng "Mở Chrome đăng nhập (Douyin + TikTok)" (profile riêng). Kết quả: &lt;thư mục dữ liệu&gt;/subswap/douyin_&lt;id&gt;/output.mp4. Giọng lồng tiếng: ⚙️ Cấu hình.</div>
                 <div class="hint" id="douyinStatus"></div>
                 <div id="douyinResults"></div>
                 <h3>Test Douyin theo kênh</h3>
@@ -416,6 +413,18 @@
             </div>
             <dialog class="cfg" id="dlgTiktok">
                 <div class="dlg-head"><h2>⚙️ Cấu hình đăng TikTok</h2><button data-close>✕ Đóng</button></div>
+                <h3>🗓️ Lịch đăng</h3>
+                <label>Link kênh Douyin (video crawl) — mỗi dòng 1 link dạng https://www.douyin.com/user/…</label>
+                <textarea id="douyinChannels" placeholder="https://www.douyin.com/user/MS4wLjABAAAA..."></textarea>
+                <label>Từ khoá video sản phẩm — mỗi dòng 1 từ khoá</label>
+                <textarea id="douyinKeywords" placeholder="免手洗拖把"></textarea>
+                <label>Caption TikTok</label>
+                <input id="douyinCaption" placeholder="Trống = dùng caption TikTok của tab Đăng video Facebook">
+                <label>Khung giờ đăng</label>
+                <input id="douyinTimes" type="hidden">
+                <div id="tiktokHourGrid" class="hour-grid"></div>
+                <div class="hour-picked" id="tiktokHourCount"></div>
+                <div class="hint">Số giờ đã chọn = <b>số video / ngày</b>. Mỗi khung đăng 1 video vào phút ngẫu nhiên, chọn ngẫu nhiên video sản phẩm hoặc video crawl từ kênh, <b>tối thiểu 1 video sản phẩm / ngày</b>. Không có video của loại đã chọn thì bỏ khung đó và báo Telegram. Kênh được kiểm video mới mỗi giờ.</div>
                 <h3>🎙️ Giọng lồng tiếng</h3>
                 <label class="check"><input type="checkbox" id="dubEnabled"> Lồng tiếng Việt sau khi in sub</label>
                 <div class="row">

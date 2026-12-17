@@ -24,6 +24,7 @@ import {sendTelegram} from './telegram.js';
 import {refreshOnStartup, loadLinks, refreshLinks, loadLinksInBackground, affApiChanged, testAdminApi, setAdminFetch} from './affLinks.js';
 import {commentReels} from './fbComment.js';
 import {GroupScheduler, testRound, stopTestRound} from './fbGroupPost.js';
+import {TiktokScheduler} from './tiktokSchedule.js';
 import {setupAutoUpdater} from './updater.js';
 import {VERSION} from './version.js';
 
@@ -39,7 +40,7 @@ let testRunning = false; // test tính năng đang chạy — bấm Dừng test 
 let testChild = null;    // tiến trình subswap của test Douyin đang chạy — Dừng test thì kill
 
 const send = (channel, data) => win?.webContents.send(channel, data);
-for (const ch of ['log', 'step', 'stats', 'plan', 'groupPlan']) bus.on(ch, d => send(ch, d));
+for (const ch of ['log', 'step', 'stats', 'plan', 'groupPlan', 'douyinPlan']) bus.on(ch, d => send(ch, d));
 
 function checkEnv() {
     envPromise ??= ensureEnv(loadConfig())
@@ -84,6 +85,7 @@ function createWindow() {
         setupAutoUpdater(win);
         send('state', {running: !!pipeline?.running});
         send('fbgroup-state', {running: !!groupScheduler?.running});
+        send('tiktok-state', {running: !!tiktokScheduler});
         checkEnv().catch(() => {});
         if (!affLoaded) {
             affLoaded = true;
@@ -93,9 +95,9 @@ function createWindow() {
         const tabs = autoStarted ? [] : autoRunTabs(loadConfig());
         if (tabs.length) autoStarted = true;
         for (const tab of tabs) {
-            log('RUN', `🚀 Tự động bắt đầu tab ${tab === 'video' ? 'Đăng video' : 'Đăng group'}`);
+            log('RUN', `🚀 Tự động bắt đầu tab ${{video: 'Đăng video', fbgroup: 'Đăng group', tiktok: 'Đăng TikTok'}[tab]}`);
             if (tab === 'video') startPipeline().catch(err => logError('RUN', err.message));
-            else try { startGroupScheduler(); } catch { /* startGroupScheduler đã log FBGROUP */ }
+            else try { (tab === 'tiktok' ? startTiktokScheduler : startGroupScheduler)(); } catch { /* hàm start đã log lỗi */ }
         }
     });
 }
@@ -202,7 +204,7 @@ async function startPipeline() {
     if (pipeline?.running) return;
     const env = await checkEnv();
     if (loginCtx) await loginCtx.close().catch(() => {});
-    pipeline = new Pipeline(loadConfig(), env, {getDouyinCtx: douyinChrome}); // Chrome Douyin chỉ mở khi tới lượt Douyin
+    pipeline = new Pipeline(loadConfig(), env);
     send('state', {running: true});
     pipeline.start().finally(() => send('state', {running: false}));
 }
@@ -299,8 +301,31 @@ async function douyinChrome() {
 ipcMain.handle('douyin-login', async () => {
     const ctx = await douyinChrome();
     await (ctx.pages()[0] ?? await ctx.newPage()).goto('https://www.douyin.com/');
-    log('DOUYIN', 'Đã mở Chrome profile Douyin — đăng nhập (quét QR) rồi để cửa sổ mở hoặc đóng');
+    await (await ctx.newPage()).goto('https://www.tiktok.com/tiktokstudio/upload'); // D-8: lịch đăng TikTok bằng Chrome này
+    log('DOUYIN', 'Đã mở Chrome profile Douyin — đăng nhập cả Douyin (quét QR) và TikTok rồi để cửa sổ mở hoặc đóng');
 });
+
+// ---------- Lịch đăng TikTok (FEAT-024 LOGIC-02): chạy độc lập với pipeline tab Facebook ----------
+let tiktokScheduler = null; // giữ tới khi dừng hẳn (đang đăng dở thì chưa cho chạy lịch mới)
+ipcMain.handle('tiktok-start', () => startTiktokScheduler());
+
+// Dùng chung cho nút Chạy lịch và tự chạy khi mở app
+function startTiktokScheduler() {
+    if (tiktokScheduler) return;
+    try {
+        tiktokScheduler = new TiktokScheduler(loadConfig(), {openCtx: douyinChrome, getEnv: checkEnv, kill: killTree});
+    } catch (err) {
+        logError('DOUYIN', err.message);
+        throw err;
+    }
+    send('tiktok-state', {running: true});
+    tiktokScheduler.start().finally(() => {
+        tiktokScheduler = null;
+        send('tiktok-state', {running: false});
+    });
+}
+
+ipcMain.handle('tiktok-stop', () => tiktokScheduler?.stop());
 
 // ---------- Đăng group Facebook (FEAT-021): profile Chrome riêng <dataDir>/fbgroup-profile, xếp hàng với pipeline ----------
 let fbGroupCtx = null;
@@ -384,12 +409,12 @@ ipcMain.handle('test-douyin', (_, input, count, quality) => runTest(`Việt hóa
     }
 }, douyinChrome));
 
-// ---------- FEAT-024: 3 nút test Douyin theo kênh, dùng chung logic pipeline (D-2) ----------
+// ---------- FEAT-024: 3 nút test Douyin theo kênh, dùng chung logic lịch TikTok (D-2) ----------
 let lastDouyinTest = null; // BR-7: video vừa tìm ở nút 1/2 → {secUid, aweme}
 
-// D-5: pipeline đang chạy → dùng chính store/ids của nó (tránh lệch dữ liệu trong bộ nhớ); không → mở từ file
+// D-5: lịch TikTok đang chạy → dùng chính store/ids của nó (tránh lệch dữ liệu trong bộ nhớ); không → mở từ file
 function douyinStores(dataDir) {
-    if (pipeline?.running && pipeline.dyStore) return {store: pipeline.dyStore, ids: pipeline.ids, queueFile: pipeline.queueFile};
+    if (tiktokScheduler) return {store: tiktokScheduler.store, ids: tiktokScheduler.ids, queueFile: tiktokScheduler.queueFile};
     return {store: new ChannelStore(path.join(dataDir, 'douyin', 'channels.txt')),
         ids: new IdStore(path.join(dataDir, 'crawled_ids.txt')), queueFile: path.join(dataDir, 'douyin', 'queue.json')};
 }
@@ -473,15 +498,18 @@ ipcMain.handle('dub-preview', async (_, text, form) => {
     return out;
 });
 
-// Dừng test: tắt cờ + kill cả cây tiến trình subswap đang chạy (python → ffmpeg / claude), không chờ hết video
+// Kill cả cây tiến trình subswap đang chạy (python → ffmpeg / claude)
+function killTree(p) {
+    if (!p?.pid || p.exitCode !== null) return;
+    if (process.platform === 'win32') spawn('taskkill', ['/pid', String(p.pid), '/T', '/F'], {windowsHide: true});
+    else p.kill('SIGKILL');
+}
+
+// Dừng test: tắt cờ + kill tiến trình đang chạy, không chờ hết video
 ipcMain.handle('test-stop', () => {
     if (testRunning) log('TEST', '⏹️ Đang dừng test...');
     testRunning = false;
-    const p = testChild;
-    if (p?.pid && p.exitCode === null) {
-        if (process.platform === 'win32') spawn('taskkill', ['/pid', String(p.pid), '/T', '/F'], {windowsHide: true});
-        else p.kill('SIGKILL');
-    }
+    killTree(testChild);
 });
 
 ipcMain.handle('test-telegram', async () => {
@@ -513,6 +541,7 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', async () => {
     pipeline?.stop();
+    tiktokScheduler?.stop();
     await loginCtx?.close().catch(() => {});
     app.quit();
 });

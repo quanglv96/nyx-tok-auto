@@ -14,17 +14,9 @@ import {coverSub} from './subswap.js';
 import {commentReels} from './fbComment.js';
 import {loadLinks} from './affLinks.js';
 import {groupRun} from './fbGroupPost.js';
-import {parseInput, fetchUserPosts, fetchDetail, cachedSearch} from './crawlers/douyin.js';
-import {douyinHeaders} from './douyinFetch.js';
-import {localizeOne} from './douyin-localize.js';
-import {ChannelStore, pickBackfill, enqueueNew, loadQueue, saveQueue} from './douyin-channels.js';
 
 const DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
 const DAY_MS = 86_400_000;
-const CHANNEL_CHECK_MS = 60 * 60_000; // BR-2: kiểm kênh Douyin mỗi giờ
-const DOUYIN_TRIES = 3;               // mỗi khung thử tối đa 3 video Douyin cùng loại (lỗi tải/đăng thì lấy video khác)
-const PRODUCT_SEARCH_MAX = 20;
-const splitList = (text, re) => [...new Set(String(text ?? '').split(re).map(s => s.trim()).filter(Boolean))];
 
 // File id đã crawl (cả video lỗi) — mỗi dòng "category<TAB>id" (category = nguồn: Pinterest / Xiaohongshu), chỉ append.
 // Migration: bản cũ chỉ crawl Pinterest, mỗi dòng chỉ có id → ghi lại thành "Pinterest<TAB>id" (1 lần, lúc mở file).
@@ -147,9 +139,7 @@ export const keepWaiting = (p, end, now = Date.now()) => p.running && (groupRun.
 
 export class Pipeline {
     // thay được trong test
-    io = {transformVideo, ensureMusic, uploadToTiktok, uploadToFacebook, fetchUserPosts, fetchDetail, cachedSearch, douyinHeaders, localizeOne, sendTelegram};
-    rand = Math.random; // D-3: rút loại sản phẩm / vlog mỗi khung
-    douyinLock = Promise.resolve(); // R-3: kiểm kênh và lượt đăng Douyin dùng chung Chrome Douyin → chạy tuần tự
+    io = {transformVideo, ensureMusic, uploadToTiktok, uploadToFacebook, sendTelegram};
     running = false;
     waiting = false; // đang ngủ trong #waitUntil → lượt đăng group được chạy
     stats = {found: 0, downloaded: 0, uploaded: 0, failed: 0};
@@ -160,12 +150,9 @@ export class Pipeline {
     commentSlot = null; // lượt comment link aff kế tiếp (1 mục trong plan)
     plan = []; // lịch đã lên: {kind: 'post'|'human', start, end, at, site?, status: 'pending'|'done'|'skip'}
 
-    constructor(cfg, env, {getDouyinCtx} = {}) {
+    constructor(cfg, env) {
         this.cfg = cfg;
         this.env = env;
-        this.getDouyinCtx = getDouyinCtx;
-        // FEAT-022: Douyin chỉ đăng TikTok (BR-1) → cần bật Douyin, bật TikTok và có kênh hoặc từ khoá
-        this.douyinOn = !!(cfg.douyinEnabled && cfg.tiktokEnabled && (this.#channelLinks().length || this.#keywords().length));
         this.delayMs = Math.max(0, Number(cfg.delayMinutes) || 0) * 60_000;
         this.slots = cfg.scheduleEnabled ? parseSchedule(cfg.scheduleTimes) : []; // mỗi khung đã tick = 1 video
         if (cfg.scheduleEnabled && !this.slots.length) throw new Error('Đã bật lịch đăng nhưng chưa tick khung giờ nào');
@@ -186,8 +173,6 @@ export class Pipeline {
         this.ids = new IdStore(path.join(this.cfg.dataDir, 'crawled_ids.txt'));
         this.videoDir = path.join(this.cfg.dataDir, 'videos');
         this.subDir = path.join(this.cfg.dataDir, 'subswap');
-        this.dyStore = new ChannelStore(path.join(this.cfg.dataDir, 'douyin', 'channels.txt'));
-        this.queueFile = path.join(this.cfg.dataDir, 'douyin', 'queue.json');
         this.#loadPlan();
         this.#emitStats();
         log('RUN', `▶️ Bắt đầu | đã có ${this.ids.size} id trong lịch sử`);
@@ -201,8 +186,6 @@ export class Pipeline {
             log('RUN', `💬 Lịch comment link aff: ${this.commentSlots.map(s => `${hhmm(s.start)}-${hhmm(s.end)}`).join(', ')}`);
             this.#planComment();
         }
-        if (this.cfg.douyinEnabled && !this.cfg.tiktokEnabled) logWarn('DOUYIN', 'Đã bật Douyin nhưng tắt TikTok — video Douyin chỉ đăng TikTok nên bỏ qua Douyin');
-        this.startChannelCheck();
         try {
             this.ctx = await openChrome(this.cfg);
             this.ctx.on('close', () => {
@@ -217,7 +200,6 @@ export class Pipeline {
             }
         } finally {
             this.running = false;
-            clearInterval(this.channelTimer);
             await this.ctx?.close().catch(() => {});
             setStep(0, 'idle');
             log('RUN', '⏹️ Đã dừng');
@@ -243,19 +225,10 @@ export class Pipeline {
         if (!this.running) return;
         log('RUN', '⏹️ Đang dừng...');
         this.running = false;
-        clearInterval(this.channelTimer);
         this.child?.kill();
     }
 
-    // BR-2, TC-18: chỉ hẹn giờ kiểm kênh khi Douyin bật và có link kênh; kiểm ngay rồi mỗi giờ, stop() xoá hẹn giờ. Public để test
-    startChannelCheck() {
-        if (!this.douyinOn || !this.#channelLinks().length) return;
-        log('DOUYIN', `📺 Kiểm ${this.#channelLinks().length} kênh Douyin mỗi giờ`);
-        this.checkChannels();
-        this.channelTimer = setInterval(() => this.checkChannels(), CHANNEL_CHECK_MS);
-    }
-
-    // Public để test (TC-18)
+    // Public để test
     async loop() {
         // Nhiều URL: tách theo xuống dòng / dấu cách / , ; — bỏ trùng và dòng không phải URL
         const list = text => (text ?? '').split(/[\s,;]+/).filter(s => /^https?:\/\//.test(s));
@@ -263,8 +236,7 @@ export class Pipeline {
             ...(this.cfg.pinterestEnabled ? list(this.cfg.searchUrls) : []),
             ...(this.cfg.xhsEnabled ? list(this.cfg.xhsUrls) : []),
         ])];
-        if (this.douyinOn) return this.#loopMixed(urls);
-        if (!urls.length) throw new Error('Chưa bật nguồn crawl nào (Pinterest / Xiaohongshu / Douyin) hoặc danh sách URL trống');
+        if (!urls.length) throw new Error('Chưa bật nguồn crawl nào (Pinterest / Xiaohongshu) hoặc danh sách URL trống');
 
         while (this.running) {
             let posted = 0;
@@ -297,232 +269,6 @@ export class Pipeline {
                 await this.#wait();
             }
         }
-    }
-
-    // FEAT-022 T-13: Douyin bật → mỗi khung 1 video, loại sản phẩm / vlog rút ngẫu nhiên (BR-6)
-    async #loopMixed(urls) {
-        while (this.running) {
-            if (this.slots.length && !this.slotOpen) {
-                await this.#waitSlot();
-                if (!this.running) break;
-                this.slotOpen = true;
-            }
-            await this.waitGroup();
-            if (!this.running) break;
-            const posted = await this.postRound(urls);
-            if (posted && this.slotOpen) {
-                this.slotOpen = false;
-                this.#mark(this.postSlot, 'done');
-            }
-            if (!this.running) break;
-            if (!posted) logWarn('RUN', 'Lượt này không đăng được video nào');
-            if (!posted || !this.slots.length) await this.#wait(); // có lịch và đã đăng thì khung giờ quyết định
-        }
-    }
-
-    // BR-6, D-3: rút loại 50/50 (rand < 0.5 → sản phẩm); loại đó không đăng được thì thử loại kia cùng khung. Public để test
-    async postRound(urls) {
-        const first = this.rand() < 0.5 ? 'product' : 'vlog';
-        for (const kind of [first, first === 'product' ? 'vlog' : 'product']) {
-            if (!this.running) return false;
-            log('RUN', `🎲 Lượt ${kind === 'product' ? 'sản phẩm' : 'vlog'}`);
-            if (kind === 'vlog' ? await this.#postVlog() : await this.#postProduct(urls)) return true;
-            if (kind === first) log('RUN', `Không có video ${kind === 'product' ? 'sản phẩm' : 'vlog'} → thử loại kia`);
-        }
-        return false;
-    }
-
-    // D-4: nguồn sản phẩm = URL Pinterest/XHS và từ khoá Douyin; chọn ngẫu nhiên nguồn, nguồn trống thì thử nguồn kia
-    async #postProduct(urls) {
-        const sources = [urls.length && 'urls', this.#keywords().length && 'douyin'].filter(Boolean);
-        for (const src of shuffle(sources, this.rand)) {
-            if (!this.running) return false;
-            if (src === 'urls' ? await this.#tryUrls(urls) : await this.#postDouyinKind('product')) return true;
-        }
-        return false;
-    }
-
-    async #tryUrls(urls) {
-        for (const url of shuffle(urls, this.rand)) {
-            if (!this.running) return false;
-            try {
-                if (await this.#crawlUrl(url)) return true;
-            } catch (err) {
-                if (!this.running) return false;
-                setStep(1, 'error', err.message);
-                logError('B1', `${url}: ${err.message}`);
-                await this.#notify(`❌ B1 lỗi crawl\n${url}\n${err.message}`);
-            }
-        }
-        return false;
-    }
-
-    #postVlog() {
-        return this.#channelLinks().length ? this.#postDouyinKind('vlog') : false;
-    }
-
-    // Lấy video theo loại rồi đăng; lỗi tải/đăng thì lấy video khác (tối đa DOUYIN_TRIES); hết video → false
-    #postDouyinKind(kind) {
-        return this.#withDouyin(async () => {
-            try {
-                const ctx = await this.getDouyinCtx();
-                for (let i = 0; i < DOUYIN_TRIES && this.running; i++) {
-                    const pick = kind === 'vlog' ? await this.nextVlog(ctx) : await this.nextProduct(ctx);
-                    if (!pick) return false;
-                    if (await this.postDouyin(ctx, pick, kind)) return true;
-                }
-            } catch (err) {
-                if (!this.running) return false;
-                logError('DOUYIN', `Lượt ${kind}: ${err.message}`);
-                await this.#notify(`❌ Douyin lỗi lượt ${kind}\n${err.message}`);
-            }
-            return false;
-        });
-    }
-
-    #withDouyin(fn) {
-        const run = this.douyinLock.then(() => fn());
-        this.douyinLock = run.catch(() => {});
-        return run;
-    }
-
-    #channelLinks() {
-        return splitList(this.cfg.douyinChannels, /[\s,;]+/);
-    }
-
-    #keywords() {
-        return splitList(this.cfg.douyinKeywords, /[\r\n,;]+/);
-    }
-
-    // BR-10, AC-9: link kênh sai → log cảnh báo, bỏ qua link đó
-    #channels() {
-        const out = [];
-        for (const link of this.#channelLinks()) {
-            try {
-                const {secUid} = parseInput(link);
-                if (!secUid) throw new Error('không phải link kênh douyin.com/user/…');
-                out.push(secUid);
-            } catch (err) {
-                logWarn('DOUYIN', `Bỏ qua link kênh sai "${link}": ${err.message}`);
-            }
-        }
-        return [...new Set(out)];
-    }
-
-    #loadQueue() {
-        return loadQueue(this.queueFile);
-    }
-
-    #saveQueue(queue) {
-        saveQueue(this.queueFile, queue);
-    }
-
-    #known(id) {
-        return this.dyStore.has(String(id)) || this.ids.has(String(id));
-    }
-
-    // T-6 (BR-2, BR-3, BR-5): mỗi kênh lấy trang đầu, video mới nhất chưa đăng vào hàng chờ (không trùng);
-    // lỗi một kênh (kể cả hết phiên) → log + Telegram, kênh khác vẫn kiểm. Public để test
-    checkChannels() {
-        return this.#withDouyin(async () => {
-            const channels = this.#channels();
-            if (!channels.length || !this.running) return;
-            let ctx;
-            try {
-                ctx = await this.getDouyinCtx();
-            } catch (err) {
-                logError('DOUYIN', `Không mở được Chrome Douyin: ${err.message}`);
-                return this.#notify(`❌ Douyin lỗi kiểm kênh\n${err.message}`);
-            }
-            for (const secUid of channels) {
-                if (!this.running) return;
-                try {
-                    const list = await this.io.fetchUserPosts(ctx, {secUid}, {dataDir: this.cfg.dataDir, isRunning: () => this.running});
-                    const v = enqueueNew(list, {store: this.dyStore, ids: this.ids, queueFile: this.queueFile, secUid});
-                    if (!v) continue;
-                    logOk('DOUYIN', `📥 Kênh ${secUid}: video mới ${v.aweme_id} vào hàng chờ vlog (${this.#loadQueue().length} video)`);
-                } catch (err) {
-                    if (!this.running) return;
-                    logError('DOUYIN', `Kiểm kênh ${secUid} lỗi: ${err.message}`);
-                    await this.#notify(`❌ Douyin lỗi kiểm kênh\n${secUid}\n${err.message}`);
-                }
-            }
-        });
-    }
-
-    // T-7 (BR-4): đầu hàng chờ (bỏ video đã ghi); trống → video cũ hơn video cũ nhất đã đăng của kênh ngẫu nhiên,
-    // kênh hết video thì thử kênh khác; hết → null. Public để test
-    async nextVlog(ctx) {
-        const queue = this.#loadQueue();
-        const fresh = queue.filter(q => !this.#known(q.awemeId));
-        if (fresh.length !== queue.length) this.#saveQueue(fresh);
-        if (fresh.length) {
-            const q = fresh[0];
-            return {secUid: q.secUid, aweme: {aweme_id: q.awemeId, create_time: q.createTime}};
-        }
-        for (const secUid of shuffle(this.#channels(), this.rand)) {
-            if (!this.running) return null;
-            try {
-                const list = await this.io.fetchUserPosts(ctx, {secUid}, {dataDir: this.cfg.dataDir, isRunning: () => this.running,
-                    untilId: this.dyStore.oldest(secUid)?.awemeId, maxScrolls: Math.max(1, Number(this.cfg.maxScrolls) || 20)});
-                const v = pickBackfill(list.filter(a => !this.ids.has(String(a.aweme_id))), this.dyStore, secUid);
-                if (v) return {secUid, aweme: v};
-                log('DOUYIN', `Kênh ${secUid} không còn video cũ chưa đăng`);
-            } catch (err) {
-                if (!this.running) return null;
-                logError('DOUYIN', `Lấy video cũ kênh ${secUid} lỗi: ${err.message}`);
-            }
-        }
-        return null;
-    }
-
-    // T-8 (BR-7): từ khoá ngẫu nhiên → kết quả tìm (cache 10 phút) → video đầu tiên chưa từng crawl. Public để test
-    async nextProduct(ctx) {
-        const keywords = this.#keywords();
-        if (!keywords.length) return null;
-        const keyword = keywords[Math.floor(this.rand() * keywords.length)];
-        const list = await this.io.cachedSearch(ctx, {keyword}, PRODUCT_SEARCH_MAX, {dataDir: this.cfg.dataDir, isRunning: () => this.running});
-        const v = list.find(a => !this.#known(a.aweme_id));
-        if (!v) log('DOUYIN', `Từ khoá "${keyword}": không còn video chưa crawl`);
-        return v ? {secUid: v.author?.sec_uid || '-', aweme: v} : null;
-    }
-
-    // T-12 (BR-1, BR-9): ghi "processing" trước khi tải → Việt hoá (vlog cho phép không sub) → chỉ đăng TikTok → ghi posted/failed.
-    // Public để test
-    async postDouyin(ctx, {secUid, aweme}, kind) {
-        const id = String(aweme.aweme_id);
-        const v = {id, url: `https://www.douyin.com/video/${id}`};
-        this.dyStore.add(secUid, aweme, 'processing');
-        this.ids.add(id, 'Douyin');
-        this.stats.found++;
-        this.#emitStats();
-        let info = aweme, res = null, ok = false;
-        try {
-            setStep(4, 'running', `Douyin ${id}`);
-            if (!info.video) info = await this.io.fetchDetail(ctx, {awemeId: id}, {dataDir: this.cfg.dataDir});
-            const headers = await this.io.douyinHeaders(ctx);
-            res = await this.io.localizeOne(ctx, this.env, info, {quality: '720', headers, dataDir: this.cfg.dataDir, cfg: this.cfg,
-                allowNoSub: kind === 'vlog', isRunning: () => this.running, onChild: p => this.child = p,
-                onProgress: text => setStep(4, 'running', `Douyin ${id} — ${text}`)});
-            if (!res.output) throw new Error(res.error ?? 'Không render được video');
-            this.stats.downloaded++;
-            this.#emitStats();
-            ok = await this.#upload(res.output, v, {tiktokOnly: true});
-        } catch (err) {
-            if (this.running) {
-                this.stats.failed++;
-                this.#emitStats();
-                setStep(4, 'error', `Douyin ${id} lỗi — tìm video khác`);
-                logError('B4', `Douyin ${id}: ${err.message}`);
-                await this.#notify(`❌ Douyin xử lý video lỗi\nID: ${id}\n${err.message}`);
-            }
-        } finally {
-            this.child = null;
-            for (const f of [res?.file, res?.output]) if (f) fs.rmSync(f, {force: true});
-            if (res?.file) fs.rmSync(res.file.replace(/\.[^.\\/]+$/, '') + '.captions.json', {force: true});
-        }
-        this.dyStore.add(secUid, info, ok ? 'posted' : 'failed');
-        return ok;
     }
 
     // B1–B3 do crawler theo nguồn của URL đảm nhận; mỗi video mới → B4 tải/xử lý → B5–B7 đăng
@@ -635,13 +381,12 @@ ${err.message}`);
         }
     }
 
-    // B5 TikTok → B6 Facebook (đăng dù TikTok lỗi) → B7 thông báo & xoá file. tiktokOnly (video Douyin, BR-1): bỏ Facebook
-    async #upload(file, v, {tiktokOnly = false} = {}) {
+    // B5 TikTok → B6 Facebook (đăng dù TikTok lỗi) → B7 thông báo & xoá file
+    async #upload(file, v) {
         const tiktok = this.cfg.tiktokEnabled
             ? await this.#post(5, 'TikTok', v, () => this.io.uploadToTiktok(this.ctx, file, this.cfg.caption ?? ''))
             : (setStep(5, 'ok', 'bỏ qua (đã tắt)'), logWarn('B5', 'Bỏ qua đăng TikTok (đã tắt trong cấu hình)'), false);
-        if (tiktokOnly && this.cfg.fbEnabled) setStep(6, 'ok', 'bỏ qua (video Douyin chỉ đăng TikTok)');
-        const facebook = this.cfg.fbEnabled && !tiktokOnly && this.running
+        const facebook = this.cfg.fbEnabled && this.running
             && await this.#post(6, 'Facebook', v, () => this.io.uploadToFacebook(this.ctx, file, this.cfg.fbHashtags || this.cfg.caption));
         fs.rmSync(file, {force: true});
         logOk('B7', `🗑️ Đã xóa ${path.basename(file)}`);

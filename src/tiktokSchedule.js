@@ -1,0 +1,331 @@
+// FEAT-024 LOGIC-02: lịch đăng TikTok hằng ngày bằng video Douyin (sản phẩm theo từ khoá / vlog crawl từ kênh).
+// Độc lập với Pipeline (tab Facebook): Chrome Douyin riêng, khung giờ riêng (BR-10, D-7, D-8).
+import fs from 'fs';
+import path from 'path';
+import {bus, log, logOk, logWarn, logError} from './logger.js';
+import {IdStore, parseSchedule, planDay, shuffle, fmtTime} from './pipeline.js';
+import {parseInput, fetchUserPosts, fetchDetail, cachedSearch} from './crawlers/douyin.js';
+import {douyinHeaders} from './douyinFetch.js';
+import {localizeOne} from './douyin-localize.js';
+import {ChannelStore, pickBackfill, enqueueNew, loadQueue, saveQueue} from './douyin-channels.js';
+import {uploadToTiktok} from './tiktok.js';
+import {sendTelegram} from './telegram.js';
+
+const TAG = 'DOUYIN';
+const DAY_MS = 86_400_000;
+const CHANNEL_CHECK_MS = 60 * 60_000; // BR-16: kiểm kênh mỗi giờ
+const LATE_MS = 60_000;               // khung "HH:MM" có end = giờ hẹn → cho trễ 1 phút mới tính là quá giờ
+const TRIES = 3;                      // mỗi khung thử tối đa 3 video cùng loại
+const PRODUCT_SEARCH_MAX = 20;
+const PLAN_TEXT = 'Đăng TikTok (Douyin)';
+const KIND_TEXT = {product: 'video sản phẩm', vlog: 'video crawl từ kênh'};
+
+const splitList = (text, re) => [...new Set(String(text ?? '').split(re).map(s => s.trim()).filter(Boolean))];
+const dayKey = ts => new Date(ts).toLocaleDateString('sv-SE'); // YYYY-MM-DD theo giờ máy
+
+// AC-15: kiểm cấu hình lúc Chạy lịch, báo đủ mọi mục còn thiếu. Link kênh sai → cảnh báo, bỏ qua link đó
+export function checkTiktokConfig(cfg) {
+    const slots = parseSchedule(cfg.douyinTimes);
+    const keywords = splitList(cfg.douyinKeywords, /[\r\n,;]+/);
+    const channels = [];
+    for (const link of splitList(cfg.douyinChannels, /[\s,;]+/)) {
+        try {
+            const {secUid} = parseInput(link);
+            if (!secUid) throw new Error('không phải link kênh douyin.com/user/…');
+            if (!channels.includes(secUid)) channels.push(secUid);
+        } catch (err) {
+            logWarn(TAG, `Bỏ qua link kênh sai "${link}": ${err.message}`);
+        }
+    }
+    const missing = [
+        !slots.length && 'khung giờ',
+        !channels.length && 'link kênh Douyin hợp lệ',
+        !keywords.length && 'từ khoá sản phẩm',
+    ].filter(Boolean);
+    if (missing.length) throw new Error(`Lịch đăng TikTok: chưa có ${missing.join(', ')}`);
+    return {slots, channels, keywords};
+}
+
+export class TiktokScheduler {
+    // thay được trong test
+    io = {fetchUserPosts, fetchDetail, cachedSearch, douyinHeaders, localizeOne, uploadToTiktok, sendTelegram};
+    running = false;
+    plan = []; // {at, status, text} cho "Lịch đã lên"
+    lastError = null; // lỗi gần nhất trong khung đang chạy → lý do bỏ khung
+    #lock = Promise.resolve(); // kiểm kênh và lượt đăng dùng chung Chrome Douyin → chạy tuần tự
+    #wake = null;
+
+    // deps: openCtx (Chrome Douyin), getEnv (python/ffmpeg), kill (dừng cả cây tiến trình lồng tiếng); now/rand cho test
+    constructor(cfg, deps = {}) {
+        Object.assign(this, checkTiktokConfig(cfg));
+        this.cfg = cfg;
+        this.deps = deps;
+        this.now = deps.now ?? Date.now;
+        this.rand = deps.rand ?? Math.random;
+        this.store = new ChannelStore(path.join(cfg.dataDir, 'douyin', 'channels.txt'));
+        this.ids = new IdStore(path.join(cfg.dataDir, 'crawled_ids.txt'));
+        this.queueFile = path.join(cfg.dataDir, 'douyin', 'queue.json');
+        this.stateFile = path.join(cfg.dataDir, 'douyin', 'schedule.json');
+        this.state = this.loadState();
+    }
+
+    // BR-17: after = mốc bắt đầu khung đã chạy gần nhất, productDay = ngày gần nhất đã đăng sản phẩm
+    loadState() {
+        let saved = null;
+        try {
+            saved = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+        } catch { /* file thiếu hoặc hỏng → coi như chưa chạy gì */ }
+        return {after: Number(saved?.after) || 0, productDay: String(saved?.productDay ?? '')};
+    }
+
+    saveState() {
+        try {
+            fs.writeFileSync(`${this.stateFile}.tmp`, JSON.stringify(this.state));
+            fs.renameSync(`${this.stateFile}.tmp`, this.stateFile);
+        } catch (err) {
+            logWarn(TAG, `Không lưu được trạng thái lịch TikTok: ${err.message}`);
+        }
+    }
+
+    async start() {
+        this.running = true;
+        log(TAG, `▶️ Bắt đầu lịch đăng TikTok (${this.slots.length} video / ngày)`);
+        try {
+            this.env = await this.deps.getEnv();
+            if (this.running) this.startChannelCheck();
+            while (this.running) await this.#runDay();
+        } catch (err) {
+            if (this.running) {
+                logError(TAG, err.message);
+                await this.#notify(`❌ Lịch đăng TikTok dừng do lỗi\n${err.message}`);
+            }
+        } finally {
+            this.running = false;
+            clearInterval(this.channelTimer);
+            this.plan = this.plan.filter(e => e.status !== 'pending');
+            this.#emitPlan();
+            log(TAG, '⏹️ Đã dừng lịch đăng TikTok');
+        }
+    }
+
+    async #runDay() {
+        const day = planDay(this.slots, this.now(), this.state.after, this.rand);
+        if (!day.length) throw new Error('Không lên được lịch đăng TikTok');
+        log(TAG, `🗓️ Hẹn ${day.length} lượt đăng TikTok: ${day.map(s => fmtTime(s.at)).join(', ')}`);
+        const entries = day.map(s => ({at: s.at, status: 'pending', text: PLAN_TEXT}));
+        const cutoff = this.now() - DAY_MS;
+        this.plan = this.plan.filter(e => e.at > cutoff).concat(entries);
+        this.#emitPlan();
+        for (const [i, slot] of day.entries()) {
+            await this.#sleepUntil(slot.at);
+            if (!this.running) return;
+            this.state.after = slot.start;
+            this.saveState();
+            let posted = false;
+            if (this.now() > slot.end + LATE_MS) {
+                // BR-11: máy ngủ / video trước chạy lâu → bỏ khung, không đăng dồn
+                logWarn(TAG, `Khung ${fmtTime(slot.start)} đã quá giờ — bỏ`);
+                await this.#notify(`⏭️ Bỏ khung đăng TikTok ${fmtTime(slot.start)}\nLý do: đã quá giờ kết thúc khung`);
+            } else {
+                posted = await this.runSlot(slot, day.length - i - 1);
+            }
+            if (!posted && !this.running) return; // Dừng giữa chừng: mục pending do start() dọn
+            entries[i].status = posted ? 'done' : 'skip';
+            this.#emitPlan();
+        }
+    }
+
+    stop() {
+        if (!this.running) return;
+        log(TAG, '⏹️ Đang dừng lịch đăng TikTok...');
+        this.running = false;
+        clearInterval(this.channelTimer);
+        if (this.child) (this.deps.kill ?? (p => p.kill()))(this.child);
+        this.#wake?.();
+    }
+
+    // BR-16: kiểm kênh ngay rồi mỗi giờ, stop() xoá hẹn giờ
+    startChannelCheck() {
+        log(TAG, `📺 Kiểm ${this.channels.length} kênh Douyin mỗi giờ`);
+        this.checkChannels();
+        this.channelTimer = setInterval(() => this.checkChannels(), CHANNEL_CHECK_MS);
+    }
+
+    // BR-12, BR-13: left = số khung còn lại trong ngày sau khung này. Khung cuối mà ngày đó chưa có sản phẩm → bắt buộc sản phẩm
+    pickKind(slot, left) {
+        if (!left && this.state.productDay !== dayKey(slot.start)) return 'product';
+        return this.rand() < 0.5 ? 'product' : 'vlog';
+    }
+
+    // BR-14: mỗi khung 1 video; không đăng được loại đã chọn thì bỏ khung + 1 Telegram, không thay bằng loại kia
+    async runSlot(slot, left) {
+        const kind = this.pickKind(slot, left);
+        log(TAG, `🎲 Khung ${fmtTime(slot.start)}: ${KIND_TEXT[kind]}`);
+        return this.#withLock(async () => {
+            this.lastError = null;
+            try {
+                const ctx = await this.deps.openCtx();
+                for (let i = 0; i < TRIES && this.running; i++) {
+                    const pick = kind === 'vlog' ? await this.nextVlog(ctx) : await this.nextProduct(ctx);
+                    if (!pick) break;
+                    if (!await this.postDouyin(ctx, pick, kind)) continue;
+                    if (kind === 'product') {
+                        this.state.productDay = dayKey(slot.start); // ngày của khung, kể cả khi đăng xong sau 0 giờ
+                        this.saveState();
+                    }
+                    return true;
+                }
+            } catch (err) {
+                this.lastError = err.message;
+            }
+            if (!this.running) return false;
+            const reason = this.lastError ?? 'không còn video chưa đăng';
+            logWarn(TAG, `Bỏ khung ${fmtTime(slot.start)} (${KIND_TEXT[kind]}): ${reason}`);
+            await this.#notify(`⏭️ Bỏ khung đăng TikTok ${fmtTime(slot.start)}\nLoại: ${KIND_TEXT[kind]}\nLý do: ${reason}`);
+            return false;
+        });
+    }
+
+    // Mỗi kênh lấy trang đầu, video mới nhất chưa đăng vào hàng chờ; lỗi một kênh → log + Telegram, kênh khác vẫn kiểm
+    checkChannels() {
+        return this.#withLock(async () => {
+            if (!this.running) return;
+            let ctx;
+            try {
+                ctx = await this.deps.openCtx();
+            } catch (err) {
+                logError(TAG, `Không mở được Chrome Douyin: ${err.message}`);
+                return this.#notify(`❌ Douyin lỗi kiểm kênh\n${err.message}`);
+            }
+            for (const secUid of this.channels) {
+                if (!this.running) return;
+                try {
+                    const list = await this.io.fetchUserPosts(ctx, {secUid}, this.#crawlOpts());
+                    const v = enqueueNew(list, {store: this.store, ids: this.ids, queueFile: this.queueFile, secUid});
+                    if (!v) continue;
+                    logOk(TAG, `📥 Kênh ${secUid}: video mới ${v.aweme_id} vào hàng chờ vlog (${loadQueue(this.queueFile).length} video)`);
+                } catch (err) {
+                    if (!this.running) return;
+                    logError(TAG, `Kiểm kênh ${secUid} lỗi: ${err.message}`);
+                    await this.#notify(`❌ Douyin lỗi kiểm kênh\n${secUid}\n${err.message}`);
+                }
+            }
+        });
+    }
+
+    // Đầu hàng chờ (bỏ video đã ghi); trống → video cũ hơn video cũ nhất đã đăng của kênh ngẫu nhiên; hết → null
+    async nextVlog(ctx) {
+        const queue = loadQueue(this.queueFile);
+        const fresh = queue.filter(q => !this.#known(q.awemeId));
+        if (fresh.length !== queue.length) saveQueue(this.queueFile, fresh);
+        if (fresh.length) {
+            const q = fresh[0];
+            return {secUid: q.secUid, aweme: {aweme_id: q.awemeId, create_time: q.createTime}};
+        }
+        for (const secUid of shuffle(this.channels, this.rand)) {
+            if (!this.running) return null;
+            try {
+                const list = await this.io.fetchUserPosts(ctx, {secUid}, {...this.#crawlOpts(),
+                    untilId: this.store.oldest(secUid)?.awemeId, maxScrolls: Math.max(1, Number(this.cfg.maxScrolls) || 20)});
+                const v = pickBackfill(list.filter(a => !this.ids.has(String(a.aweme_id))), this.store, secUid);
+                if (v) return {secUid, aweme: v};
+                log(TAG, `Kênh ${secUid} không còn video cũ chưa đăng`);
+            } catch (err) {
+                if (!this.running) return null;
+                this.lastError = err.message;
+                logError(TAG, `Lấy video cũ kênh ${secUid} lỗi: ${err.message}`);
+            }
+        }
+        return null;
+    }
+
+    // BR-15: lần lượt mọi từ khoá theo thứ tự ngẫu nhiên → video đầu tiên chưa crawl; hết từ khoá → null
+    async nextProduct(ctx) {
+        for (const keyword of shuffle(this.keywords, this.rand)) {
+            if (!this.running) return null;
+            try {
+                const list = await this.io.cachedSearch(ctx, {keyword}, PRODUCT_SEARCH_MAX, this.#crawlOpts());
+                const v = list.find(a => !this.#known(a.aweme_id));
+                if (v) return {secUid: v.author?.sec_uid || '-', aweme: v};
+                log(TAG, `Từ khoá "${keyword}": không còn video chưa crawl`);
+            } catch (err) {
+                if (!this.running) return null;
+                this.lastError = err.message;
+                logError(TAG, `Tìm từ khoá "${keyword}" lỗi: ${err.message}`);
+            }
+        }
+        return null;
+    }
+
+    // Ghi "processing" trước khi tải → Việt hoá (vlog cho phép không sub) → đăng TikTok → ghi posted/failed
+    async postDouyin(ctx, {secUid, aweme}, kind) {
+        const id = String(aweme.aweme_id);
+        this.store.add(secUid, aweme, 'processing');
+        this.ids.add(id, 'Douyin');
+        let info = aweme, res = null, ok = false;
+        try {
+            if (!info.video) info = await this.io.fetchDetail(ctx, {awemeId: id}, {dataDir: this.cfg.dataDir});
+            const headers = await this.io.douyinHeaders(ctx);
+            res = await this.io.localizeOne(ctx, this.env, info, {quality: '720', headers, dataDir: this.cfg.dataDir, cfg: this.cfg,
+                allowNoSub: kind === 'vlog', isRunning: () => this.running, onChild: p => this.child = p});
+            if (!res.output) throw new Error(res.error ?? 'Không render được video');
+            if (!this.running) throw new Error('Đã dừng');
+            await this.io.uploadToTiktok(ctx, res.output, this.cfg.douyinCaption || this.cfg.caption || '');
+            ok = true;
+        } catch (err) {
+            if (this.running) {
+                this.lastError = `${id}: ${err.message}`;
+                logError(TAG, `Đăng TikTok lỗi ${this.lastError}`);
+            }
+        } finally {
+            this.child = null;
+            for (const f of [res?.file, res?.output]) if (f) fs.rmSync(f, {force: true});
+            if (res?.file) fs.rmSync(res.file.replace(/\.[^.\\/]+$/, '') + '.captions.json', {force: true});
+        }
+        this.store.add(secUid, info, ok ? 'posted' : 'failed');
+        if (ok) {
+            logOk(TAG, `✅ Đã đăng TikTok ${id}`);
+            await this.#notify(`✅ Đăng TikTok thành công (${KIND_TEXT[kind]})\nID video: ${id}`);
+        }
+        return ok;
+    }
+
+    #crawlOpts() {
+        return {dataDir: this.cfg.dataDir, isRunning: () => this.running};
+    }
+
+    #known(id) {
+        return this.store.has(String(id)) || this.ids.has(String(id));
+    }
+
+    #withLock(fn) {
+        const run = this.#lock.then(fn);
+        this.#lock = run.catch(() => {});
+        return run;
+    }
+
+    #emitPlan() {
+        bus.emit('douyinPlan', this.plan.map(e => ({...e})));
+    }
+
+    async #notify(text) {
+        try {
+            await this.io.sendTelegram(this.cfg, text);
+        } catch (err) {
+            logWarn('TELEGRAM', err.message);
+        }
+    }
+
+    // Ngủ từng đoạn ≤ 1 phút (máy ngủ dậy không lệch giờ hẹn), stop() đánh thức ngay
+    async #sleepUntil(at) {
+        while (this.running && this.now() < at) {
+            await new Promise(resolve => {
+                const timer = setTimeout(resolve, Math.min(at - this.now(), 60_000));
+                this.#wake = () => {
+                    clearTimeout(timer);
+                    resolve();
+                };
+            });
+        }
+    }
+}

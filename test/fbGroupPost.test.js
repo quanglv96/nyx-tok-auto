@@ -385,6 +385,33 @@ test('autoRunTabs: .env cũ có AUTO_RUN=true, chưa có khoá mới → chỉ t
     assert.deepEqual(autoRunTabs(cfg), ['video']);
 });
 
+test('FEAT-024 TC-42 autoRunTabs: tick tự chạy TikTok → có tab tiktok sau video, group; bỏ tick → không', async () => {
+    register('data:text/javascript,' + encodeURIComponent(hooks));
+    const {autoRunTabs} = await import('../src/config.js');
+    assert.deepEqual(autoRunTabs({douyinAutoRun: true}), ['tiktok']);
+    assert.deepEqual(autoRunTabs({autoRun: true, fbGroupAutoRun: true, douyinAutoRun: true}), ['video', 'fbgroup', 'tiktok']);
+    assert.deepEqual(autoRunTabs({autoRun: true, douyinAutoRun: false}), ['video']);
+});
+
+test('FEAT-024 TC-23 .env cũ có kênh, từ khoá và DOUYIN_ENABLED → giữ kênh, từ khoá; khoá bỏ không gây lỗi', async () => {
+    register('data:text/javascript,' + encodeURIComponent(hooks));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-cfg-'));
+    globalThis.__electronPaths = {userData: path.join(tmp, 'user'), documents: tmp};
+    fs.mkdirSync(path.join(tmp, 'user'));
+    const envFile = path.join(tmp, 'NTT Auto', '.env');
+    fs.mkdirSync(path.dirname(envFile));
+    fs.writeFileSync(envFile, 'DOUYIN_ENABLED=true\nDOUYIN_CHANNELS="https://www.douyin.com/user/A\\nhttps://www.douyin.com/user/B"\nDOUYIN_KEYWORDS="k1\\nk2"\n');
+    const {loadConfig, saveConfig} = await import('../src/config.js');
+    saveConfig({douyinTimes: '08:00-09:00'});
+    const cfg = loadConfig();
+    assert.equal(cfg.douyinChannels, 'https://www.douyin.com/user/A\nhttps://www.douyin.com/user/B');
+    assert.equal(cfg.douyinKeywords, 'k1\nk2');
+    assert.equal(cfg.douyinTimes, '08:00-09:00');
+    assert.equal(cfg.douyinCaption, '');
+    assert.ok(!('douyinEnabled' in cfg));
+    assert.doesNotMatch(fs.readFileSync(envFile, 'utf8'), /DOUYIN_ENABLED/);
+});
+
 test('exclusiveRound: xong lượt (kể cả lỗi mở Chrome) thì nhả cờ và đóng Chrome group', async () => {
     groupRun.busy = false;
     const ctx = fakeCtx(fakePage());

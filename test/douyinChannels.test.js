@@ -9,6 +9,7 @@ import {ChannelStore, pickNew, pickBackfill, parseChannel, loadQueue, saveQueue,
     from '../src/douyin-channels.js';
 import {localizeOne} from '../src/douyin-localize.js';
 import {IdStore, Pipeline} from '../src/pipeline.js';
+import {TiktokScheduler, checkTiktokConfig} from '../src/tiktokSchedule.js';
 import {fetchVideo} from '../src/douyinFetch.js';
 import {bus} from '../src/logger.js';
 
@@ -22,14 +23,22 @@ const storeWith = (secUid, ...vs) => {
 };
 
 // ---------- TC-1 form cấu hình ----------
-test('TC-1 khoá cấu hình Douyin có trong FIELDS và có ô nhập cùng id', () => {
-    const src = f => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
+const src = f => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
+
+test('TC-1, LOGIC-02 TC-22 khoá Douyin có trong defaults, FIELDS và ô nhập nằm trong dlgTiktok; dlgVideo không còn ô Douyin', () => {
     const fields = /const FIELDS = \[([\s\S]*?)\];/.exec(src('renderer.js'))[1];
     const html = src('index.html');
-    for (const k of ['douyinEnabled', 'douyinChannels', 'douyinKeywords']) {
+    const dialog = id => html.slice(html.indexOf(`id="${id}"`), html.indexOf('</dialog>', html.indexOf(`id="${id}"`)));
+    for (const k of ['douyinChannels', 'douyinKeywords', 'douyinTimes', 'douyinCaption', 'douyinAutoRun']) {
         assert.ok(fields.includes(`'${k}'`), `${k} thiếu trong FIELDS`);
-        assert.ok(html.includes(`id="${k}"`), `${k} thiếu ô nhập`);
+        assert.ok(dialog(k === 'douyinAutoRun' ? 'dlgCommon' : 'dlgTiktok').includes(`id="${k}"`), `${k} thiếu ô nhập`);
         assert.match(src('config.js'), new RegExp(`\\b${k}:`));
+    }
+    assert.doesNotMatch(dialog('dlgVideo'), /id="douyin/);
+    for (const f of ['config.js', 'renderer.js', 'index.html']) assert.ok(!src(f).includes('douyinEnabled'), f);
+    assert.match(src('renderer.js'), /hourGrid\('tiktokHourGrid', 'douyinTimes', 'tiktokHourCount'\)/);
+    for (const id of ['tiktokHourGrid', 'tiktokHourCount', 'btnTiktokStart', 'btnTiktokStop', 'tiktokChip']) {
+        assert.ok(html.includes(`id="${id}"`), id);
     }
 });
 
@@ -153,15 +162,24 @@ test('TC-11 sản phẩm không có sub → không render, trả lỗi "không c
     assert.equal((await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, io})).output, '/v/a_vi.mp4.music.mp4');
 });
 
-// ---------- Pipeline ----------
-function makePipeline(cfg = {}, opts = {}) {
+// ---------- Pipeline (tab Facebook) với cấu hình còn kênh + từ khoá Douyin ----------
+function makePipeline(cfg = {}) {
     const dir = tmp();
     const p = new Pipeline({tiktokEnabled: true, fbEnabled: true, dataDir: dir, douyinEnabled: true,
         douyinChannels: 'https://www.douyin.com/user/A\nhttps://www.douyin.com/user/B', douyinKeywords: 'k1', ...cfg},
-    {ffmpeg: 'ff'}, {getDouyinCtx: async () => 'dctx'});
-    Object.assign(p, {running: true, ids: new IdStore(path.join(dir, 'ids.txt')),
-        dyStore: new ChannelStore(path.join(dir, 'douyin', 'channels.txt')), queueFile: path.join(dir, 'douyin', 'queue.json')});
-    p.calls = {tiktok: [], facebook: [], localize: [], fetch: []};
+    {ffmpeg: 'ff'});
+    return Object.assign(p, {running: true, ids: new IdStore(path.join(dir, 'ids.txt'))});
+}
+
+// ---------- TiktokScheduler ----------
+// opts: dir, now, rand, kill, channels {secUid: list | Error}, search (list | {từ khoá: list | Error}), localizeFail [id]
+function makeScheduler(cfg = {}, opts = {}) {
+    const dir = opts.dir ?? tmp();
+    const p = new TiktokScheduler({dataDir: dir, caption: '#chung', douyinTimes: '08:00-09:00',
+        douyinChannels: 'https://www.douyin.com/user/A\nhttps://www.douyin.com/user/B', douyinKeywords: 'k1', ...cfg},
+    {openCtx: async () => 'dctx', getEnv: async () => ({ffmpeg: 'ff'}), now: opts.now, rand: opts.rand, kill: opts.kill});
+    p.running = true;
+    p.calls = {tiktok: [], captions: [], localize: [], fetch: [], search: [], telegram: []};
     const channels = opts.channels ?? {A: [V.v3, V.v2, V.v1], B: []};
     p.io = {
         ...p.io,
@@ -171,7 +189,12 @@ function makePipeline(cfg = {}, opts = {}) {
             return channels[secUid] ?? [];
         },
         fetchDetail: async (ctx, {awemeId}) => ({...(Object.values(V).find(v => v.aweme_id === awemeId) ?? aw(awemeId, 1))}),
-        cachedSearch: async () => opts.search ?? [],
+        cachedSearch: async (ctx, {keyword}) => {
+            p.calls.search.push(keyword);
+            const found = Array.isArray(opts.search) ? opts.search : opts.search?.[keyword] ?? [];
+            if (found instanceof Error) throw found;
+            return found;
+        },
         douyinHeaders: async () => ({}),
         localizeOne: async (ctx, env, aweme, o) => {
             p.calls.localize.push({id: aweme.aweme_id, allowNoSub: o.allowNoSub});
@@ -180,15 +203,17 @@ function makePipeline(cfg = {}, opts = {}) {
             fs.writeFileSync(output, 'x');
             return {file: output, output};
         },
-        uploadToTiktok: async (ctx, file) => { p.calls.tiktok.push(file); },
-        uploadToFacebook: async (ctx, file) => { p.calls.facebook.push(file); },
+        uploadToTiktok: async (ctx, file, caption) => { p.calls.tiktok.push(file); p.calls.captions.push(caption); },
+        sendTelegram: async (c, text) => { p.calls.telegram.push(text); return true; },
     };
     return p;
 }
+const at = (d, h, m = 0) => new Date(2026, 11, d, h, m).getTime(); // tháng 12/2026, giờ máy
+const slotAt = (d, h) => ({start: at(d, h), end: at(d, h + 1), at: at(d, h, 30)});
 const queueOf = p => JSON.parse(fs.readFileSync(p.queueFile, 'utf8')).map(q => q.awemeId);
 
 test('TC-3/TC-6/AC-9 checkChannels: video mới vào hàng chờ không trùng; link sai chỉ cảnh báo, kênh lỗi không chặn kênh khác', async () => {
-    const p = makePipeline({douyinChannels: 'https://www.douyin.com/user/A\nhttps://x.com/user/bad\nhttps://www.douyin.com/user/E\n'
+    const p = makeScheduler({douyinChannels: 'https://www.douyin.com/user/A\nhttps://x.com/user/bad\nhttps://www.douyin.com/user/E\n'
         + 'https://www.douyin.com/user/B'}, {channels: {A: [V.v3, V.v2], E: new DouyinSessionError('HTTP 403'), B: [V.v4]}});
     await p.checkChannels();
     assert.deepEqual(p.calls.fetch.map(c => c.secUid), ['A', 'E', 'B']);
@@ -198,55 +223,59 @@ test('TC-3/TC-6/AC-9 checkChannels: video mới vào hàng chờ không trùng; 
 });
 
 test('TC-4 checkChannels: video mới nhất đã đăng → không thêm vào hàng chờ', async () => {
-    const p = makePipeline();
-    p.dyStore.add('A', V.v3, 'posted');
+    const p = makeScheduler();
+    p.store.add('A', V.v3, 'posted');
     await p.checkChannels();
     assert.ok(!fs.existsSync(p.queueFile));
 });
 
-test('TC-18 Douyin tắt / kênh trống → không bật Douyin; chỉ có từ khoá vẫn bật Douyin', () => {
-    assert.equal(makePipeline({douyinEnabled: false}).douyinOn, false);
-    assert.equal(makePipeline({douyinChannels: '', douyinKeywords: ''}).douyinOn, false);
-    assert.equal(makePipeline({douyinChannels: ''}).douyinOn, true);
-    assert.equal(makePipeline({tiktokEnabled: false}).douyinOn, false); // Douyin chỉ đăng TikTok
+test('LOGIC-02 TC-24 thiếu khung giờ, kênh, từ khoá → lỗi nêu đủ mục; mọi link kênh sai = thiếu kênh', () => {
+    assert.throws(() => checkTiktokConfig({}), /chưa có khung giờ, link kênh Douyin hợp lệ, từ khoá sản phẩm$/);
+    const ok = {douyinTimes: '08:00-09:00', douyinChannels: 'https://www.douyin.com/user/A', douyinKeywords: 'k1'};
+    assert.throws(() => checkTiktokConfig({...ok, douyinChannels: 'https://x.com/user/a\nhttps://www.douyin.com/video/7312345678901234567'}),
+        /chưa có link kênh Douyin hợp lệ$/);
+    assert.throws(() => checkTiktokConfig({...ok, douyinTimes: ''}), /chưa có khung giờ$/);
+    assert.throws(() => checkTiktokConfig({...ok, douyinKeywords: ' \n'}), /chưa có từ khoá sản phẩm$/);
+    assert.deepEqual(checkTiktokConfig({...ok, douyinChannels: `${ok.douyinChannels}\nhttps://x.com/bad`}),
+        {slots: [{start: 480, end: 540}], channels: ['A'], keywords: ['k1']});
 });
 
-test('AC-2/AC-5/TC-12 vlog từ hàng chờ: chỉ đăng TikTok dù Facebook bật, ghi posted', async () => {
-    const p = makePipeline();
+test('AC-2/AC-5/TC-12 vlog từ hàng chờ: đăng TikTok, ghi posted', async () => {
+    const p = makeScheduler();
     await p.checkChannels();
     const pick = await p.nextVlog('dctx');
     assert.deepEqual(pick.aweme.aweme_id, '1003');
     assert.equal(await p.postDouyin('dctx', pick, 'vlog'), true);
     assert.equal(p.calls.tiktok.length, 1);
-    assert.equal(p.calls.facebook.length, 0);
+    assert.deepEqual(p.calls.captions, ['#chung']); // D-11: chưa nhập douyinCaption → caption chung
     assert.equal(p.calls.localize[0].allowNoSub, true);
-    const again = new ChannelStore(p.dyStore.file);
+    const again = new ChannelStore(p.store.file);
     assert.deepEqual(again.items.get('1003'), {secUid: 'A', awemeId: '1003', createTime: 300, status: 'posted'});
     assert.ok(!fs.existsSync(path.join(p.cfg.dataDir, '1003.mp4')));
 });
 
 test('TC-7/TC-8 hàng chờ trống → video cũ hơn video cũ nhất đã đăng; mọi kênh hết → null', async () => {
-    const p = makePipeline();
-    p.dyStore.add('A', V.v3, 'posted');
-    p.dyStore.add('A', V.v2, 'posted');
+    const p = makeScheduler();
+    p.store.add('A', V.v3, 'posted');
+    p.store.add('A', V.v2, 'posted');
     p.rand = () => 0.99; // shuffle giữ thứ tự A, B
     const pick = await p.nextVlog('dctx');
     assert.equal(pick.aweme.aweme_id, '1001');
     assert.deepEqual(p.calls.fetch.find(c => c.secUid === 'A').untilId, '1002');
-    p.dyStore.add('A', V.v1, 'posted');
+    p.store.add('A', V.v1, 'posted');
     assert.equal(await p.nextVlog('dctx'), null);
 });
 
 test('TC-15 đăng lỗi → ghi failed, khởi động lại không chọn lại video đó', async () => {
-    const p = makePipeline({}, {localizeFail: ['1003']});
+    const p = makeScheduler({}, {localizeFail: ['1003']});
     assert.equal(await p.postDouyin('dctx', {secUid: 'A', aweme: V.v3}, 'vlog'), false);
-    const again = new ChannelStore(p.dyStore.file);
+    const again = new ChannelStore(p.store.file);
     assert.equal(again.items.get('1003').status, 'failed');
     assert.equal(pickNew([V.v3], again), null);
 });
 
 test('AC-4/TC-10 sản phẩm theo từ khoá: bỏ video đã crawl; toàn video đã crawl → null', async () => {
-    const p = makePipeline({}, {search: [V.v1, V.v2]});
+    const p = makeScheduler({}, {search: [V.v1, V.v2]});
     p.ids.add('1001', 'Douyin');
     assert.equal((await p.nextProduct('dctx')).aweme.aweme_id, '1002');
     p.ids.add('1002', 'Douyin');
@@ -254,34 +283,27 @@ test('AC-4/TC-10 sản phẩm theo từ khoá: bỏ video đã crawl; toàn vide
 });
 
 test('TC-11 sản phẩm lỗi/không sub → thử video kế trong cùng khung', async () => {
-    const p = makePipeline({douyinChannels: ''}, {search: [V.v1, V.v2], localizeFail: ['1001']});
-    p.rand = () => 0.2;
-    assert.equal(await p.postRound([]), true);
+    const p = makeScheduler({douyinCaption: '#rieng'}, {search: [V.v1, V.v2], localizeFail: ['1001'], rand: () => 0.2});
+    assert.equal(await p.runSlot(slotAt(17, 8), 1), true);
     assert.deepEqual(p.calls.localize.map(c => c.id), ['1001', '1002']);
     assert.equal(p.calls.localize[0].allowNoSub, false);
+    assert.deepEqual(p.calls.captions, ['#rieng']);
 });
 
-test('TC-14 rand 0.2 → sản phẩm, 0.8 → vlog; vlog trống → sản phẩm cùng khung', async () => {
-    let p = makePipeline({}, {search: [V.v4]});
-    p.rand = () => 0.2;
-    assert.equal(await p.postRound([]), true);
+test('TC-14 rand 0.2 → sản phẩm, 0.8 → vlog', async () => {
+    let p = makeScheduler({}, {search: [V.v4], rand: () => 0.2});
+    assert.equal(await p.runSlot(slotAt(17, 8), 1), true);
     assert.deepEqual(p.calls.localize.map(c => c.id), ['1004']);
 
-    p = makePipeline({}, {search: [V.v4]});
-    p.rand = () => 0.8;
-    assert.equal(await p.postRound([]), true);
+    p = makeScheduler({}, {search: [V.v4], rand: () => 0.8});
+    assert.equal(await p.runSlot(slotAt(17, 8), 1), true);
     assert.deepEqual(p.calls.localize.map(c => c.id), ['1003']); // kênh A chưa đăng gì → video mới nhất
-
-    p = makePipeline({}, {search: [V.v4], channels: {A: [], B: []}});
-    p.rand = () => 0.8;
-    assert.equal(await p.postRound([]), true);
-    assert.deepEqual(p.calls.localize.map(c => c.id), ['1004']);
 });
 
 // ---------- BR-2 hẹn giờ kiểm kênh, TC-17 Telegram, TC-18 ----------
 test('BR-2/AC-2 kiểm kênh ngay lúc bắt đầu, lặp mỗi 60 phút, dừng thì không kiểm nữa', t => {
     t.mock.timers.enable({apis: ['setInterval']});
-    const p = makePipeline();
+    const p = makeScheduler();
     let n = 0;
     p.checkChannels = () => { n++; };
     p.startChannelCheck();
@@ -297,29 +319,8 @@ test('BR-2/AC-2 kiểm kênh ngay lúc bắt đầu, lặp mỗi 60 phút, dừn
     assert.equal(n, 3);
 });
 
-test('TC-18 chỉ có từ khoá, không có kênh → không hẹn giờ kiểm kênh', t => {
-    t.mock.timers.enable({apis: ['setInterval']});
-    const p = makePipeline({douyinChannels: ''});
-    let n = 0;
-    p.checkChannels = () => { n++; };
-    p.startChannelCheck();
-    t.mock.timers.tick(2 * 60 * 60_000);
-    assert.equal(n, 0);
-    assert.equal(p.channelTimer, undefined);
-});
-
-test('TC-18 chỉ bật Douyin, không có URL Pinterest/XHS → vào lượt xen kẽ, không báo "danh sách URL trống"', async () => {
-    const p = makePipeline();
-    const rounds = [];
-    p.postRound = async urls => { rounds.push(urls); p.running = false; return true; };
-    await p.loop();
-    assert.deepEqual(rounds, [[]]);
-    const off = makePipeline({douyinEnabled: false});
-    await assert.rejects(off.loop(), /danh sách URL trống/);
-});
-
 test('TC-17 một kênh lỗi phiên → gửi Telegram kênh đó, các kênh khác vẫn kiểm', async () => {
-    const p = makePipeline({douyinChannels: 'https://www.douyin.com/user/A\nhttps://www.douyin.com/user/E\nhttps://www.douyin.com/user/B'},
+    const p = makeScheduler({douyinChannels: 'https://www.douyin.com/user/A\nhttps://www.douyin.com/user/E\nhttps://www.douyin.com/user/B'},
         {channels: {A: [V.v3], E: new DouyinSessionError('HTTP 403'), B: [V.v4]}});
     const sent = [];
     p.io.sendTelegram = async (cfg, text) => { sent.push(text); return true; };
@@ -328,6 +329,203 @@ test('TC-17 một kênh lỗi phiên → gửi Telegram kênh đó, các kênh k
     assert.equal(sent.length, 1);
     assert.match(sent[0], /Douyin lỗi kiểm kênh\nE\n[\s\S]*HTTP 403/);
     assert.deepEqual(queueOf(p), ['1003', '1004']);
+});
+
+// ================= FEAT-024 LOGIC-02: lịch đăng TikTok =================
+const TIMES3 = '08:00-09:00, 12:00-13:00, 20:00-21:00';
+
+// Chạy lịch với đồng hồ giả: mỗi lần phát douyinPlan thì nhảy tới mục pending kế (wake đổi được giờ thức dậy);
+// đủ `limit` mục đã xử lý (mặc định = hết ngày đầu) thì Dừng. clock.t phải là nguồn giờ của p
+async function runSchedule(p, clock, {limit, wake = e => e.at} = {}) {
+    const emits = [];
+    const on = list => {
+        emits.push(list);
+        if (!p.running) return;
+        if (list.filter(e => e.status !== 'pending').length >= (limit ?? emits[0].length)) return p.stop();
+        const next = list.find(e => e.status === 'pending');
+        if (next) clock.t = Math.max(clock.t, wake(next));
+    };
+    bus.on('douyinPlan', on);
+    try {
+        await p.start();
+    } finally {
+        bus.off('douyinPlan', on);
+    }
+    return emits;
+}
+const statuses = list => list.map(e => e.status);
+
+test('LOGIC-02 TC-25 5 khung chạy từ 00:00 → 5 mục pending, mỗi mốc nằm trong khung của nó; Dừng → bỏ khỏi lịch', async () => {
+    const clock = {t: at(17, 0)};
+    const hours = [6, 9, 12, 18, 21];
+    const p = makeScheduler({douyinTimes: hours.map(h => `${h}:00-${h + 1}:00`).join(', ')}, {now: () => clock.t});
+    const emits = await runSchedule(p, clock, {limit: 0});
+    assert.deepEqual(statuses(emits[0]), Array(5).fill('pending'));
+    emits[0].forEach((e, i) => assert.ok(e.at >= at(17, hours[i]) && e.at < at(17, hours[i] + 1), String(i)));
+    assert.deepEqual(emits.at(-1), []);
+    assert.equal(p.calls.tiktok.length, 0);
+});
+
+test('LOGIC-02 TC-26 "Lịch đã lên" gộp lịch video, group và TikTok, xếp theo giờ', () => {
+    const r = src('renderer.js');
+    const code = r.slice(r.indexOf('const fmtTime = ts'), r.indexOf("ipcRenderer.on('state'"));
+    const handlers = {};
+    let rows = [];
+    new Function('$', 'document', 'ipcRenderer', code)(() => ({replaceChildren: (...els) => { rows = els; }}),
+        {createElement: () => ({})}, {on: (ch, h) => { handlers[ch] = h; }});
+    handlers.plan(null, [{at: 300, status: 'pending', text: 'video'}]);
+    handlers.groupPlan(null, [{at: 100, status: 'done', text: 'group'}]);
+    handlers.douyinPlan(null, [{at: 200, status: 'skip', text: 'tiktok'}]);
+    assert.deepEqual(rows.map(e => e.textContent.split(' ').pop()), ['group', 'tiktok', 'video']);
+    assert.match(src('main.js'), /'groupPlan', 'douyinPlan'\]\) bus\.on/);
+});
+
+test('LOGIC-02 TC-27 rand luôn ra video crawl, 3 khung → khung 1, 2 crawl, khung 3 bắt buộc sản phẩm', async () => {
+    const clock = {t: at(17, 0)};
+    const p = makeScheduler({douyinTimes: TIMES3}, {now: () => clock.t, rand: () => 0.9, search: [V.v4]});
+    const emits = await runSchedule(p, clock);
+    assert.deepEqual(p.calls.localize, [{id: '1003', allowNoSub: true}, {id: '1002', allowNoSub: true}, {id: '1004', allowNoSub: false}]);
+    assert.deepEqual(statuses(emits.at(-1)), ['done', 'done', 'done']);
+    assert.equal(p.state.productDay, '2026-12-17');
+});
+
+test('LOGIC-02 TC-28 khung 1 đã đăng sản phẩm, rand ra crawl → khung cuối là crawl', async () => {
+    const p = makeScheduler({}, {rand: () => 0.2, search: [V.v4]});
+    assert.equal(await p.runSlot(slotAt(17, 8), 1), true);
+    p.rand = () => 0.9;
+    assert.equal(await p.runSlot(slotAt(17, 20), 0), true);
+    assert.deepEqual(p.calls.localize.map(c => c.allowNoSub), [false, true]);
+});
+
+test('LOGIC-02 TC-29 chỉ tick 1 khung → luôn là sản phẩm', async () => {
+    const clock = {t: at(17, 0)};
+    const p = makeScheduler({}, {now: () => clock.t, rand: () => 0.9, search: [V.v4, V.v2]});
+    const emits = await runSchedule(p, clock, {limit: 2}); // 2 ngày liên tiếp
+    assert.deepEqual(p.calls.localize.map(c => c.allowNoSub), [false, false]);
+    assert.deepEqual(emits.at(-1).map(e => new Date(e.at).getDate()), [17, 18]);
+});
+
+test('LOGIC-02 TC-30 sản phẩm đăng lỗi → chưa tính có sản phẩm, khung cuối vẫn bị ép', async () => {
+    const p = makeScheduler({}, {rand: () => 0.2, search: [V.v4], localizeFail: ['1004']});
+    assert.equal(await p.runSlot(slotAt(17, 8), 1), false);
+    p.rand = () => 0.9;
+    assert.equal(p.state.productDay, '');
+    assert.equal(p.pickKind(slotAt(17, 20), 0), 'product');
+});
+
+test('LOGIC-02 TC-31 khung 23:00 đăng xong sau 0 giờ tính cho ngày của khung; ngày mới tính lại', async () => {
+    const p = makeScheduler({}, {now: () => at(18, 0, 30), rand: () => 0.9, search: [V.v4]});
+    assert.equal(await p.runSlot(slotAt(17, 23), 0), true);
+    assert.equal(p.state.productDay, '2026-12-17');
+    assert.equal(p.pickKind(slotAt(17, 23), 0), 'vlog');
+    assert.equal(p.pickKind(slotAt(18, 8), 0), 'product');
+});
+
+test('LOGIC-02 TC-32 từ khoá A hết video hoặc lỗi, B còn → lấy video của B, thứ tự từ khoá nào cũng vậy', async () => {
+    for (const a of [[V.v1], new Error('HTTP 500')]) for (const r of [0, 0.99]) {
+        const p = makeScheduler({douyinKeywords: 'A\nB'}, {rand: () => r, search: {A: a, B: [V.v2]}});
+        p.ids.add('1001', 'Douyin');
+        assert.equal((await p.nextProduct('dctx')).aweme.aweme_id, '1002');
+    }
+});
+
+test('LOGIC-02 TC-33 mọi từ khoá hết video → bỏ khung, 1 Telegram mỗi khung, không lấy video crawl, khung sau vẫn chạy', async () => {
+    const clock = {t: at(17, 0)};
+    const p = makeScheduler({douyinTimes: TIMES3, douyinKeywords: 'A\nB'}, {now: () => clock.t, rand: () => 0.2});
+    p.nextVlog = async () => assert.fail('không được lấy video crawl');
+    const emits = await runSchedule(p, clock);
+    assert.deepEqual(statuses(emits.at(-1)), ['skip', 'skip', 'skip']);
+    assert.equal(p.calls.search.length, 6);
+    assert.equal(p.calls.telegram.length, 3);
+    assert.match(p.calls.telegram[0], /Bỏ khung[\s\S]*video sản phẩm[\s\S]*không còn video/);
+    assert.equal(p.calls.tiktok.length, 0);
+});
+
+test('LOGIC-02 TC-34 đăng lỗi 3 video liên tiếp → dừng thử, 1 Telegram kèm lý do, không đổi loại', async () => {
+    const p = makeScheduler({}, {rand: () => 0.2, search: [V.v1, V.v2, V.v3, V.v4], localizeFail: ['1001', '1002', '1003', '1004']});
+    p.nextVlog = async () => assert.fail('không được đổi loại');
+    assert.equal(await p.runSlot(slotAt(17, 8), 1), false);
+    assert.deepEqual(p.calls.localize.map(c => c.id), ['1001', '1002', '1003']);
+    assert.equal(p.calls.telegram.length, 1);
+    assert.match(p.calls.telegram[0], /1003: tải lỗi/);
+});
+
+test('LOGIC-02 TC-35 hết video crawl → bỏ khung, báo Telegram, không thay bằng sản phẩm; khung sau vẫn chạy', async () => {
+    const clock = {t: at(17, 0)};
+    const p = makeScheduler({douyinTimes: TIMES3}, {now: () => clock.t, rand: () => 0.9, channels: {A: [], B: []}, search: [V.v4]});
+    const emits = await runSchedule(p, clock);
+    assert.deepEqual(statuses(emits.at(-1)), ['skip', 'skip', 'done']);
+    assert.equal(p.calls.search.length, 1); // chỉ khung cuối (bắt buộc sản phẩm) tìm từ khoá
+    assert.equal(p.calls.telegram.filter(t => /Bỏ khung[\s\S]*video crawl/.test(t)).length, 2);
+});
+
+test('LOGIC-02 TC-36 tab Facebook còn cấu hình Douyin → chỉ crawl URL Pinterest, không có luồng hay Chrome Douyin', async () => {
+    const p = makePipeline({pinterestEnabled: true, searchUrls: 'https://www.pinterest.com/search/videos/?q=a'});
+    let touched = 0;
+    p.ctx = new Proxy({}, {get: () => { touched++; p.running = false; throw new Error('dừng test'); }});
+    await p.loop();
+    assert.ok(touched >= 1);
+    assert.doesNotMatch(src('pipeline.js'), /douyin/i);
+    const main = src('main.js');
+    assert.doesNotMatch(main.slice(main.indexOf('async function startPipeline'), main.indexOf("ipcMain.handle('start'")), /douyin/i);
+});
+
+test('LOGIC-02 TC-37 không có URL Pinterest/Xiaohongshu → báo chưa có nguồn crawl dù đã nhập kênh Douyin', async () => {
+    await assert.rejects(makePipeline().loop(), /Chưa bật nguồn crawl nào \(Pinterest \/ Xiaohongshu\)/);
+});
+
+test('LOGIC-02 TC-38 tạo lại lịch sau khi khung 08:00 đã chạy → không hẹn lại, vẫn nhớ hôm nay đã có sản phẩm', async () => {
+    const dir = tmp();
+    const clock = {t: at(17, 7)};
+    const cfg = {douyinTimes: '08:00-09:00, 20:00-21:00'};
+    await runSchedule(makeScheduler(cfg, {dir, now: () => clock.t, rand: () => 0.2, search: [V.v4]}), clock, {limit: 1});
+    assert.ok(clock.t < at(17, 9));
+    const p = makeScheduler(cfg, {dir, now: () => clock.t, rand: () => 0.9});
+    assert.equal(p.pickKind(slotAt(17, 20), 0), 'vlog');
+    const emits = await runSchedule(p, clock, {limit: 0});
+    assert.deepEqual(emits[0].map(e => new Date(e.at).getHours()), [20]);
+});
+
+test('LOGIC-02 TC-39 file trạng thái thiếu hoặc hỏng → coi như chưa chạy gì', () => {
+    const dir = tmp();
+    assert.deepEqual(makeScheduler({}, {dir}).state, {after: 0, productDay: ''});
+    for (const bad of ['{hỏng', 'null', '{"after":"x"}']) {
+        fs.writeFileSync(path.join(dir, 'douyin', 'schedule.json'), bad);
+        assert.deepEqual(makeScheduler({}, {dir}).state, {after: 0, productDay: ''}, bad);
+    }
+});
+
+test('LOGIC-02 TC-40 Dừng lúc chờ → thoát ngay; Dừng lúc lồng tiếng → kill tiến trình, không đăng TikTok', async () => {
+    const waiting = makeScheduler({}, {now: () => at(17, 0)});
+    const t = Date.now();
+    const done = waiting.start();
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(statuses(waiting.plan)[0], 'pending');
+    waiting.stop();
+    await done;
+    assert.ok(Date.now() - t < 1500);
+    assert.deepEqual(waiting.plan, []);
+
+    const killed = [];
+    const p = makeScheduler({}, {rand: () => 0.2, search: [V.v4], kill: c => killed.push(c.pid)});
+    p.io.localizeOne = async (ctx, env, aweme, o) => {
+        o.onChild({pid: 7});
+        p.stop();
+        return {file: null, output: path.join(p.cfg.dataDir, 'x.mp4')};
+    };
+    assert.equal(await p.runSlot(slotAt(17, 8), 0), false);
+    assert.deepEqual(killed, [7]);
+    assert.equal(p.calls.tiktok.length, 0);
+    assert.equal(p.calls.telegram.length, 0);
+});
+
+test('LOGIC-02 TC-41 tới lượt khi khung đã quá giờ → bỏ khung, báo Telegram, không đăng dồn', async () => {
+    const clock = {t: at(17, 0)};
+    const p = makeScheduler({douyinTimes: TIMES3}, {now: () => clock.t, rand: () => 0.2, search: [V.v4, V.v2]});
+    const emits = await runSchedule(p, clock, {wake: e => (e.at < at(17, 9) ? at(17, 10) : e.at)});
+    assert.deepEqual(statuses(emits.at(-1)), ['skip', 'done', 'done']);
+    assert.equal(p.calls.localize.length, 2);
+    assert.equal(p.calls.telegram.filter(t => /quá giờ/.test(t)).length, 1);
 });
 
 // ================= FEAT-024: 3 nút test Douyin theo kênh =================
