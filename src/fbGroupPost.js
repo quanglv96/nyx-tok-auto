@@ -5,12 +5,12 @@ import fs from 'fs';
 import path from 'path';
 import {bus, log, logOk, logWarn, logError} from './logger.js';
 import {parseSchedule, planDay, fmtTime} from './pipeline.js';
-import {parseMinutes, humanSession} from './human.js';
+import {humanSession} from './human.js';
 
 const TAG = 'FBGROUP';
 const MAX_GROUPS = 10;
-const GAP_MIN_MS = 2 * 60_000;
-const GAP_MAX_MS = 5 * 60_000;
+const GAP_MIN_MS = 60_000;
+const GAP_MAX_MS = 3 * 60_000;
 const DAY_MS = 24 * 3600_000;
 const PLAN_TEXT = 'Đăng group Facebook';
 const IMAGE_EXT = /\.(jpe?g|png|webp)$/i;
@@ -128,16 +128,10 @@ export async function postToGroup(page, url, {content, images}) {
     if (!closed) throw new Error('Đã bấm Đăng nhưng hộp soạn bài không đóng');
 }
 
-// BR-14: nghỉ giữa 2 group = 1 phiên lướt Facebook, thời lượng theo human action tab video (humanMinutes).
-// Thời lượng sai dạng → chờ im 2–5 phút
+// BUG-006 BR-1: nghỉ giữa 2 group = 1 phiên lướt Facebook ngẫu nhiên 1–3 phút,
+// không theo thời lượng lướt tab video (humanMinutes) để lượt group không chiếm giờ task khác
 export function groupGap(cfg, rand = Math.random) {
-    try {
-        const [lo, hi] = parseMinutes(cfg.humanMinutes);
-        return {ms: Math.round((lo + rand() * (hi - lo)) * 60_000), browse: true};
-    } catch (err) {
-        logWarn(TAG, `${err.message} → chờ im 2–5 phút giữa 2 group`);
-        return {ms: GAP_MIN_MS + Math.floor(rand() * (GAP_MAX_MS - GAP_MIN_MS)), browse: false};
-    }
+    return {ms: Math.round(GAP_MIN_MS + rand() * (GAP_MAX_MS - GAP_MIN_MS)), browse: true};
 }
 
 // Lướt Facebook bằng Page tới hết khoảng nghỉ; lướt lỗi/về sớm thì chờ nốt (BR-14), Dừng thì thôi chờ (BR-10)

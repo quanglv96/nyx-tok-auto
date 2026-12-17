@@ -83,7 +83,7 @@ test('checkGroupConfig: thiếu khung giờ / group / link Page → báo đủ m
 test('runRound: 12 group → chỉ 10 group đầu đúng thứ tự, mỗi group gõ bài và gắn mọi ảnh (TC-6)', async () => {
     const page = fakePage();
     const cfg = cfgOf(12);
-    const res = await runRound(fakeCtx(page), cfg, {sleep: async () => {}});
+    const res = await runRound(fakeCtx(page), cfg, {sleep: async () => {}, browse: async () => {}});
     assert.deepEqual(groupGotos(page), groupsOf(10));
     assert.equal(page.calls.goto[0], PAGE_URL); // chuyển Page trước khi đăng
     assert.equal(page.calls.typed.length, 10);
@@ -112,7 +112,7 @@ test('runRound: 3 group → đúng 2 phiên lướt facebook bằng tab đăng, 
     const res = await runRound(fakeCtx(page), cfgOf(3, {humanMinutes: '3-12', humanLikeRate: 20}), {...c.deps, rand: () => 0.5});
     assert.deepEqual(res, {ok: 3, fail: 0});
     assert.deepEqual(c.sessions.map(s => [s.site, s.posted, s.likeRate, s.ms]),
-        [['facebook', 1, 20, 7.5 * 60_000], ['facebook', 2, 20, 7.5 * 60_000]]);
+        [['facebook', 1, 20, 2 * 60_000], ['facebook', 2, 20, 2 * 60_000]]);
     assert.deepEqual(c.sleeps, []); // lướt đủ giờ → không chờ thêm
 });
 
@@ -125,45 +125,49 @@ test('runRound: 1 group → đăng 1 lần, không lướt, không chờ (TC-8)'
     assert.deepEqual(c.sleeps, []);
 });
 
-test('groupGap: "3-12" → phiên lướt trong [3, 12] phút (TC-22)', () => {
-    for (const r of [0, 0.5, 0.9999]) {
+// BUG-006: nghỉ giữa 2 group luôn lướt 1–3 phút, không lấy thời lượng lướt tab video (humanMinutes)
+const inGap = ms => ms >= 60_000 && ms <= 3 * 60_000;
+
+test('groupGap: tab video lướt "3-12" → nghỉ giữa 2 group 1–3 phút, có lướt (BUG-006 TC-1, TC-2)', () => {
+    assert.deepEqual(groupGap({humanMinutes: '3-12'}, () => 0), {ms: 60_000, browse: true});
+    for (const r of [0.5, 0.99, 0.9999]) {
         const gap = groupGap({humanMinutes: '3-12'}, () => r);
         assert.equal(gap.browse, true);
-        assert.ok(gap.ms >= 3 * 60_000 && gap.ms <= 12 * 60_000, `${gap.ms}`);
+        assert.ok(inGap(gap.ms), `${gap.ms}`);
     }
 });
 
-test('groupGap: "5" → phiên đúng 5 phút (TC-23)', () => {
-    for (const r of [0, 0.9999]) assert.deepEqual(groupGap({humanMinutes: '5'}, () => r), {ms: 5 * 60_000, browse: true});
-});
-
-test('runRound: thời lượng lướt trống/sai dạng → không lướt, chờ im 2–5 phút, lượt vẫn chạy tiếp (TC-24)', async () => {
-    for (const humanMinutes of ['', 'abc', '12-3', undefined]) {
+test('groupGap: thời lượng lướt tab video trống/sai dạng → vẫn lướt 1–3 phút, không lỗi (BUG-006 TC-3)', () => {
+    for (const humanMinutes of ['', 'abc', '12-3', '30', undefined]) {
         for (const r of [0, 0.9999]) {
             const gap = groupGap({humanMinutes}, () => r);
-            assert.equal(gap.browse, false);
-            assert.ok(gap.ms >= 2 * 60_000 && gap.ms <= 5 * 60_000, `${gap.ms}`);
+            assert.equal(gap.browse, true);
+            assert.ok(inGap(gap.ms), `${humanMinutes}: ${gap.ms}`);
         }
-        const page = fakePage();
-        const c = fakeClock(page);
-        const res = await runRound(fakeCtx(page), cfgOf(3, {humanMinutes}), {...c.deps, rand: () => 0.5});
-        assert.deepEqual(res, {ok: 3, fail: 0});
-        assert.deepEqual(c.sessions, []);
-        assert.equal(c.sleeps.length, 2);
-        assert.ok(c.sleeps.every(ms => ms >= 2 * 60_000 && ms <= 5 * 60_000), `${c.sleeps}`);
     }
 });
 
-test('runRound: phiên lướt ném lỗi hoặc về sớm → chờ nốt thời lượng rồi mới đăng group kế, không tính lỗi (TC-25)', async () => {
+test('runRound: 3 group, tab video lướt "3-12" → 2 phiên lướt, mỗi phiên kết thúc trong 1–3 phút (BUG-006 TC-4)', async () => {
+    for (const r of [0, 0.99]) {
+        const page = fakePage();
+        const c = fakeClock(page);
+        const res = await runRound(fakeCtx(page), cfgOf(3, {humanMinutes: '3-12'}), {...c.deps, rand: () => r});
+        assert.deepEqual(res, {ok: 3, fail: 0});
+        assert.equal(c.sessions.length, 2);
+        assert.ok(c.sessions.every(s => inGap(s.ms)), `${c.sessions.map(s => s.ms)}`);
+    }
+});
+
+test('runRound: phiên lướt ném lỗi hoặc về sớm → chờ nốt thời lượng rồi mới đăng group kế, không tính lỗi (TC-25, BUG-006 TC-5)', async () => {
     const cfg = cfgOf(2, {humanMinutes: '10'});
     const page1 = fakePage();
     const c1 = fakeClock(page1, async () => { throw new Error('newPage lỗi'); });
-    assert.deepEqual(await runRound(fakeCtx(page1), cfg, c1.deps), {ok: 2, fail: 0});
-    assert.deepEqual(c1.sleeps, [10 * 60_000]);
+    assert.deepEqual(await runRound(fakeCtx(page1), cfg, {...c1.deps, rand: () => 0.5}), {ok: 2, fail: 0});
+    assert.deepEqual(c1.sleeps, [2 * 60_000]);
     const page2 = fakePage();
-    const c2 = fakeClock(page2, async until => { c2.t = until - 4 * 60_000; });
-    assert.deepEqual(await runRound(fakeCtx(page2), cfg, c2.deps), {ok: 2, fail: 0});
-    assert.deepEqual(c2.sleeps, [4 * 60_000]);
+    const c2 = fakeClock(page2, async until => { c2.t = until - 60_000; });
+    assert.deepEqual(await runRound(fakeCtx(page2), cfg, {...c2.deps, rand: () => 0.5}), {ok: 2, fail: 0});
+    assert.deepEqual(c2.sleeps, [60_000]);
 });
 
 test('runRound: Dừng giữa phiên lướt → ngắt ngay, không chờ nốt, không đăng group kế (TC-26)', async () => {
@@ -179,7 +183,7 @@ test('runRound: Dừng giữa phiên lướt → ngắt ngay, không chờ nốt
 test('runRound: group 2 lỗi → group 3 vẫn đăng, Telegram "2 thành công, 1 lỗi" (TC-9)', async () => {
     const page = fakePage({failOn: [groupsOf(3)[1]]});
     const msgs = [];
-    const res = await runRound(fakeCtx(page), cfgOf(3), {sleep: async () => {}, notify: async t => msgs.push(t)});
+    const res = await runRound(fakeCtx(page), cfgOf(3), {sleep: async () => {}, browse: async () => {}, notify: async t => msgs.push(t)});
     assert.deepEqual(groupGotos(page), groupsOf(3));
     assert.equal(page.calls.typed.length, 2);
     assert.deepEqual(res, {ok: 2, fail: 1});
@@ -201,7 +205,7 @@ test('runRound: chuyển Page lỗi hoặc thiếu link → không đăng group 
 test('runRound: Dừng sau group 1 → không mở group 2 (TC-16)', async () => {
     const page = fakePage();
     let running = true;
-    await runRound(fakeCtx(page), cfgOf(3), {isRunning: () => running, sleep: async () => { running = false; }});
+    await runRound(fakeCtx(page), cfgOf(3), {isRunning: () => running, browse: async () => {}, sleep: async () => { running = false; }});
     assert.deepEqual(groupGotos(page), groupsOf(1));
 });
 
@@ -410,7 +414,8 @@ test('testRound: group 1 lỗi, Dừng lúc nghỉ trước group 2 → thoát t
     assert.equal(stopTestRound(), false); // không có lượt thử
     const page = fakePage({failOn: [groupsOf(3)[0]]});
     const t = Date.now();
-    const done = testRound(cfgOf(3, {humanMinutes: ''}), {openCtx: async () => fakeCtx(page)}); // nghỉ thật 2–5 phút
+    // lướt giả về ngay → nghỉ thật nốt 1–3 phút
+    const done = testRound(cfgOf(3, {humanMinutes: ''}), {openCtx: async () => fakeCtx(page), browse: async () => {}});
     await new Promise(r => setTimeout(r, 50));
     assert.equal(stopTestRound(), true);
     assert.deepEqual(await done, {ok: 0, fail: 1});
