@@ -52,9 +52,9 @@ async function stub(handler) {
 const json = body => (req, res) => { res.writeHead(200, {'Content-Type': 'application/json'}); res.end(JSON.stringify(body)); };
 const cfgFor = (dataDir, url) => ({dataDir, affApiUrl: url, affApiKey: 'k-aff', affCategory: 'meo', affMarketplace: 'SHOPEE'});
 
-function captureWarn() {
+function captureWarn(type = 'warn') {
     const lines = [];
-    const on = e => { if (e.type === 'warn') lines.push(e.msg); };
+    const on = e => { if (e.type === type) lines.push(e.msg); };
     bus.on('log', on);
     return {lines, stop: () => bus.off('log', on)};
 }
@@ -92,7 +92,7 @@ test('TC-28 loadLinks: admin trả 200 rỗng → rỗng, không dùng file cũ 
 test('TC-29 loadLinks: admin 500 / 401 / từ chối kết nối / giữ header quá giờ → link.update cũ, log có mã', async () => {
     const dir = tmpDir();
     writeOld(dir);
-    const warn = captureWarn();
+    const warn = captureWarn('error'); // FEAT-023 D-2: lỗi admin log mức error
     try {
         for (const status of [500, 401]) {
             const s = await stub((req, res) => { res.writeHead(status); res.end(); });
@@ -161,4 +161,119 @@ test('TC-32 refreshOnStartup: đã cấu hình admin → không crawl Beacons', 
     }
     assert.equal(logs.length, 1);
     assert.match(logs[0], /không crawl Beacons/);
+});
+
+// FEAT-023: log mọi lần lấy danh sách SP từ admin, không lộ API key
+const KEY = 'SECRET-X-aff';
+const allLogs = [];
+
+// Gọi loadLinks với stub handler, gom log theo loại; url ghi đè affApiUrl ('' = chưa cấu hình)
+async function callAdmin(handler, {dir = tmpDir(), url, opts} = {}) {
+    const s = await stub(handler);
+    const lines = [];
+    const on = e => lines.push(e);
+    bus.on('log', on);
+    let items;
+    try {
+        items = await loadLinks({...cfgFor(dir, url ?? s.url), affApiKey: KEY}, opts);
+    } finally {
+        bus.off('log', on);
+        await s.close();
+    }
+    allLogs.push(...lines);
+    const of = type => lines.filter(e => e.type === type).map(e => e.msg);
+    return {items, of, requests: s.requests};
+}
+
+const oldDir = () => {
+    const dir = tmpDir();
+    writeOld(dir);
+    return dir;
+};
+
+test('TC-1 log bắt đầu có URL lọc và log OK đếm SP hợp lệ, mục bị bỏ, thời gian', async () => {
+    const r = await callAdmin(json([
+        ...[1, 2, 3, 4].map(i => ({name: `SP${i}`, link: `https://s.shopee.vn/${i}`})),
+        {name: 'Thiếu link'},
+    ]));
+    assert.equal(r.items.length, 4);
+    assert.equal(r.requests[0].key, KEY);
+    assert.ok(r.of('info').some(m => /Bắt đầu lấy danh sách SP từ admin: GET http:\/\/127\.0\.0\.1:\d+\/tunnel\/aff-products\?category=meo&marketplace=SHOPEE/.test(m)));
+    assert.ok(r.of('ok').some(m => /Admin trả 4 SP, bỏ 1 mục thiếu link\/tên, \d+ ms/.test(m)));
+});
+
+test('TC-2 admin trả danh sách rỗng vẫn log OK 0 SP', async () => {
+    const r = await callAdmin(json([]));
+    assert.ok(r.of('ok').some(m => /Admin trả 0 SP, bỏ 0 mục/.test(m)));
+});
+
+test('TC-3 HTTP 500 log lỗi có mã, thời gian, body cắt còn 200 ký tự và số link file cũ', async () => {
+    const r = await callAdmin((req, res) => { res.writeHead(500); res.end('x'.repeat(1000)); }, {dir: oldDir()});
+    assert.deepEqual(r.items, OLD);
+    const [line] = r.of('error');
+    assert.match(line, /\[HTTP_500\] sau \d+ ms: admin trả HTTP 500: x+$/);
+    assert.equal(/x+$/.exec(line)[0].length, 200);
+    assert.ok(r.of('warn').some(m => /Dùng link\.update cũ \(1 link\)/.test(m)));
+});
+
+test('TC-4 HTTP 401 mà đọc body lỗi vẫn log lỗi HTTP_401, không ném lỗi mới', async () => {
+    const r = await callAdmin((req, res) => {
+        res.writeHead(401, {'Content-Length': '1000'});
+        res.write('abc');
+        setTimeout(() => res.socket.destroy(), 50);
+    }, {dir: oldDir()});
+    assert.deepEqual(r.items, OLD);
+    assert.match(r.of('error')[0], /\[HTTP_401\] sau \d+ ms: admin trả HTTP 401$/);
+});
+
+test('TC-5 admin tắt → log lỗi ECONNREFUSED và số link file cũ', async () => {
+    const dead = await stub(() => {});
+    const deadUrl = dead.url;
+    await dead.close();
+    const r = await callAdmin(json([]), {dir: oldDir(), url: deadUrl});
+    assert.deepEqual(r.items, OLD);
+    assert.match(r.of('error')[0], /\[ECONNREFUSED\] sau \d+ ms/);
+    assert.ok(r.of('warn').some(m => /Dùng link\.update cũ \(1 link\)/.test(m)));
+});
+
+test('TC-6 timeout → log lỗi TimeoutError', async () => {
+    const r = await callAdmin(() => {}, {dir: oldDir(), opts: {timeoutMs: 200}});
+    assert.deepEqual(r.items, OLD);
+    assert.match(r.of('error')[0], /\[TimeoutError\] sau \d+ ms/);
+});
+
+test('TC-7 body là object hoặc không phải JSON → log lỗi BAD_BODY', async () => {
+    const notJson = (req, res) => { res.writeHead(200); res.end('<html>'); };
+    for (const handler of [json({code: 'X'}), notJson]) {
+        const r = await callAdmin(handler, {dir: oldDir()});
+        assert.deepEqual(r.items, OLD);
+        assert.match(r.of('error')[0], /\[BAD_BODY\] sau \d+ ms/);
+    }
+});
+
+test('TC-8 admin lỗi và chưa có link.update → log rõ link.update rỗng (0 link)', async () => {
+    const r = await callAdmin((req, res) => { res.writeHead(503); res.end(); });
+    assert.deepEqual(r.items, []);
+    assert.ok(r.of('warn').some(m => m.endsWith('link.update rỗng (0 link)')));
+});
+
+test('TC-9 chưa cấu hình affApiUrl → log cảnh báo kèm số link file, không gọi admin', async () => {
+    const r = await callAdmin(json([]), {dir: oldDir(), url: ''});
+    assert.deepEqual(r.items, OLD);
+    assert.equal(r.requests.length, 0);
+    assert.ok(r.of('warn').some(m => /Chưa cấu hình API admin, dùng link\.update \(1 link\)/.test(m)));
+});
+
+test('TC-11 ghi link.update lỗi vẫn log OK số SP và cảnh báo ghi file', async () => {
+    const notDir = path.join(tmpDir(), 'la-file');
+    fs.writeFileSync(notDir, '');
+    const r = await callAdmin(json([{name: 'Pate', link: 'https://s.shopee.vn/a'}]), {dir: notDir});
+    assert.equal(r.items.length, 1);
+    assert.ok(r.of('ok').some(m => /Admin trả 1 SP/.test(m)));
+    assert.ok(r.of('warn').some(m => /Không ghi được link\.update/.test(m)));
+});
+
+test('TC-10 không dòng log nào của TC-1…TC-11 chứa API key', () => {
+    assert.ok(allLogs.length >= 20);
+    assert.deepEqual(allLogs.filter(e => e.msg.includes(KEY)), []);
 });

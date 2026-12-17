@@ -67,6 +67,10 @@ export async function fetchAdminLinks(cfg, {timeoutMs = ADMIN_TIMEOUT_MS} = {}) 
     const params = new URLSearchParams({category: cfg.affCategory || 'meo'});
     if (cfg.affMarketplace) params.set('marketplace', cfg.affMarketplace);
     const url = `${String(cfg.affApiUrl).replace(/\/+$/, '')}${ADMIN_PATH}?${params}`;
+    // FEAT-023: key chỉ nằm ở header nên log được URL (BR-1, BR-6); mọi lỗi kèm thời gian gọi err.ms (BR-3)
+    const started = Date.now();
+    const fail = (message, code) => Object.assign(new Error(message), {code, ms: Date.now() - started});
+    log(TAG, `🔗 Bắt đầu lấy danh sách SP từ admin: GET ${url}`);
     let res;
     try {
         res = await fetch(url, {
@@ -74,29 +78,40 @@ export async function fetchAdminLinks(cfg, {timeoutMs = ADMIN_TIMEOUT_MS} = {}) 
             signal: AbortSignal.timeout(timeoutMs),
         });
     } catch (err) {
-        throw Object.assign(new Error(err.message), {code: err.cause?.code ?? err.name});
+        throw fail(err.message, err.cause?.code ?? err.name);
     }
-    if (!res.ok) throw Object.assign(new Error(`admin trả HTTP ${res.status}`), {code: `HTTP_${res.status}`});
+    if (!res.ok) {
+        const body = await res.text().then(t => t.slice(0, 200), () => '');
+        throw fail(`admin trả HTTP ${res.status}${body ? `: ${body}` : ''}`, `HTTP_${res.status}`);
+    }
     let data;
     try {
         data = await res.json();
     } catch (err) {
-        throw Object.assign(new Error(`body không đọc được: ${err.message}`), {code: err.name === 'TimeoutError' ? err.name : 'BAD_BODY'});
+        throw fail(`body không đọc được: ${err.message}`, err.name === 'TimeoutError' ? err.name : 'BAD_BODY');
     }
-    if (!Array.isArray(data)) throw Object.assign(new Error('body không phải danh sách'), {code: 'BAD_BODY'});
-    return data.filter(p => p?.link && p?.name).map(p => ({link: String(p.link), name: String(p.name)}));
+    if (!Array.isArray(data)) throw fail('body không phải danh sách', 'BAD_BODY');
+    const items = data.filter(p => p?.link && p?.name).map(p => ({link: String(p.link), name: String(p.name)}));
+    logOk(TAG, `Admin trả ${items.length} SP, bỏ ${data.length - items.length} mục thiếu link/tên, ${Date.now() - started} ms`);
+    return items;
 }
 
 // Link cho lượt comment (BR-9). Chưa cấu hình admin → đọc link.update như cũ.
-// Admin trả danh sách (kể cả rỗng, D-4) → ghi đè link.update và dùng luôn; admin lỗi → cảnh báo kèm mã + dùng file cũ.
+// Admin trả danh sách (kể cả rỗng, D-4) → ghi đè link.update và dùng luôn; admin lỗi → log lỗi kèm mã + dùng file cũ.
 export async function loadLinks(cfg, opts) {
-    if (!cfg.affApiUrl) return readItems(cfg.dataDir);
+    if (!cfg.affApiUrl) {
+        const local = readItems(cfg.dataDir);
+        logWarn(TAG, `Chưa cấu hình API admin, dùng link.update (${local.length} link)`);
+        return local;
+    }
     let items;
     try {
         items = await fetchAdminLinks(cfg, opts);
     } catch (err) {
-        logWarn(TAG, `Lấy link aff từ admin lỗi [${err.code ?? 'UNKNOWN'}], dùng link.update cũ: ${err.message}`);
-        return readItems(cfg.dataDir);
+        logError(TAG, `Lấy danh sách SP từ admin lỗi [${err.code ?? 'UNKNOWN'}] sau ${err.ms ?? '?'} ms: ${err.message}`);
+        const old = readItems(cfg.dataDir);
+        logWarn(TAG, old.length ? `Dùng link.update cũ (${old.length} link)` : 'link.update rỗng (0 link)');
+        return old;
     }
     try {
         logOk(TAG, `🔗 Lấy ${items.length} link affiliate từ admin → ${writeLinks(cfg.dataDir, items)}`);
