@@ -74,6 +74,10 @@ const defaults = () => ({
     fbGroupPageUrl: '',    // link quản trị Page để chuyển sang Page trước khi đăng
     fbGroupTextFile: '',   // file .txt nội dung bài
     fbGroupImageDir: '',   // thư mục ảnh (jpg/jpeg/png/webp)
+    // Douyin đăng xen kẽ (FEAT-022): sản phẩm theo từ khoá + vlog từ kênh, chỉ đăng TikTok, Chrome profile <dataDir>/douyin-profile
+    douyinEnabled: false,
+    douyinChannels: '',    // link kênh douyin.com/user/…, mỗi dòng 1 link — kiểm video mới mỗi giờ
+    douyinKeywords: '',    // từ khoá tìm video sản phẩm, mỗi dòng 1 từ khoá
 });
 
 const readJson = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return {}; } };
