@@ -62,5 +62,5 @@ App đã cài sẽ tự kiểm tra bản mới khi khởi động:
 - Chỉ sửa code (`dependencies` + bản Electron giữ nguyên) → chỉ tải `code.tgz` (vài KB) vào `%APPDATA%/NTT Auto/code/<version>`, khởi động lại là chạy bản mới. Python/venv/Chrome profile không bị cài lại.
 - Đổi `dependencies` hoặc Electron → tải bộ cài NSIS đầy đủ (electron-updater).
 
-npm version patch --no-git-tag-version 
-electron-builder --win --publish always
+npm version patch          # tăng version, tự commit và tạo tag
+git push --follow-tags     # push cả commit lẫn tag
