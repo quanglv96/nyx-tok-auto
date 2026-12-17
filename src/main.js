@@ -8,7 +8,8 @@ import {bus, log, logError, logOk, logWarn, setLogDir} from './logger.js';
 import {loadConfig, saveConfig, autoRunTabs} from './config.js';
 import {ensureEnv} from './ensureEnv.js';
 import {coverSub, dubSettings, sayPreview, vietSub} from './subswap.js';
-import {parseInput, cachedSearch, fetchDetail, findCaptions, DouyinSessionError} from './crawlers/douyin.js';
+import {parseInput, cachedSearch, fetchDetail, fetchUserPosts, findCaptions, DouyinSessionError} from './crawlers/douyin.js';
+import {localizeOne} from './douyin-localize.js';
 import {douyinHeaders, fetchVideo, verifyDownload} from './douyinFetch.js';
 import crypto from 'crypto';
 import {Pipeline, downloadVideo, ensureMusic} from './pipeline.js';
@@ -192,7 +193,7 @@ async function startPipeline() {
     if (pipeline?.running) return;
     const env = await checkEnv();
     if (loginCtx) await loginCtx.close().catch(() => {});
-    pipeline = new Pipeline(loadConfig(), env);
+    pipeline = new Pipeline(loadConfig(), env, {getDouyinCtx: douyinChrome}); // Chrome Douyin chỉ mở khi tới lượt Douyin
     send('state', {running: true});
     pipeline.start().finally(() => send('state', {running: false}));
 }
@@ -335,54 +336,25 @@ ipcMain.handle('fbgroup-test', () => {
     return testRound(cfg, groupDeps(cfg));
 });
 
-// Chèn nhạc nền như pipeline B4: hình giữ nguyên (-c:v copy), chỉ trộn nhạc; không tải được nhạc → giữ file cũ
-async function withMusic(env, file, {onLog, onChild}) {
-    const musicPath = await ensureMusic(env, path.join(loadConfig().dataDir, 'music'), {onLog, onChild});
-    if (!musicPath) {
-        logWarn('DOUYIN', '⚠️ Không tải được nhạc nền → giữ video không nhạc');
-        return file;
-    }
-    return (await transformVideo(env.ffmpeg, file, {musicPath}, {onLog, onChild})).output;
-}
-
-// Tìm/lấy video Douyin → tải → kiểm file → caption Douyin → Việt hóa sub (subswap run --mode auto)
-async function localizeOne(ctx, env, aweme, {quality, headers, dataDir}) {
-    const progress = text => send('test-progress', `[${aweme.aweme_id}] ${text}`);
-    log('DOUYIN', `⬇️ Tải ${aweme.aweme_id}: ${aweme.desc ?? ''}`);
-    const {file, aweme: info} = await fetchVideo(ctx, aweme, path.join(dataDir, 'douyin', 'videos'),
-        {quality, headers, dataDir, onProgress: progress, onLog: line => log('DOUYIN', line)});
-    await verifyDownload(env.ffmpeg, file, info.video?.duration ?? info.duration);
-    const captions = await findCaptions(info, file, {headers});
-    if (!testRunning) throw new Error('Đã dừng');
-    const cfg = loadConfig();
-    let {output} = await vietSub(env.ffmpeg, file, path.join(dataDir, 'subswap'),
-        {captions, dub: dubSettings(cfg), translate: cfg, onProgress: progress, onLog: line => log('SUB', line), onChild: p => testChild = p})
-        .finally(() => testChild = null);
-    if (!testRunning) throw new Error('Đã dừng');
-    if (output) output = await withMusic(env, output, {onLog: line => log('DOUYIN', line), onChild: p => testChild = p})
-        .finally(() => testChild = null);
-    if (!testRunning) throw new Error('Đã dừng');
-    if (output) logOk('DOUYIN', `${aweme.aweme_id} → ${output}`);
-    else logWarn('DOUYIN', `${aweme.aweme_id}: video không có sub — không render`);
-    return {awemeId: aweme.aweme_id, desc: aweme.desc ?? '', file, output, error: output ? null : 'Video không có sub'};
-}
-
 ipcMain.handle('test-douyin', (_, input, count, quality) => runTest(`Việt hóa Douyin ${input}`, async ctx => {
     const {dataDir} = loadConfig();
     const env = await checkEnv();
     try {
         const target = parseInput(input);
         const n = Math.min(Math.max(1, Number(count) || 1), 20);
-        const awemes = target.keyword
-            ? await cachedSearch(ctx, target, n, {dataDir, isRunning: () => testRunning})
-            : [await fetchDetail(ctx, target, {dataDir})];
+        let awemes;
+        if (target.keyword) awemes = await cachedSearch(ctx, target, n, {dataDir, isRunning: () => testRunning});
+        else if (target.secUid) awemes = (await fetchUserPosts(ctx, target, {dataDir, isRunning: () => testRunning})).slice(0, n);
+        else awemes = [await fetchDetail(ctx, target, {dataDir})];
         if (!awemes.length) throw new Error('Không tìm thấy video nào');
         const headers = await douyinHeaders(ctx);
         const results = [];
         for (const aweme of awemes) {
             if (!testRunning) throw new Error('Đã dừng');
             try {
-                results.push(await localizeOne(ctx, env, aweme, {quality, headers, dataDir}));
+                results.push(await localizeOne(ctx, env, aweme, {quality, headers, dataDir, cfg: loadConfig(),
+                    isRunning: () => testRunning, onChild: p => testChild = p,
+                    onProgress: text => send('test-progress', `[${aweme.aweme_id}] ${text}`)}));
             } catch (e) {
                 if (e instanceof DouyinSessionError) throw e;
                 if (!testRunning) throw new Error('Đã dừng'); // subswap bị kill do bấm Dừng test

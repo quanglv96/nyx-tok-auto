@@ -213,6 +213,13 @@
                     <div><label>Video / URL</label><input id="videosPerUrl" type="number" min="1"></div>
                     <div><label>Cuộn tối đa (không thấy video mới thì sang URL khác)</label><input id="maxScrolls" type="number" min="1"></div>
                 </div>
+                <h3>Douyin (đăng xen kẽ sản phẩm / vlog, chỉ đăng TikTok)</h3>
+                <label class="check"><input type="checkbox" id="douyinEnabled"> Crawl Douyin</label>
+                <label>Link kênh Douyin (vlog) — mỗi dòng 1 link dạng https://www.douyin.com/user/…</label>
+                <textarea id="douyinChannels" placeholder="https://www.douyin.com/user/MS4wLjABAAAA..."></textarea>
+                <label>Từ khoá video sản phẩm — mỗi dòng 1 từ khoá</label>
+                <textarea id="douyinKeywords" placeholder="免手洗拖把"></textarea>
+                <div class="hint">Mỗi giờ kiểm các kênh lấy video mới nhất vào hàng chờ; hàng chờ trống thì lấy video cũ của 1 kênh bất kỳ. Mỗi khung giờ chọn ngẫu nhiên đăng sản phẩm hay vlog. Cần đăng nhập Chrome profile Douyin 1 lần trước khi chạy.</div>
             </div>
 
             <div class="panel" id="cfgPost" hidden>

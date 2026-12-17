@@ -33,7 +33,7 @@ test('link video, modal_id và v.douyin.com nhận ra video', () => {
 
 test('link nguồn khác và chuỗi rỗng bị từ chối', () => {
     assert.throws(() => parseInput('https://www.youtube.com/video/123'), /Chưa hỗ trợ/);
-    assert.throws(() => parseInput('https://www.douyin.com/user/abc'), /Chưa hỗ trợ/);
+    assert.throws(() => parseInput('https://www.douyin.com/discover'), /Chưa hỗ trợ/);
     assert.throws(() => parseInput('  '), /Nhập link/);
 });
 

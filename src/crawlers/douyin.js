@@ -6,6 +6,7 @@ import {log, logWarn} from '../logger.js';
 
 export const SEARCH_API = '/aweme/v1/web/general/search/stream';
 export const DETAIL_API = '/aweme/v1/web/aweme/detail/';
+export const POST_API = '/aweme/v1/web/aweme/post/';
 const NO_RESPONSE_MS = 15_000;
 const GOTO_MS = 60_000;
 const CACHE_MS = 10 * 60_000;
@@ -46,6 +47,12 @@ export function parseInput(input) {
     if (search) {
         const keyword = decodeURIComponent(search[1]);
         return {keyword, url: searchUrl(keyword)};
+    }
+    // FEAT-022 BR-10: link trang kênh /user/<secUid> → {secUid} (bỏ query)
+    const user = u.pathname.match(/^\/user(?:\/([^/]*))?\/?$/);
+    if (user) {
+        if (!user[1]) throw new Error('Link kênh Douyin thiếu mã kênh — dạng https://www.douyin.com/user/<mã kênh>');
+        return {secUid: decodeURIComponent(user[1])};
     }
     const awemeId = idFromUrl(s);
     if (awemeId) return {awemeId};
@@ -274,6 +281,43 @@ export async function fetchDetail(ctx, {awemeId, shortUrl}, {dataDir} = {}) {
     } finally {
         await page.close().catch(() => {});
     }
+}
+
+// FEAT-022 T-2: mở trang kênh, bắt API bài đăng. Không có untilId → chỉ trang đầu; có → cuộn tới khi gặp id đó,
+// hết video (has_more=0), 2 lần cuộn liền không có video mới hoặc đủ maxScrolls. Trả aweme mới → cũ theo create_time
+// (API đưa video ghim lên đầu nên phải sắp lại)
+export async function fetchUserPosts(ctx, {secUid}, {dataDir, untilId = null, maxScrolls = 20, isRunning = () => true,
+    waitMs = NO_RESPONSE_MS} = {}) {
+    const page = await ctx.newPage();
+    const queue = [];
+    const cdpBody = await cdpReader(ctx, page, POST_API);
+    page.on('response', r => { if (r.url().includes(POST_API)) queue.push(r); }); // đăng ký TRƯỚC khi mở trang
+    const videos = new Map();
+    let hasMore = true, idle = 0, scrolls = 0;
+    try {
+        await page.goto(`https://www.douyin.com/user/${encodeURIComponent(secUid)}`, {waitUntil: 'domcontentloaded', timeout: GOTO_MS});
+        for (let first = true; isRunning(); first = false) {
+            const t = Date.now();
+            while (!queue.length && Date.now() - t < waitMs && isRunning()) await sleep(Math.min(300, waitMs));
+            const responses = queue.splice(0);
+            if (!responses.length && first && isRunning()) sessionTimeout(dataDir);
+            const before = videos.size;
+            for (const r of responses) {
+                const res = await readBody(r, cdpBody);
+                checkResponse(res, dataDir);
+                for (const a of res.json.aweme_list ?? []) if (hasVideo(a) && !videos.has(a.aweme_id)) videos.set(a.aweme_id, deepFix(a));
+                hasMore = Number(res.json.has_more) === 1;
+            }
+            idle = videos.size > before ? 0 : idle + 1;
+            if (!untilId || videos.has(untilId) || !hasMore || idle >= 2 || scrolls >= maxScrolls) break;
+            scrolls++;
+            await page.mouse.wheel(0, 4000);
+        }
+    } finally {
+        await page.close().catch(() => {});
+    }
+    log('DOUYIN', `Kênh ${secUid}: ${videos.size} video (cuộn ${scrolls} lần)`);
+    return [...videos.values()].sort((a, b) => (Number(b.create_time) || 0) - (Number(a.create_time) || 0));
 }
 
 const isH265 = b => Number(b?.is_h265) === 1
