@@ -64,3 +64,4 @@ App đã cài sẽ tự kiểm tra bản mới khi khởi động:
 
 npm version patch          # tăng version, tự commit và tạo tag
 git push --follow-tags     # push cả commit lẫn tag
+->đợi action->publish app
