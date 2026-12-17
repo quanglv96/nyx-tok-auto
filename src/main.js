@@ -12,7 +12,8 @@ import {parseInput, cachedSearch, fetchDetail, fetchUserPosts, findCaptions, Dou
 import {localizeOne} from './douyin-localize.js';
 import {douyinHeaders, fetchVideo, verifyDownload} from './douyinFetch.js';
 import crypto from 'crypto';
-import {Pipeline, downloadVideo, ensureMusic} from './pipeline.js';
+import {Pipeline, IdStore, downloadVideo, ensureMusic} from './pipeline.js';
+import {ChannelStore, parseChannel, enqueueNew, claimBackfill, sessionError as toSessionError} from './douyin-channels.js';
 import {crawlerFor} from './crawlers/index.js';
 import {uploadToTiktok} from './tiktok.js';
 import {uploadToFacebook} from './facebook.js';
@@ -382,6 +383,78 @@ ipcMain.handle('test-douyin', (_, input, count, quality) => runTest(`Việt hóa
         throw e;
     }
 }, douyinChrome));
+
+// ---------- FEAT-024: 3 nút test Douyin theo kênh, dùng chung logic pipeline (D-2) ----------
+let lastDouyinTest = null; // BR-7: video vừa tìm ở nút 1/2 → {secUid, aweme}
+
+// D-5: pipeline đang chạy → dùng chính store/ids của nó (tránh lệch dữ liệu trong bộ nhớ); không → mở từ file
+function douyinStores(dataDir) {
+    if (pipeline?.running && pipeline.dyStore) return {store: pipeline.dyStore, ids: pipeline.ids, queueFile: pipeline.queueFile};
+    return {store: new ChannelStore(path.join(dataDir, 'douyin', 'channels.txt')),
+        ids: new IdStore(path.join(dataDir, 'crawled_ids.txt')), queueFile: path.join(dataDir, 'douyin', 'queue.json')};
+}
+
+const sessionError = e => toSessionError(e, s => logError('DOUYIN', `Phiên Douyin hỏng: ${s.reason}`));
+
+const videoInfo = v => ({awemeId: String(v.aweme_id), desc: v.desc ?? '', createTime: Number(v.create_time) || 0});
+
+// BR-1: kiểm ô nhập TRƯỚC runTest (runTest mở Chrome Douyin)
+ipcMain.handle('douyin-test-new', (_, input) => {
+    const secUid = parseChannel(input);
+    return runTest(`Crawl video mới kênh ${secUid}`, async ctx => {
+        const {dataDir} = loadConfig();
+        try {
+            const list = await fetchUserPosts(ctx, {secUid}, {dataDir, isRunning: () => testRunning});
+            const v = enqueueNew(list, {...douyinStores(dataDir), secUid});
+            if (!v) throw new Error('Không có video mới');
+            lastDouyinTest = {secUid, aweme: v};
+            log('DOUYIN', `📥 Kênh ${secUid}: video mới ${v.aweme_id} vào hàng chờ vlog`);
+            return videoInfo(v);
+        } catch (e) {
+            throw sessionError(e);
+        }
+    }, douyinChrome);
+});
+
+ipcMain.handle('douyin-test-backfill', (_, input) => {
+    const secUid = parseChannel(input);
+    return runTest(`Lấy video cũ hơn kênh ${secUid}`, async ctx => {
+        const cfg = loadConfig();
+        try {
+            const stores = douyinStores(cfg.dataDir);
+            const list = await fetchUserPosts(ctx, {secUid}, {dataDir: cfg.dataDir, isRunning: () => testRunning,
+                untilId: stores.store.oldest(secUid)?.awemeId, maxScrolls: Math.max(1, Number(cfg.maxScrolls) || 20)});
+            const v = claimBackfill(list, {...stores, secUid});
+            if (!v) throw new Error('Kênh không còn video cũ hơn');
+            lastDouyinTest = {secUid, aweme: v};
+            log('DOUYIN', `📼 Kênh ${secUid}: video cũ hơn ${v.aweme_id} đã ghi lịch sử kênh`);
+            return videoInfo(v);
+        } catch (e) {
+            throw sessionError(e);
+        }
+    }, douyinChrome);
+});
+
+// BR-7, D-4: lấy link mới (link API có hạn) rồi lồng tiếng như test-douyin; chỉ lưu file, không đăng TikTok
+ipcMain.handle('douyin-test-dub', (_, quality) => {
+    if (!lastDouyinTest) throw new Error('Chưa có video: bấm Crawl video mới hoặc Lấy video cũ hơn trước');
+    const {aweme_id: awemeId} = lastDouyinTest.aweme;
+    return runTest(`Lồng tiếng video Douyin ${awemeId}`, async ctx => {
+        const {dataDir} = loadConfig();
+        const env = await checkEnv();
+        try {
+            const aweme = await fetchDetail(ctx, {awemeId: String(awemeId)}, {dataDir});
+            const res = await localizeOne(ctx, env, aweme, {quality, headers: await douyinHeaders(ctx), dataDir, cfg: loadConfig(),
+                isRunning: () => testRunning, onChild: p => testChild = p,
+                onProgress: text => send('test-progress', `[${awemeId}] ${text}`)});
+            if (!res.output) throw new Error(res.error);
+            return res.output;
+        } catch (e) {
+            if (!testRunning && !(e instanceof DouyinSessionError)) throw new Error('Đã dừng');
+            throw sessionError(e);
+        }
+    }, douyinChrome);
+});
 
 // Nghe thử giọng lồng tiếng với cấu hình đang chọn trên form (chưa cần Lưu) → đường dẫn .wav để renderer phát
 ipcMain.handle('dub-preview', async (_, text, form) => {

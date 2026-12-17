@@ -5,7 +5,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {parseInput, fetchUserPosts, DouyinSessionError} from '../src/crawlers/douyin.js';
-import {ChannelStore, pickNew, pickBackfill} from '../src/douyin-channels.js';
+import {ChannelStore, pickNew, pickBackfill, parseChannel, loadQueue, saveQueue, enqueueNew, claimBackfill, sessionError}
+    from '../src/douyin-channels.js';
 import {localizeOne} from '../src/douyin-localize.js';
 import {IdStore, Pipeline} from '../src/pipeline.js';
 
@@ -325,4 +326,157 @@ test('TC-17 một kênh lỗi phiên → gửi Telegram kênh đó, các kênh k
     assert.equal(sent.length, 1);
     assert.match(sent[0], /Douyin lỗi kiểm kênh\nE\n[\s\S]*HTTP 403/);
     assert.deepEqual(queueOf(p), ['1003', '1004']);
+});
+
+// ================= FEAT-024: 3 nút test Douyin theo kênh =================
+const env24 = (...posted) => {
+    const dir = tmp();
+    const store = new ChannelStore(path.join(dir, 'channels.txt'));
+    posted.forEach(v => store.add('S', v, 'posted'));
+    return {store, ids: new IdStore(path.join(dir, 'crawled_ids.txt')), queueFile: path.join(dir, 'douyin', 'queue.json'), secUid: 'S'};
+};
+const vn = s => Math.floor(Date.parse(`${s}+07:00`) / 1000); // giờ VN → create_time (giây)
+const MOC = aw('2000', vn('2026-12-16T16:30:00'));
+const T1600 = aw('2001', vn('2026-12-16T16:00:00')), T1500 = aw('2002', vn('2026-12-16T15:00:00'));
+
+test('FEAT-024 TC-1 video mới nhất theo create_time vào hàng chờ, 1 mục mới', () => {
+    const e = env24();
+    assert.equal(enqueueNew([V.v1, V.v3, V.v2], e), V.v3);
+    assert.deepEqual(loadQueue(e.queueFile), [{secUid: 'S', awemeId: '1003', createTime: 300}]);
+});
+
+test('FEAT-024 TC-2 video ghim cũ ở đầu danh sách → chọn video mới nhất, không chọn video ghim', () => {
+    const e = env24();
+    assert.equal(enqueueNew([aw('900', 50), V.v2, V.v3], e).aweme_id, '1003');
+});
+
+test('FEAT-024 TC-3 video mới nhất đã có trong lịch sử kênh → null, không tạo hàng chờ', () => {
+    const e = env24(V.v3);
+    assert.equal(enqueueNew([V.v3, V.v2], e), null);
+    assert.equal(fs.existsSync(e.queueFile), false);
+});
+
+test('FEAT-024 TC-4 video mới nhất đã crawl → không thêm', () => {
+    const e = env24();
+    e.ids.add('1003', 'Douyin');
+    assert.equal(enqueueNew([V.v3], e), null);
+    assert.deepEqual(loadQueue(e.queueFile), []);
+});
+
+test('FEAT-024 TC-5 video mới nhất đã ở hàng chờ → không thêm trùng', () => {
+    const e = env24();
+    enqueueNew([V.v3], e);
+    assert.equal(enqueueNew([V.v3], e), null);
+    assert.equal(loadQueue(e.queueFile).length, 1);
+});
+
+test('FEAT-024 hàng chờ: file thiếu/hỏng → [], ghi xong không còn file .tmp', () => {
+    const e = env24();
+    assert.deepEqual(loadQueue(e.queueFile), []);
+    saveQueue(e.queueFile, [{awemeId: '1'}, {x: 1}]);
+    assert.equal(fs.existsSync(`${e.queueFile}.tmp`), false);
+    assert.deepEqual(loadQueue(e.queueFile), [{awemeId: '1'}]);
+    fs.writeFileSync(e.queueFile, '{hỏng');
+    assert.deepEqual(loadQueue(e.queueFile), []);
+});
+
+test('FEAT-024 TC-6 ô trống / link video / từ khoá → lỗi nhập kênh; link kênh hoặc secUid → secUid', () => {
+    for (const bad of ['', '  ', 'https://www.douyin.com/video/7312345678901234567', 'cây lau nhà', 'https://www.douyin.com/user/']) {
+        assert.throws(() => parseChannel(bad), /Nhập link kênh Douyin/, bad);
+    }
+    assert.equal(parseChannel('https://www.douyin.com/user/MS4wLjABAAAAx-y_z?from=x'), 'MS4wLjABAAAAx-y_z');
+    assert.equal(parseChannel(' MS4wLjABAAAAx-y_z '), 'MS4wLjABAAAAx-y_z');
+});
+
+test('FEAT-024 TC-7 mốc 16:30, video 16:00 và 15:00 → chọn 16:00, ghi lịch sử crawled, thành video cũ nhất', () => {
+    const e = env24(MOC);
+    assert.equal(claimBackfill([MOC, T1500, T1600], e), T1600);
+    assert.equal(e.store.oldest('S').awemeId, '2001');
+    const reread = new ChannelStore(e.store.file);
+    assert.deepEqual(reread.items.get('2001'), {secUid: 'S', awemeId: '2001', createTime: T1600.create_time, status: 'crawled'});
+});
+
+test('FEAT-024 TC-8 video đăng đúng bằng mốc → không chọn', () => {
+    const e = env24(MOC);
+    assert.equal(claimBackfill([aw('2003', MOC.create_time), T1500], e), T1500);
+    assert.equal(claimBackfill([aw('2004', MOC.create_time)], env24(MOC)), null);
+});
+
+test('FEAT-024 TC-9 video cũ hơn mốc nhưng đã crawl → bỏ, chọn video kế tiếp', () => {
+    const e = env24(MOC);
+    e.ids.add('2001', 'Douyin');
+    assert.equal(claimBackfill([T1600, T1500], e), T1500);
+});
+
+test('FEAT-024 TC-10 gọi 2 lần liên tiếp → lần 2 cũ hơn lần 1', () => {
+    const e = env24(MOC);
+    const list = [MOC, T1600, T1500];
+    assert.equal(claimBackfill(list, e), T1600);
+    assert.equal(claimBackfill(list, e), T1500);
+});
+
+test('FEAT-024 TC-11 kênh chưa có lịch sử → video mới nhất, ghi lịch sử', () => {
+    const e = env24();
+    assert.equal(claimBackfill([T1500, T1600], e), T1600);
+    assert.equal(e.store.has('2001'), true);
+});
+
+test('FEAT-024 TC-12 mọi video mới hơn hoặc bằng mốc → null, lịch sử không đổi', () => {
+    const e = env24(T1500);
+    const before = fs.readFileSync(e.store.file, 'utf8');
+    assert.equal(claimBackfill([MOC, T1600, aw('2005', T1500.create_time)], e), null);
+    assert.equal(fs.readFileSync(e.store.file, 'utf8'), before);
+});
+
+test('FEAT-024 TC-13/14 nút lồng tiếng: chưa có video thì báo lỗi trước khi mở Chrome, không gọi đăng TikTok', () => {
+    const src = f => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
+    const main = src('main.js');
+    const dub = main.slice(main.indexOf("'douyin-test-dub'"), main.indexOf('// Nghe thử giọng'));
+    assert.ok(dub.indexOf('Chưa có video: bấm Crawl video mới hoặc Lấy video cũ hơn trước') < dub.indexOf('runTest('));
+    assert.ok(dub.includes('localizeOne('));
+    assert.doesNotMatch(dub, /postDouyin|uploadToTiktok/);
+    for (const t of ['douyin-new', 'douyin-backfill', 'douyin-dub']) assert.ok(src('index.html').includes(`data-test="${t}"`));
+});
+
+test('FEAT-024 TC-15 lỗi phiên Douyin → SESSION_EXPIRED, lỗi khác giữ nguyên', () => {
+    const seen = [];
+    const err = sessionError(new DouyinSessionError('cookie hết hạn'), e => seen.push(e.reason));
+    assert.match(err.message, /^SESSION_EXPIRED /);
+    assert.deepEqual(seen, ['cookie hết hạn']);
+    const other = new Error('HTTP 500');
+    assert.equal(sessionError(other, () => seen.push('x')), other);
+    assert.equal(seen.length, 1);
+});
+
+test('FEAT-024 TC-15 lỗi phiên ở 3 nút: chưa ghi hàng chờ/lịch sử, renderer bật banner', async () => {
+    const e = env24();
+    const fail = async () => { throw new DouyinSessionError('hết hạn'); };
+    for (const pick of [enqueueNew, claimBackfill]) {
+        await assert.rejects(async () => pick(await fail(), e), DouyinSessionError);
+    }
+    assert.equal(fs.existsSync(e.queueFile), false);
+    assert.equal(fs.existsSync(e.store.file), false);
+    const src = f => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
+    const main = src('main.js');
+    for (const [from, to] of [["'douyin-test-new'", "'douyin-test-backfill'"], ["'douyin-test-backfill'", "'douyin-test-dub'"],
+        ["'douyin-test-dub'", '// Nghe thử giọng']]) {
+        assert.match(main.slice(main.indexOf(from), main.indexOf(to)), /throw sessionError\(e\)/, from);
+    }
+    const r = src('renderer.js');
+    const fn = r.slice(r.indexOf('async function testDouyinChannel'), r.indexOf('// FEAT-023 LOGIC-01'));
+    assert.match(fn, /\$\('douyinWarn'\)\.hidden = !msg\.startsWith\('SESSION_EXPIRED '\)/);
+    assert.match(fn, /replace\(\/\^SESSION_EXPIRED \/, ''\)/);
+});
+
+// PMO trả về #12: test Douyin theo kênh thuộc tab Đăng TikTok, không để chung tab Test của Đăng video Facebook
+test('FEAT-024 nút test Douyin theo kênh nằm trong tab Đăng TikTok, không nằm trong tab Test Facebook', () => {
+    const html = fs.readFileSync(new URL('../src/index.html', import.meta.url), 'utf8');
+    const block = (from, to) => html.slice(html.indexOf(from), html.indexOf(to));
+    const fbTest = block('id="testView"', 'id="featTiktok"');
+    const tiktok = block('id="featTiktok"', 'id="dlgTiktok"');
+    for (const id of ['id="tDyChannel"', 'data-test="douyin-new"', 'data-test="douyin-backfill"', 'data-test="douyin-dub"',
+        'id="tDyResult"']) {
+        assert.ok(tiktok.includes(id), `${id} phải ở tab Đăng TikTok`);
+        assert.ok(!fbTest.includes(id), `${id} không được ở tab Test Facebook`);
+    }
 });

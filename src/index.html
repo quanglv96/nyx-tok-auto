@@ -404,6 +404,15 @@
                 <div class="hint">Đăng nhập Douyin một lần bằng "Mở Chrome Douyin" (profile riêng). Kết quả: &lt;thư mục dữ liệu&gt;/subswap/douyin_&lt;id&gt;/output.mp4. Giọng lồng tiếng: ⚙️ Cấu hình.</div>
                 <div class="hint" id="douyinStatus"></div>
                 <div id="douyinResults"></div>
+                <h3>Test Douyin theo kênh</h3>
+                <div class="row">
+                    <input id="tDyChannel" placeholder="Link kênh https://www.douyin.com/user/... hoặc mã kênh secUid">
+                    <button class="tbtn" data-test="douyin-new">▶ Crawl video mới</button>
+                    <button class="tbtn" data-test="douyin-backfill">▶ Lấy video cũ hơn</button>
+                    <button class="tbtn" data-test="douyin-dub">▶ Tải và dịch lồng tiếng</button>
+                </div>
+                <div class="hint">"Crawl video mới" thêm video mới nhất vào hàng chờ vlog; "Lấy video cũ hơn" ghi video vào lịch sử kênh. "Tải và dịch lồng tiếng" chạy trên video vừa tìm (chất lượng theo ô bên trên), chỉ lưu file, không đăng TikTok.</div>
+                <div class="hint" id="tDyResult"></div>
             </div>
             <dialog class="cfg" id="dlgTiktok">
                 <div class="dlg-head"><h2>⚙️ Cấu hình đăng TikTok</h2><button data-close>✕ Đóng</button></div>

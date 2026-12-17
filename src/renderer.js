@@ -388,7 +388,30 @@ const TESTS = {
     'aff-crawl': () => call('test-aff-crawl', $('tAffUrl').value.trim()),
     'fb-comment': async () => confirm('Comment THẬT link aff vào reels?') && (await call('save-config', readForm()), call('test-fb-comment', readForm())),
     douyin: testDouyin,
+    'douyin-new': () => testDouyinChannel('douyin-test-new', $('tDyChannel').value),
+    'douyin-backfill': () => testDouyinChannel('douyin-test-backfill', $('tDyChannel').value),
+    'douyin-dub': () => testDouyinChannel('douyin-test-dub', $('tDouyinQuality').value),
 };
+
+// FEAT-024 T-12: 3 nút test Douyin theo kênh → mã, mô tả, giờ đăng (giờ VN) hoặc file lồng tiếng
+// Lỗi phiên (SESSION_EXPIRED) → banner + nút đăng nhập lại như testDouyin (TC-15)
+async function testDouyinChannel(channel, arg) {
+    $('tDyResult').textContent = '';
+    $('douyinWarn').hidden = true;
+    let r;
+    try {
+        r = await ipcRenderer.invoke(channel, arg);
+    } catch (err) {
+        const msg = err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+        $('douyinWarn').hidden = !msg.startsWith('SESSION_EXPIRED ');
+        const text = msg.replace(/^SESSION_EXPIRED /, '');
+        $('tDyResult').textContent = `❌ ${text}`;
+        addLog({type: 'error', msg: `❌ ${text}`});
+        return alert(text);
+    }
+    $('tDyResult').textContent = typeof r === 'string' ? `✅ File lồng tiếng: ${r}`
+        : `✅ ${r.awemeId} · ${new Date(r.createTime * 1000).toLocaleString('vi-VN', {timeZone: 'Asia/Ho_Chi_Minh'})} · ${r.desc}`;
+}
 
 // FEAT-023 LOGIC-01: Test API admin bằng giá trị form; lỗi ("[mã] thông báo") do call hiện
 $('btnAffTest').onclick = async () => {

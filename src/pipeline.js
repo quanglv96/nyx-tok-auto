@@ -17,7 +17,7 @@ import {groupRun} from './fbGroupPost.js';
 import {parseInput, fetchUserPosts, fetchDetail, cachedSearch} from './crawlers/douyin.js';
 import {douyinHeaders} from './douyinFetch.js';
 import {localizeOne} from './douyin-localize.js';
-import {ChannelStore, pickNew, pickBackfill} from './douyin-channels.js';
+import {ChannelStore, pickBackfill, enqueueNew, loadQueue, saveQueue} from './douyin-channels.js';
 
 const DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
 const DAY_MS = 86_400_000;
@@ -410,17 +410,11 @@ export class Pipeline {
     }
 
     #loadQueue() {
-        try {
-            return JSON.parse(fs.readFileSync(this.queueFile, 'utf8')).filter(q => q?.awemeId);
-        } catch {
-            return [];
-        }
+        return loadQueue(this.queueFile);
     }
 
     #saveQueue(queue) {
-        fs.mkdirSync(path.dirname(this.queueFile), {recursive: true});
-        fs.writeFileSync(`${this.queueFile}.tmp`, JSON.stringify(queue));
-        fs.renameSync(`${this.queueFile}.tmp`, this.queueFile); // tắt giữa chừng không mất hàng chờ
+        saveQueue(this.queueFile, queue);
     }
 
     #known(id) {
@@ -444,12 +438,9 @@ export class Pipeline {
                 if (!this.running) return;
                 try {
                     const list = await this.io.fetchUserPosts(ctx, {secUid}, {dataDir: this.cfg.dataDir, isRunning: () => this.running});
-                    const v = pickNew(list, this.dyStore);
-                    const queue = this.#loadQueue();
-                    if (!v || this.ids.has(String(v.aweme_id)) || queue.some(q => q.awemeId === String(v.aweme_id))) continue;
-                    queue.push({secUid, awemeId: String(v.aweme_id), createTime: Number(v.create_time) || 0});
-                    this.#saveQueue(queue);
-                    logOk('DOUYIN', `📥 Kênh ${secUid}: video mới ${v.aweme_id} vào hàng chờ vlog (${queue.length} video)`);
+                    const v = enqueueNew(list, {store: this.dyStore, ids: this.ids, queueFile: this.queueFile, secUid});
+                    if (!v) continue;
+                    logOk('DOUYIN', `📥 Kênh ${secUid}: video mới ${v.aweme_id} vào hàng chờ vlog (${this.#loadQueue().length} video)`);
                 } catch (err) {
                     if (!this.running) return;
                     logError('DOUYIN', `Kiểm kênh ${secUid} lỗi: ${err.message}`);
