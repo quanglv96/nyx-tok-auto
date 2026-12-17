@@ -61,6 +61,10 @@ function writeLinks(dataDir, items) {
 const ADMIN_PATH = '/tunnel/aff-products';
 const ADMIN_TIMEOUT_MS = 15_000;
 
+// FEAT-023 #29: trong app main.js đặt net.fetch của Electron (proxy/VPN hệ thống như Chrome, BR-11); test Node dùng fetch mặc định
+let adminFetch = globalThis.fetch;
+export const setAdminFetch = f => { adminFetch = f; };
+
 // FEAT-019: GET danh sách SP từ admin-service theo loại nội dung + sàn → [{link, name}].
 // Lỗi ném kèm err.code: HTTP_<status>, mã mạng (ECONNREFUSED…), TimeoutError, BAD_BODY.
 export async function fetchAdminLinks(cfg, {timeoutMs = ADMIN_TIMEOUT_MS} = {}) {
@@ -73,12 +77,13 @@ export async function fetchAdminLinks(cfg, {timeoutMs = ADMIN_TIMEOUT_MS} = {}) 
     log(TAG, `🔗 Bắt đầu lấy danh sách SP từ admin: GET ${url}`);
     let res;
     try {
-        res = await fetch(url, {
+        res = await adminFetch(url, {
             headers: {'X-API-Key': cfg.affApiKey ?? '', Accept: 'application/json'},
             signal: AbortSignal.timeout(timeoutMs),
         });
     } catch (err) {
-        throw fail(err.message, err.cause?.code ?? err.name);
+        // net.fetch báo lỗi mạng dạng "net::ERR_…" trong message, không có cause
+        throw fail(err.message, err.cause?.code ?? /net::(ERR_\w+)/.exec(err.message)?.[1] ?? err.name);
     }
     if (!res.ok) {
         const body = await res.text().then(t => t.slice(0, 200), () => '');
@@ -119,6 +124,29 @@ export async function loadLinks(cfg, opts) {
         logWarn(TAG, `Không ghi được link.update (vẫn dùng link từ admin): ${err.message}`);
     }
     return items;
+}
+
+// FEAT-023 BR-7, BR-8: gọi nền (mở app / sau lưu cấu hình), lỗi chỉ log, không bao giờ reject
+export const loadLinksInBackground = (cfg, load = loadLinks) =>
+    Promise.resolve().then(() => load(cfg)).catch(err => logError(TAG, `Lấy danh sách SP nền lỗi: ${err.message}`));
+
+// FEAT-023 BR-8: đổi URL / category / marketplace và URL không trống → cần lấy lại danh sách
+const AFF_API_KEYS = ['affApiUrl', 'affCategory', 'affMarketplace'];
+export const affApiChanged = (prev, next) =>
+    !!next?.affApiUrl && AFF_API_KEYS.some(k => (prev?.[k] ?? '') !== (next[k] ?? ''));
+
+// FEAT-023 LOGIC-01 (BR-9, BR-10): gọi thử admin bằng cfg form, không ghi link.update; lỗi ném "[mã] thông báo"
+export async function testAdminApi(cfg, opts) {
+    if (!cfg?.affApiUrl) throw new Error('Chưa nhập URL API admin');
+    let items;
+    try {
+        items = await fetchAdminLinks(cfg, opts);
+    } catch (err) {
+        const code = err.code ?? 'UNKNOWN';
+        logError(TAG, `Test API admin lỗi [${code}] sau ${err.ms ?? '?'} ms: ${err.message}`);
+        throw new Error(`[${code}] ${err.message}`);
+    }
+    return {count: items.length, names: items.slice(0, 3).map(p => p.name)};
 }
 
 // Crawl Beacons bằng ctx (Playwright BrowserContext) → ghi link.update. Lỗi / 0 link: giữ file cũ, trả null.

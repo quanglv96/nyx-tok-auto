@@ -390,6 +390,19 @@ const TESTS = {
     douyin: testDouyin,
 };
 
+// FEAT-023 LOGIC-01: Test API admin bằng giá trị form; lỗi ("[mã] thông báo") do call hiện
+$('btnAffTest').onclick = async () => {
+    const btn = $('btnAffTest');
+    btn.disabled = true;
+    $('affTestResult').textContent = '⏳ Đang gọi admin…';
+    try {
+        const r = await call('test-aff-api', readForm());
+        $('affTestResult').textContent = r ? `OK: ${r.count} SP${r.names.length ? ` — ${r.names.join(', ')}` : ''}` : '❌ Lỗi — xem log';
+    } finally {
+        btn.disabled = false;
+    }
+};
+
 // ---------- Việt hóa Douyin: lỗi phiên (SESSION_EXPIRED) → banner + nút đăng nhập lại ----------
 async function testDouyin() {
     $('douyinWarn').hidden = true;

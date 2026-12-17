@@ -1,4 +1,4 @@
-import {app, BrowserWindow, ipcMain, dialog, shell, Menu} from 'electron';
+import {app, BrowserWindow, ipcMain, dialog, shell, Menu, net} from 'electron';
 import fs from 'fs';
 import os from 'os';
 import {spawn} from 'child_process';
@@ -20,7 +20,7 @@ import {humanSession} from './human.js';
 import {transformVideo, tfTag, cmdLine, randomOpts} from './transform.js';
 import {openChrome} from './chrome.js';
 import {sendTelegram} from './telegram.js';
-import {refreshOnStartup, loadLinks, refreshLinks} from './affLinks.js';
+import {refreshOnStartup, loadLinks, refreshLinks, loadLinksInBackground, affApiChanged, testAdminApi, setAdminFetch} from './affLinks.js';
 import {commentReels} from './fbComment.js';
 import {GroupScheduler, testRound, stopTestRound} from './fbGroupPost.js';
 import {setupAutoUpdater} from './updater.js';
@@ -33,6 +33,7 @@ let pipeline = null;
 let loginCtx = null;
 let envPromise = null;
 let autoStarted = false;
+let affLoaded = false;   // FEAT-023 BR-7: lấy danh sách SP admin một lần mỗi lần mở app
 let testRunning = false; // test tính năng đang chạy — bấm Dừng test thì false
 let testChild = null;    // tiến trình subswap của test Douyin đang chạy — Dừng test thì kill
 
@@ -83,6 +84,10 @@ function createWindow() {
         send('state', {running: !!pipeline?.running});
         send('fbgroup-state', {running: !!groupScheduler?.running});
         checkEnv().catch(() => {});
+        if (!affLoaded) {
+            affLoaded = true;
+            loadLinksInBackground(loadConfig());
+        }
         // BR-15: chỉ một lần mỗi lần mở app; mỗi tab khởi động độc lập, tab lỗi không chặn tab khác
         const tabs = autoStarted ? [] : autoRunTabs(loadConfig());
         if (tabs.length) autoStarted = true;
@@ -108,7 +113,10 @@ ipcMain.handle('get-config', () => {
 });
 
 ipcMain.handle('save-config', (_, cfg) => {
+    const prev = loadConfig();
     saveConfig(cfg);
+    const next = loadConfig();
+    if (affApiChanged(prev, next)) loadLinksInBackground(next); // FEAT-023 BR-8
     if (app.isPackaged) app.setLoginItemSettings({openAtLogin: !!loadConfig().autoStart});
     setLogDir(path.join(loadConfig().dataDir, 'logs'));
     logOk('CONFIG', 'Đã lưu cấu hình' + (pipeline?.running ? ' — áp dụng từ lần chạy sau' : ''));
@@ -262,11 +270,14 @@ ipcMain.handle('test-tiktok', (_, file, cfg) => (needFile(file), runTest('Đăng
 ipcMain.handle('test-facebook', (_, file, cfg) => (needFile(file), runTest('Đăng Facebook', ctx => uploadToFacebook(ctx, file, cfg.fbHashtags || cfg.caption))));
 ipcMain.handle('test-human', (_, site, minutes, cfg) => runTest(`Human ${site} ${minutes} phút`, ctx =>
     humanSession(ctx, site, Date.now() + Math.max(1, Number(minutes) || 3) * 60_000, () => testRunning, Number(cfg.humanLikeRate) || 0)));
-// Comment link aff: cfg từ form (đã Lưu ở renderer), link lấy từ <dataDir>/link.update
-ipcMain.handle('test-fb-comment', (_, cfg) => runTest('Comment link aff', ctx => {
+// Comment link aff: cfg từ form (đã Lưu ở renderer), link lấy qua admin (lỗi / chưa cấu hình → link.update)
+ipcMain.handle('test-fb-comment', (_, cfg) => runTest('Comment link aff', async ctx => {
     const conf = {...loadConfig(), ...cfg};
-    return commentReels(ctx, conf, loadLinks(conf.dataDir), {notify: text => sendTelegram(conf, text).catch(() => {}), isRunning: () => testRunning});
+    return commentReels(ctx, conf, await loadLinks(conf), {notify: text => sendTelegram(conf, text).catch(() => {}), isRunning: () => testRunning});
 }));
+// FEAT-023 LOGIC-01: gọi thử API admin bằng giá trị form (chưa cần Lưu), không mở Chrome, không ghi link.update
+ipcMain.handle('test-aff-api', (_, cfg) =>
+    runTest('Test API admin', () => testAdminApi({...loadConfig(), ...cfg}), async () => null));
 // Crawl danh mục SP (link aff) từ URL (trống = Beacons mặc định) → ghi <dataDir>/link.update
 ipcMain.handle('test-aff-crawl', (_, url) => runTest('Crawl danh mục sản phẩm', async ctx => {
     const items = await refreshLinks(ctx, loadConfig().dataDir, url || undefined);
@@ -421,6 +432,7 @@ ipcMain.handle('recheck-env', () => {
 app.whenReady().then(() => {
     setLogDir(path.join(loadConfig().dataDir, 'logs'));
     if (app.isPackaged) app.setLoginItemSettings({openAtLogin: !!loadConfig().autoStart});
+    setAdminFetch(net.fetch); // FEAT-023 BR-11: gọi admin qua mạng Chromium (proxy/VPN hệ thống), trước mọi lần loadLinks
     createWindow();
     refreshOnStartup(loadConfig()).catch(err => logError('AFF', err.message)); // chạy nền, không chặn UI
 });
