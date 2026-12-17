@@ -9,6 +9,8 @@ import {ChannelStore, pickNew, pickBackfill, parseChannel, loadQueue, saveQueue,
     from '../src/douyin-channels.js';
 import {localizeOne} from '../src/douyin-localize.js';
 import {IdStore, Pipeline} from '../src/pipeline.js';
+import {fetchVideo} from '../src/douyinFetch.js';
+import {bus} from '../src/logger.js';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-ch-'));
 const aw = (id, t) => ({aweme_id: id, create_time: t, video: {play_addr: {url_list: [`https://v/${id}`]}}});
@@ -479,4 +481,81 @@ test('FEAT-024 nút test Douyin theo kênh nằm trong tab Đăng TikTok, không
         assert.ok(tiktok.includes(id), `${id} phải ở tab Đăng TikTok`);
         assert.ok(!fbTest.includes(id), `${id} không được ở tab Test Facebook`);
     }
+});
+
+// ================= FEAT-024 LOGIC-01: nút 3 báo rõ file gốc, tải mới/dùng lại, log từng bước =================
+const logsOf = async run => {
+    const lines = [];
+    const on = e => lines.push(e.msg.replace(/^\[[^\]]+\] /, ''));
+    bus.on('log', on);
+    try {
+        return {result: await run(), lines};
+    } finally {
+        bus.off('log', on);
+    }
+};
+const indexOfLine = (lines, re) => lines.findIndex(l => re.test(l));
+
+test('LOGIC-01 TC-17 file chưa có → tải mới, trả đường dẫn gốc, reused=false', async () => {
+    const dir = tmp();
+    const downloads = [];
+    const r = await fetchVideo(null, V.v1, dir, {download: async (urls, file) => (downloads.push(file), fs.writeFileSync(file, 'x'))});
+    assert.equal(r.file, path.join(dir, 'douyin_1001.mp4'));
+    assert.equal(r.reused, false);
+    assert.deepEqual(downloads, [r.file]);
+});
+
+test('LOGIC-01 TC-18 file douyin_<id>.mp4 đã có → không tải, reused=true, vẫn trả đường dẫn gốc', async () => {
+    const dir = tmp();
+    fs.writeFileSync(path.join(dir, 'douyin_1001.mp4'), 'cũ');
+    let called = 0;
+    const r = await fetchVideo(null, V.v1, dir, {download: async () => { called++; }});
+    assert.equal(called, 0);
+    assert.equal(r.reused, true);
+    assert.equal(r.file, path.join(dir, 'douyin_1001.mp4'));
+});
+
+test('LOGIC-01 TC-19 không sub → localizeOne trả file gốc, output null, lý do; IPC trả object, UI hiện cả hai', async () => {
+    const {io} = localizeIo(null);
+    const r = await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, io});
+    assert.deepEqual({file: r.file, reused: r.reused, output: r.output, error: r.error},
+        {file: '/v/a.mp4', reused: false, output: null, error: 'Video không có sub'});
+    const src = f => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
+    const main = src('main.js');
+    const dub = main.slice(main.indexOf("'douyin-test-dub'"), main.indexOf('// Nghe thử giọng'));
+    assert.doesNotMatch(dub, /throw new Error\(res\.error\)/);
+    assert.match(dub, /return \{awemeId: String\(awemeId\), file, reused, output, error\}/);
+    const renderer = src('renderer.js');
+    const fnSrc = renderer.slice(renderer.indexOf('function dubResultText'), renderer.indexOf('// FEAT-023 LOGIC-01'));
+    const dubResultText = new Function(`${fnSrc}; return dubResultText;`)();
+    assert.equal(dubResultText({file: '/v/a.mp4', reused: true, output: null, error: 'Video không có sub'}),
+        '⚠️ File gốc: /v/a.mp4 (dùng lại file đã có) · Không có file lồng tiếng: Video không có sub');
+    assert.equal(dubResultText({file: '/v/a.mp4', reused: false, output: '/o.mp4', error: null}),
+        '✅ File gốc: /v/a.mp4 (tải mới) · File lồng tiếng: /o.mp4');
+});
+
+test('LOGIC-01 TC-20 localizeOne log lần lượt: dùng lại + đường dẫn, sub, lồng tiếng + đường dẫn, chèn nhạc + đường dẫn', async () => {
+    const {io} = localizeIo('/v/a_vi.mp4');
+    io.fetchVideo = async (ctx, aweme) => ({file: '/v/a.mp4', aweme, reused: true});
+    io.findCaptions = async () => [{text: '你好'}];
+    const {result, lines} = await logsOf(() => localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, io}));
+    assert.equal(result.reused, true);
+    const steps = [/Dùng lại file đã có: \/v\/a\.mp4$/, /Có caption Douyin/, /Lồng tiếng xong: \/v\/a_vi\.mp4$/,
+        /Chèn nhạc xong: \/v\/a_vi\.mp4\.music\.mp4$/].map(re => indexOfLine(lines, re));
+    assert.ok(steps.every(i => i >= 0), JSON.stringify(lines));
+    assert.deepEqual([...steps].sort((a, b) => a - b), steps);
+    // tải mới → log "Tải xong", không log "Dùng lại"
+    const fresh = await logsOf(() => localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, io: localizeIo('/o.mp4').io}));
+    assert.ok(indexOfLine(fresh.lines, /Tải xong: \/v\/a\.mp4$/) >= 0);
+    assert.equal(indexOfLine(fresh.lines, /Dùng lại file/), -1);
+    assert.ok(indexOfLine(fresh.lines, /Không có caption Douyin/) >= 0);
+});
+
+test('LOGIC-01 TC-21 vlog không sub (allowNoSub) → log chỉ chèn nhạc nền kèm đường dẫn gốc, không log lồng tiếng', async () => {
+    const {io} = localizeIo(null);
+    const {result, lines} = await logsOf(() => localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, allowNoSub: true, io}));
+    assert.equal(result.output, '/v/a.mp4.music.mp4');
+    assert.ok(indexOfLine(lines, /chỉ chèn nhạc nền vào \/v\/a\.mp4$/) >= 0, JSON.stringify(lines));
+    assert.ok(indexOfLine(lines, /Chèn nhạc xong: \/v\/a\.mp4\.music\.mp4$/) >= 0);
+    assert.equal(indexOfLine(lines, /Lồng tiếng xong/), -1);
 });

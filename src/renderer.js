@@ -409,8 +409,14 @@ async function testDouyinChannel(channel, arg) {
         addLog({type: 'error', msg: `❌ ${text}`});
         return alert(text);
     }
-    $('tDyResult').textContent = typeof r === 'string' ? `✅ File lồng tiếng: ${r}`
+    $('tDyResult').textContent = 'file' in r ? dubResultText(r)
         : `✅ ${r.awemeId} · ${new Date(r.createTime * 1000).toLocaleString('vi-VN', {timeZone: 'Asia/Ho_Chi_Minh'})} · ${r.desc}`;
+}
+
+// LOGIC-01 (BR-8, AC-12): kết quả nút 3 → file gốc (tải mới / dùng lại), file lồng tiếng hoặc lý do không có
+function dubResultText(r) {
+    const src = `File gốc: ${r.file} (${r.reused ? 'dùng lại file đã có' : 'tải mới'})`;
+    return r.output ? `✅ ${src} · File lồng tiếng: ${r.output}` : `⚠️ ${src} · Không có file lồng tiếng: ${r.error}`;
 }
 
 // FEAT-023 LOGIC-01: Test API admin bằng giá trị form; lỗi ("[mã] thông báo") do call hiện

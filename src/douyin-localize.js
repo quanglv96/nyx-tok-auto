@@ -27,23 +27,31 @@ export async function localizeOne(ctx, env, aweme, {quality, headers, dataDir, c
     const onLog = line => log('DOUYIN', line);
     const child = {onLog, onChild};
     log('DOUYIN', `⬇️ Tải ${aweme.aweme_id}: ${aweme.desc ?? ''}`);
-    const {file, aweme: info} = await io.fetchVideo(ctx, aweme, path.join(dataDir, 'douyin', 'videos'),
+    const {file, aweme: info, reused = false} = await io.fetchVideo(ctx, aweme, path.join(dataDir, 'douyin', 'videos'),
         {quality, headers, dataDir, onProgress, onLog});
+    // LOGIC-01 (BR-8, AC-13): mỗi bước một dòng log kèm đường dẫn
+    log('DOUYIN', `${reused ? '♻️ Dùng lại file đã có' : '✅ Tải xong'}: ${file}`);
     await io.verifyDownload(env.ffmpeg, file, info.video?.duration ?? info.duration);
     const captions = await io.findCaptions(info, file, {headers});
+    log('DOUYIN', captions ? '📝 Có caption Douyin' : '📝 Không có caption Douyin → dò sub trên hình');
     stopped();
     let {output} = await io.vietSub(env.ffmpeg, file, path.join(dataDir, 'subswap'),
         {captions, dub: dubSettings(cfg), translate: cfg, onProgress, onLog: line => log('SUB', line), onChild})
         .finally(() => onChild(null));
     stopped();
+    if (output) log('DOUYIN', `🎙️ Lồng tiếng xong: ${output}`);
+    let base = output;
     if (!output && allowNoSub) {
-        logWarn('DOUYIN', `${aweme.aweme_id}: vlog không có sub tiếng Trung → chỉ chèn nhạc nền`);
-        output = await withMusic(env, file, dataDir, {...child, io}).finally(() => onChild(null));
-    } else if (output) {
-        output = await withMusic(env, output, dataDir, {...child, io}).finally(() => onChild(null));
+        logWarn('DOUYIN', `${aweme.aweme_id}: vlog không có sub tiếng Trung → chỉ chèn nhạc nền vào ${file}`);
+        base = file;
+    }
+    if (base) {
+        output = await withMusic(env, base, dataDir, {...child, io}).finally(() => onChild(null));
+        if (output !== base) log('DOUYIN', `🎵 Chèn nhạc xong: ${output}`);
     }
     stopped();
     if (output) logOk('DOUYIN', `${aweme.aweme_id} → ${output}`);
-    else logWarn('DOUYIN', `${aweme.aweme_id}: video không có sub — không render`);
-    return {awemeId: aweme.aweme_id, desc: info.desc ?? aweme.desc ?? '', file, output, error: output ? null : 'Video không có sub'};
+    else logWarn('DOUYIN', `${aweme.aweme_id}: video không có sub — không render (file gốc: ${file})`);
+    return {awemeId: aweme.aweme_id, desc: info.desc ?? aweme.desc ?? '', file, reused, output,
+        error: output ? null : 'Video không có sub'};
 }

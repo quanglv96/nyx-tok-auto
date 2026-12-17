@@ -86,7 +86,7 @@ export async function fetchVideo(ctx, aweme, dir, {quality = '720', headers, dat
     refresh = id => fetchDetail(ctx, {awemeId: id}, {dataDir}), download = downloadStream} = {}) {
     fs.mkdirSync(dir, {recursive: true});
     const file = path.join(dir, `douyin_${aweme.aweme_id}.mp4`);
-    if (fs.existsSync(file)) return {file, aweme};
+    if (fs.existsSync(file)) return {file, aweme, reused: true}; // LOGIC-01: báo nơi gọi là dùng lại, không tải mới
     const rounds = [];
     let info = aweme;
     for (let round = 0; ; round++) {
@@ -95,7 +95,7 @@ export async function fetchVideo(ctx, aweme, dir, {quality = '720', headers, dat
         try {
             await download(urls, file, {headers, onProgress, onLog});
             fs.writeFileSync(file.replace(/\.mp4$/, '.stream_report.json'), JSON.stringify({aweme_id: aweme.aweme_id, h265, rounds}, null, 1));
-            return {file, aweme: info, h265};
+            return {file, aweme: info, h265, reused: false};
         } catch (e) {
             if (!(e instanceof LinksExpired)) throw e;
             if (round >= MAX_REFRESH) throw new Error(`Tải video ${aweme.aweme_id} lỗi sau ${MAX_REFRESH} lần lấy link mới — ${e.message}`);

@@ -447,8 +447,9 @@ ipcMain.handle('douyin-test-dub', (_, quality) => {
             const res = await localizeOne(ctx, env, aweme, {quality, headers: await douyinHeaders(ctx), dataDir, cfg: loadConfig(),
                 isRunning: () => testRunning, onChild: p => testChild = p,
                 onProgress: text => send('test-progress', `[${awemeId}] ${text}`)});
-            if (!res.output) throw new Error(res.error);
-            return res.output;
+            // LOGIC-01 (BR-8, D-6): không sub vẫn trả object để renderer hiện đường dẫn file gốc và lý do
+            const {file, reused, output, error} = res;
+            return {awemeId: String(awemeId), file, reused, output, error};
         } catch (e) {
             if (!testRunning && !(e instanceof DouyinSessionError)) throw new Error('Đã dừng');
             throw sessionError(e);
