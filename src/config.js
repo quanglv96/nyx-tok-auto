@@ -27,8 +27,7 @@ const defaults = () => ({
     fbGroupAutoRun: false, // mở app là tự bấm Bắt đầu tab Đăng group
     scheduleEnabled: true,
     scheduleTimes: '05:00-06:00, 12:00-13:00, 20:00-21:00', // tick theo giờ trên UI, mỗi khung 1 video
-    humanEnabled: true,    // lúc chờ thỉnh thoảng lướt TikTok/Facebook như người thật (src/human.js)
-    humanTiktok: true,     // được lướt TikTok (độc lập với tích chọn đăng)
+    humanEnabled: true,    // lúc chờ thỉnh thoảng lướt Facebook/Xiaohongshu như người thật (src/human.js)
     humanFacebook: true,   // được lướt Facebook
     humanXhs: false,       // được lướt Xiaohongshu (RedNote)
     humanLikeRate: 10,     // % video/post được like, tối đa 3 like / phiên
@@ -80,6 +79,10 @@ const defaults = () => ({
     douyinCaption: '',     // trống = dùng caption
     douyinChannels: '',    // link kênh douyin.com/user/…, mỗi dòng 1 link — kiểm video mới mỗi giờ
     douyinKeywords: '',    // từ khoá tìm video sản phẩm, mỗi dòng 1 từ khoá
+    douyinHumanEnabled: false, // lịch TikTok đang chạy thì lướt TikTok lúc chờ, bằng Chrome Douyin
+    douyinHumanTimes: '08:00-09:00, 11:00-12:00, 15:00-16:00, 21:00-22:00', // tick theo giờ trên UI, mỗi khung 1 phiên
+    douyinHumanMinutes: '3-12', // thời lượng mỗi phiên (phút)
+    douyinHumanLikeRate: 10,    // % video được like, tối đa 3 like / phiên
 });
 
 const readJson = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return {}; } };

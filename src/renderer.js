@@ -12,14 +12,15 @@ for (const name of ['alert', 'confirm']) {
     };
 }
 const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnabled', 'caption', 'tiktokEnabled', 'fbEnabled', 'fbHashtags', 'videosPerUrl', 'delayMinutes', 'maxScrolls',
-    'chromePath', 'chromeProfileDir', 'telegramToken', 'telegramAdmin', 'scheduleEnabled', 'scheduleTimes', 'humanEnabled', 'humanTiktok', 'humanFacebook', 'humanXhs', 'humanLikeRate', 'humanTimes','humanMinutes', 'autoStart', 'autoRun',
+    'chromePath', 'chromeProfileDir', 'telegramToken', 'telegramAdmin', 'scheduleEnabled', 'scheduleTimes', 'humanEnabled', 'humanFacebook', 'humanXhs', 'humanLikeRate', 'humanTimes','humanMinutes', 'autoStart', 'autoRun',
     'tfRandom', 'tfRotate', 'tfColor', 'tfFps', 'tfAudio', 'tfPip', 'reactionPath', 'subCover',
     'fbCommentEnabled', 'fbProfileUrl', 'fbCommentCount', 'fbCommentTemplate', 'fbCommentMaxScrolls', 'fbCommentTimes',
     'affApiUrl', 'affApiKey', 'affCategory', 'affMarketplace',
     'dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume',
     'translateUrl', 'translateKey',
     'fbGroupTimes', 'fbGroupUrls', 'fbGroupPageUrl', 'fbGroupTextFile', 'fbGroupImageDir', 'fbGroupAutoRun',
-    'douyinChannels', 'douyinKeywords', 'douyinTimes', 'douyinCaption', 'douyinAutoRun'];
+    'douyinChannels', 'douyinKeywords', 'douyinTimes', 'douyinCaption', 'douyinAutoRun',
+    'douyinHumanEnabled', 'douyinHumanTimes', 'douyinHumanMinutes', 'douyinHumanLikeRate'];
 const STEPS = ['B1 Truy cập nguồn', 'B2 Quét video', 'B3 Lọc video mới', 'B4 Tải video', 'B5 Đăng TikTok', 'B6 Đăng Facebook', 'B7 Thông báo & xoá'];
 const MAX_LOG_LINES = 1500;
 
@@ -206,7 +207,7 @@ function hourGrid(gridId, field, countId) {
 }
 const HOUR_GRIDS = [hourGrid('hourGrid', 'scheduleTimes', 'hourCount'), hourGrid('humanHourGrid', 'humanTimes', 'humanHourCount'),
     hourGrid('commentHourGrid', 'fbCommentTimes', 'commentHourCount'), hourGrid('groupHourGrid', 'fbGroupTimes', 'groupHourCount'),
-    hourGrid('tiktokHourGrid', 'douyinTimes', 'tiktokHourCount')];
+    hourGrid('tiktokHourGrid', 'douyinTimes', 'tiktokHourCount'), hourGrid('tiktokHumanHourGrid', 'douyinHumanTimes', 'tiktokHumanHourCount')];
 
 $('btnSave').onclick = $('btnSaveCommon').onclick = $('btnGroupSave').onclick = $('btnTiktokSave').onclick =
     async e => {
@@ -398,19 +399,20 @@ const TESTS = {
     crawl: () => call('test-crawl', $('tCrawlUrl').value.trim() || URL_LISTS.flatMap(l => l.urls)[0] || '', readForm()).then(r => r && ($('tFile').value = r.file)),
     tiktok: () => confirm('Đăng THẬT video này lên TikTok?') && call('test-tiktok', $('tFile').value.trim(), readForm()),
     facebook: () => confirm('Đăng THẬT video này lên Facebook?') && call('test-facebook', $('tFile').value.trim(), readForm()),
-    'human-tiktok': () => call('test-human', 'tiktok', $('tHumanMin').value, readForm()),
+    'human-tiktok': () => call('test-human', 'tiktok', $('tDyHumanMin').value, {...readForm(), humanLikeRate: $('douyinHumanLikeRate').value}),
     'human-facebook': () => call('test-human', 'facebook', $('tHumanMin').value, readForm()),
     'human-xhs': () => call('test-human', 'xiaohongshu', $('tHumanMin').value, readForm()),
     'aff-crawl': () => call('test-aff-crawl', $('tAffUrl').value.trim()),
     'fb-comment': async () => confirm('Comment THẬT link aff vào reels?') && (await call('save-config', readForm()), call('test-fb-comment', readForm())),
-    douyin: testDouyin,
+    'douyin-flow': async () => confirm('Đăng THẬT 1 video lên TikTok?') && await call('save-config', readForm()) !== false
+        && testDouyinChannel('douyin-test-flow', $('tDyKind').value),
     'douyin-new': () => testDouyinChannel('douyin-test-new', $('tDyChannel').value),
     'douyin-backfill': () => testDouyinChannel('douyin-test-backfill', $('tDyChannel').value),
     'douyin-dub': () => testDouyinChannel('douyin-test-dub', $('tDouyinQuality').value),
 };
 
-// FEAT-024 T-12: 3 nút test Douyin theo kênh → mã, mô tả, giờ đăng (giờ VN) hoặc file lồng tiếng
-// Lỗi phiên (SESSION_EXPIRED) → banner + nút đăng nhập lại như testDouyin (TC-15)
+// FEAT-024 T-12: nút test Douyin (theo kênh, 1 luồng) → mã, mô tả, giờ đăng (giờ VN) hoặc file lồng tiếng
+// Lỗi phiên (SESSION_EXPIRED) → banner + nút đăng nhập lại (TC-15)
 async function testDouyinChannel(channel, arg) {
     $('tDyResult').textContent = '';
     $('douyinWarn').hidden = true;
@@ -426,7 +428,7 @@ async function testDouyinChannel(channel, arg) {
         return alert(text);
     }
     $('tDyResult').textContent = 'file' in r ? dubResultText(r)
-        : `✅ ${r.awemeId} · ${new Date(r.createTime * 1000).toLocaleString('vi-VN', {timeZone: 'Asia/Ho_Chi_Minh'})} · ${r.desc}`;
+        : `✅ ${r.posted ? 'Đã đăng TikTok · ' : ''}${r.awemeId} · ${new Date(r.createTime * 1000).toLocaleString('vi-VN', {timeZone: 'Asia/Ho_Chi_Minh'})} · ${r.desc}`;
 }
 
 // LOGIC-01 (BR-8, AC-12): kết quả nút 3 → file gốc (tải mới / dùng lại), file lồng tiếng hoặc lý do không có
@@ -448,40 +450,6 @@ $('btnAffTest').onclick = async () => {
     }
 };
 
-// ---------- Việt hóa Douyin: lỗi phiên (SESSION_EXPIRED) → banner + nút đăng nhập lại ----------
-async function testDouyin() {
-    $('douyinWarn').hidden = true;
-    $('douyinResults').replaceChildren();
-    let results;
-    try {
-        await ipcRenderer.invoke('save-config', readForm()); // cấu hình giọng lồng tiếng đang chọn
-        results = await ipcRenderer.invoke('test-douyin', $('tDouyinInput').value.trim(), $('tDouyinCount').value, $('tDouyinQuality').value);
-    } catch (err) {
-        const msg = err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
-        const expired = msg.startsWith('SESSION_EXPIRED ');
-        $('douyinWarn').hidden = !expired;
-        const text = msg.replace(/^SESSION_EXPIRED /, '');
-        $('douyinStatus').textContent = `❌ ${text}`;
-        addLog({type: 'error', msg: `❌ ${text}`});
-        return alert(text);
-    }
-    const done = results.filter(r => r.output).length;
-    $('douyinStatus').textContent = `${done ? '✅' : '⚠️'} Đã xong test — ${done}/${results.length} video Việt hóa thành công`;
-    $('douyinResults').replaceChildren(...results.map(r => {
-        const row = document.createElement('div');
-        row.className = 'row';
-        const label = document.createElement('span');
-        label.textContent = `${r.awemeId} ${r.desc.slice(0, 40)} — ${r.output ? 'xong' : r.error}`;
-        row.append(label);
-        if (r.output) {
-            const btn = document.createElement('button');
-            btn.textContent = '📁 Mở file';
-            btn.onclick = () => call('show-file', r.output);
-            row.append(btn);
-        }
-        return row;
-    }));
-}
 $('btnDouyinLogin').onclick = $('btnDouyinRelogin').onclick = () => call('douyin-login');
 
 // ---------- Giọng lồng tiếng: chỉ hiện ô giọng của engine đang chọn, đổi là lưu ----------
@@ -527,9 +495,9 @@ document.querySelectorAll('[data-test]').forEach(btn => btn.onclick = async () =
             b.disabled = true;
             b.textContent = b.dataset.label;
         });
-        // test-progress còn giữ dòng cuối ("… 100%") → trông như vẫn chạy; douyin tự ghi kết quả ở testDouyin
+        // test-progress còn giữ dòng cuối ("… 100%") → trông như vẫn chạy; kết quả nút Douyin nằm ở tDyResult
         $('testStatus').textContent = '■ Test đã kết thúc';
-        if (btn.dataset.test !== 'douyin') $('douyinStatus').textContent = '';
+        $('douyinStatus').textContent = '';
     }
 });
 TEST_STOPS.forEach(btn => btn.onclick = () => {

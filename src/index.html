@@ -252,8 +252,7 @@
             </div>
 
             <div class="panel" id="cfgHuman" hidden>
-                <label class="check"><input type="checkbox" id="humanEnabled"> Lúc chờ thỉnh thoảng lướt TikTok / Facebook / Xiaohongshu (giả lập người dùng rảnh rỗi)</label>
-                <label class="check"><input type="checkbox" id="humanTiktok"> Lướt TikTok</label>
+                <label class="check"><input type="checkbox" id="humanEnabled"> Lúc chờ thỉnh thoảng lướt Facebook / Xiaohongshu (giả lập người dùng rảnh rỗi)</label>
                 <label class="check"><input type="checkbox" id="humanFacebook"> Lướt Facebook</label>
                 <label class="check"><input type="checkbox" id="humanXhs"> Lướt Xiaohongshu (RedNote)</label>
                 <label>Tỷ lệ like (%)</label>
@@ -265,7 +264,7 @@
                 <div class="hint">Số giờ đã chọn = <b>số phiên / ngày</b>.</div>
                 <label>Thời lượng mỗi phiên (phút, vd 3-12)</label>
                 <input id="humanMinutes" placeholder="3-12">
-                <div class="hint">Giống lịch đăng: mỗi khung đã tick lướt 1 phiên vào phút ngẫu nhiên trong giờ đó. Chỉ lướt lúc đang chờ và luôn xong trước giờ crawl/đăng 2 phút; tới giờ mà đang đăng thì lướt ở lần chờ sau, hết khung thì bỏ. Mỗi phiên chọn ngẫu nhiên TikTok / Facebook / Xiaohongshu trong các ô đã tick ở trên. Tối đa 3 like / phiên.</div>
+                <div class="hint">Giống lịch đăng: mỗi khung đã tick lướt 1 phiên vào phút ngẫu nhiên trong giờ đó. Chỉ lướt lúc đang chờ và luôn xong trước giờ crawl/đăng 2 phút; tới giờ mà đang đăng thì lướt ở lần chờ sau, hết khung thì bỏ. Mỗi phiên chọn ngẫu nhiên Facebook / Xiaohongshu trong các ô đã tick ở trên. Tối đa 3 like / phiên. Lướt TikTok: tab Đăng TikTok → ⚙️ Cấu hình.</div>
             </div>
 
             <div class="panel" id="cfgComment" hidden>
@@ -330,7 +329,6 @@
                 <h3>Human action</h3>
                 <div class="row">
                     <input id="tHumanMin" type="number" min="1" value="3" style="max-width:90px" title="Số phút">
-                    <button class="tbtn" data-test="human-tiktok">▶ Human TikTok</button>
                     <button class="tbtn" data-test="human-facebook">▶ Human Facebook</button>
                     <button class="tbtn" data-test="human-xhs">▶ Human Xiaohongshu</button>
                 </div>
@@ -374,41 +372,49 @@
         </div>
         </div>
 
-        <!-- ================= ĐĂNG TIKTOK (Việt hóa Douyin) ================= -->
+        <!-- ================= ĐĂNG TIKTOK (video Douyin) ================= -->
         <div class="view feat" id="featTiktok" hidden>
             <div class="actions">
                 <button id="btnTiktokStart" class="primary">▶ Chạy lịch</button>
                 <button id="btnTiktokStop" class="danger" disabled>■ Dừng lịch</button>
                 <button data-dialog="dlgTiktok">⚙️ Cấu hình</button>
                 <button id="btnDouyinLogin">🔐 Mở Chrome đăng nhập (Douyin + TikTok)</button>
-                <button class="tbtn" data-test="douyin" title="Việt hóa Douyin">▶ Việt hóa video</button>
                 <button id="btnDouyinStop" class="danger" disabled>■ Dừng</button>
                 <span class="chip" id="tiktokChip">Đang dừng</span>
             </div>
             <div class="panel">
-                <h3>Việt hóa Douyin</h3>
                 <div class="hint" id="douyinWarn" hidden>⚠️ Phiên Douyin hết hạn hoặc bị yêu cầu xác minh — <button id="btnDouyinRelogin">Đăng nhập lại</button></div>
+                <div class="hint">Đăng nhập Douyin và TikTok một lần bằng "Mở Chrome đăng nhập (Douyin + TikTok)" (profile riêng). Kênh, từ khoá, giọng lồng tiếng: ⚙️ Cấu hình.</div>
+                <h3>Test 1 luồng</h3>
                 <div class="row">
-                    <input id="tDouyinInput" style="flex:1 1 auto; min-width:0" placeholder="Link search / link video Douyin / v.douyin.com hoặc từ khóa (免手洗拖把)">
-                    <input id="tDouyinCount" type="number" min="1" max="20" value="1" style="flex:0 0 70px" title="Số video (1–20)">
-                    <select id="tDouyinQuality" style="flex:0 0 90px" title="Chất lượng">
-                        <option value="best">best</option>
-                        <option value="1080">1080</option>
-                        <option value="720" selected>720</option>
-                        <option value="540">540</option>
+                    <select id="tDyKind" title="Loại video">
+                        <option value="product">Video sản phẩm (từ khoá)</option>
+                        <option value="vlog">Video từ kênh</option>
                     </select>
+                    <button class="tbtn" data-test="douyin-flow">▶ Test 1 luồng</button>
                 </div>
-                <div class="hint">Đăng nhập Douyin và TikTok một lần bằng "Mở Chrome đăng nhập (Douyin + TikTok)" (profile riêng). Kết quả: &lt;thư mục dữ liệu&gt;/subswap/douyin_&lt;id&gt;/output.mp4. Giọng lồng tiếng: ⚙️ Cấu hình.</div>
-                <div class="hint" id="douyinStatus"></div>
-                <div id="douyinResults"></div>
+                <div class="hint">⚠️ Đăng thật 1 video lên TikTok: tìm theo từ khoá / kênh trong ⚙️ Cấu hình → tải → lồng tiếng → đăng. Không tính vào lịch đăng. Dừng lịch trước khi test.</div>
+                <h3>Human action</h3>
+                <div class="row">
+                    <input id="tDyHumanMin" type="number" min="1" value="3" style="max-width:90px" title="Số phút">
+                    <button class="tbtn" data-test="human-tiktok">▶ Human TikTok</button>
+                </div>
+                <div class="hint">Lướt TikTok bằng Chrome Douyin trong số phút đã nhập, tỷ lệ like theo ⚙️ Cấu hình.</div>
                 <h3>Test Douyin theo kênh</h3>
                 <div class="row">
                     <input id="tDyChannel" placeholder="Link kênh https://www.douyin.com/user/... hoặc mã kênh secUid">
                     <button class="tbtn" data-test="douyin-new">▶ Crawl video mới</button>
                     <button class="tbtn" data-test="douyin-backfill">▶ Lấy video cũ hơn</button>
                     <button class="tbtn" data-test="douyin-dub">▶ Tải và dịch lồng tiếng</button>
+                    <select id="tDouyinQuality" style="flex:0 0 90px" title="Chất lượng tải">
+                        <option value="best">best</option>
+                        <option value="1080">1080</option>
+                        <option value="720" selected>720</option>
+                        <option value="540">540</option>
+                    </select>
                 </div>
-                <div class="hint">"Crawl video mới" thêm video mới nhất vào hàng chờ vlog; "Lấy video cũ hơn" ghi video vào lịch sử kênh. "Tải và dịch lồng tiếng" chạy trên video vừa tìm (chất lượng theo ô bên trên), chỉ lưu file, không đăng TikTok.</div>
+                <div class="hint">"Crawl video mới" thêm video mới nhất vào hàng chờ vlog; "Lấy video cũ hơn" ghi video vào lịch sử kênh. "Tải và dịch lồng tiếng" chạy trên video vừa tìm (chất lượng theo ô bên cạnh), chỉ lưu file vào &lt;thư mục dữ liệu&gt;/subswap/douyin_&lt;id&gt;, không đăng TikTok.</div>
+                <div class="hint" id="douyinStatus"></div>
                 <div class="hint" id="tDyResult"></div>
             </div>
             <dialog class="cfg" id="dlgTiktok">
@@ -425,6 +431,17 @@
                 <div id="tiktokHourGrid" class="hour-grid"></div>
                 <div class="hour-picked" id="tiktokHourCount"></div>
                 <div class="hint">Số giờ đã chọn = <b>số video / ngày</b>. Mỗi khung đăng 1 video vào phút ngẫu nhiên, chọn ngẫu nhiên video sản phẩm hoặc video crawl từ kênh, <b>tối thiểu 1 video sản phẩm / ngày</b>. Không có video của loại đã chọn thì bỏ khung đó và báo Telegram. Kênh được kiểm video mới mỗi giờ.</div>
+                <h3>🧍 Lướt TikTok lúc chờ</h3>
+                <label class="check"><input type="checkbox" id="douyinHumanEnabled"> Lướt TikTok lúc chờ giữa các lượt đăng (giả lập người dùng rảnh rỗi)</label>
+                <label>Khung giờ lướt</label>
+                <input id="douyinHumanTimes" type="hidden">
+                <div id="tiktokHumanHourGrid" class="hour-grid"></div>
+                <div class="hour-picked" id="tiktokHumanHourCount"></div>
+                <div class="grid2">
+                    <div><label>Thời lượng mỗi phiên (phút, vd 3-12)</label><input id="douyinHumanMinutes" placeholder="3-12"></div>
+                    <div><label>Tỷ lệ like (%)</label><input id="douyinHumanLikeRate" type="number" min="0" max="100"></div>
+                </div>
+                <div class="hint">Số giờ đã chọn = <b>số phiên / ngày</b>. Lướt bằng Chrome Douyin, chỉ khi lịch đang chạy, xong trước giờ đăng 2 phút; hết khung mà không rảnh thì bỏ. Tối đa 3 like / phiên.</div>
                 <h3>🎙️ Giọng lồng tiếng</h3>
                 <label class="check"><input type="checkbox" id="dubEnabled"> Lồng tiếng Việt sau khi in sub</label>
                 <div class="row">

@@ -8,7 +8,7 @@ import {bus, log, logError, logOk, logWarn, setLogDir} from './logger.js';
 import {loadConfig, saveConfig, autoRunTabs} from './config.js';
 import {ensureEnv} from './ensureEnv.js';
 import {coverSub, dubSettings, sayPreview, vietSub} from './subswap.js';
-import {parseInput, cachedSearch, fetchDetail, fetchUserPosts, findCaptions, DouyinSessionError} from './crawlers/douyin.js';
+import {fetchDetail, fetchUserPosts, findCaptions, DouyinSessionError} from './crawlers/douyin.js';
 import {localizeOne} from './douyin-localize.js';
 import {douyinHeaders, fetchVideo, verifyDownload} from './douyinFetch.js';
 import crypto from 'crypto';
@@ -272,7 +272,8 @@ const needFile = file => { if (!file || !fs.existsSync(file)) throw new Error('C
 ipcMain.handle('test-tiktok', (_, file, cfg) => (needFile(file), runTest('Đăng TikTok', ctx => uploadToTiktok(ctx, file, cfg.caption ?? ''))));
 ipcMain.handle('test-facebook', (_, file, cfg) => (needFile(file), runTest('Đăng Facebook', ctx => uploadToFacebook(ctx, file, cfg.fbHashtags || cfg.caption))));
 ipcMain.handle('test-human', (_, site, minutes, cfg) => runTest(`Human ${site} ${minutes} phút`, ctx =>
-    humanSession(ctx, site, Date.now() + Math.max(1, Number(minutes) || 3) * 60_000, () => testRunning, Number(cfg.humanLikeRate) || 0)));
+    humanSession(ctx, site, Date.now() + Math.max(1, Number(minutes) || 3) * 60_000, () => testRunning, Number(cfg.humanLikeRate) || 0),
+    site === 'tiktok' ? douyinChrome : toolChrome)); // D-19: lướt TikTok đúng Chrome mà lịch TikTok dùng
 // Comment link aff: cfg từ form (đã Lưu ở renderer), link lấy qua admin (lỗi / chưa cấu hình → link.update)
 ipcMain.handle('test-fb-comment', (_, cfg) => runTest('Comment link aff', async ctx => {
     const conf = {...loadConfig(), ...cfg};
@@ -307,12 +308,14 @@ ipcMain.handle('douyin-login', async () => {
 
 // ---------- Lịch đăng TikTok (FEAT-024 LOGIC-02): chạy độc lập với pipeline tab Facebook ----------
 let tiktokScheduler = null; // giữ tới khi dừng hẳn (đang đăng dở thì chưa cho chạy lịch mới)
+let testFlow = null;        // bản TiktokScheduler tạm của nút Test 1 luồng (D-14: không chạy cùng lúc với lịch)
 ipcMain.handle('tiktok-start', () => startTiktokScheduler());
 
 // Dùng chung cho nút Chạy lịch và tự chạy khi mở app
 function startTiktokScheduler() {
     if (tiktokScheduler) return;
     try {
+        if (testFlow) throw new Error('Đang test 1 luồng: chờ xong hoặc bấm Dừng');
         tiktokScheduler = new TiktokScheduler(loadConfig(), {openCtx: douyinChrome, getEnv: checkEnv, kill: killTree});
     } catch (err) {
         logError('DOUYIN', err.message);
@@ -373,42 +376,6 @@ ipcMain.handle('fbgroup-test', () => {
     return testRound(cfg, groupDeps(cfg));
 });
 
-ipcMain.handle('test-douyin', (_, input, count, quality) => runTest(`Việt hóa Douyin ${input}`, async ctx => {
-    const {dataDir} = loadConfig();
-    const env = await checkEnv();
-    try {
-        const target = parseInput(input);
-        const n = Math.min(Math.max(1, Number(count) || 1), 20);
-        let awemes;
-        if (target.keyword) awemes = await cachedSearch(ctx, target, n, {dataDir, isRunning: () => testRunning});
-        else if (target.secUid) awemes = (await fetchUserPosts(ctx, target, {dataDir, isRunning: () => testRunning})).slice(0, n);
-        else awemes = [await fetchDetail(ctx, target, {dataDir})];
-        if (!awemes.length) throw new Error('Không tìm thấy video nào');
-        const headers = await douyinHeaders(ctx);
-        const results = [];
-        for (const aweme of awemes) {
-            if (!testRunning) throw new Error('Đã dừng');
-            try {
-                results.push(await localizeOne(ctx, env, aweme, {quality, headers, dataDir, cfg: loadConfig(),
-                    isRunning: () => testRunning, onChild: p => testChild = p,
-                    onProgress: text => send('test-progress', `[${aweme.aweme_id}] ${text}`)}));
-            } catch (e) {
-                if (e instanceof DouyinSessionError) throw e;
-                if (!testRunning) throw new Error('Đã dừng'); // subswap bị kill do bấm Dừng test
-                logError('DOUYIN', `${aweme.aweme_id}: ${e.message}`);
-                results.push({awemeId: aweme.aweme_id, desc: aweme.desc ?? '', output: null, error: e.message});
-            }
-        }
-        return results;
-    } catch (e) {
-        if (e instanceof DouyinSessionError) {
-            logError('DOUYIN', `Phiên Douyin hỏng: ${e.reason}`);
-            throw new Error(`SESSION_EXPIRED ${e.message}`);
-        }
-        throw e;
-    }
-}, douyinChrome));
-
 // ---------- FEAT-024: 3 nút test Douyin theo kênh, dùng chung logic lịch TikTok (D-2) ----------
 let lastDouyinTest = null; // BR-7: video vừa tìm ở nút 1/2 → {secUid, aweme}
 
@@ -460,7 +427,7 @@ ipcMain.handle('douyin-test-backfill', (_, input) => {
     }, douyinChrome);
 });
 
-// BR-7, D-4: lấy link mới (link API có hạn) rồi lồng tiếng như test-douyin; chỉ lưu file, không đăng TikTok
+// BR-7, D-4: lấy link mới (link API có hạn) rồi lồng tiếng; chỉ lưu file, không đăng TikTok
 ipcMain.handle('douyin-test-dub', (_, quality) => {
     if (!lastDouyinTest) throw new Error('Chưa có video: bấm Crawl video mới hoặc Lấy video cũ hơn trước');
     const {aweme_id: awemeId} = lastDouyinTest.aweme;
@@ -480,6 +447,25 @@ ipcMain.handle('douyin-test-dub', (_, quality) => {
             throw sessionError(e);
         }
     }, douyinChrome);
+});
+
+// BUG-01: Test 1 luồng — chạy luồng thật của lịch TikTok với 1 video, ĐĂNG THẬT (BR-19 → BR-21)
+ipcMain.handle('douyin-test-flow', async (_, type) => {
+    if (tiktokScheduler) throw new Error('Lịch đăng TikTok đang chạy: bấm Dừng lịch rồi test lại');
+    if (testRunning || testFlow) throw new Error('Đang chạy 1 test khác');
+    const kind = type === 'vlog' ? 'vlog' : 'product';
+    // tạo trước runTest (runTest mở Chrome) → thiếu cấu hình thì báo ngay
+    const flow = testFlow = new TiktokScheduler(loadConfig(), {openCtx: douyinChrome, getEnv: checkEnv, kill: killTree, kind});
+    try {
+        return await runTest(`Test 1 luồng (${kind === 'vlog' ? 'video từ kênh' : 'video sản phẩm'})`, async () => {
+            if (!testRunning) throw new Error('Đã dừng'); // bấm Dừng lúc Chrome đang mở
+            return {...videoInfo(await flow.runOnce(kind)), posted: true};
+        }, douyinChrome);
+    } catch (e) {
+        throw sessionError(e);
+    } finally {
+        testFlow = null;
+    }
 });
 
 // Nghe thử giọng lồng tiếng với cấu hình đang chọn trên form (chưa cần Lưu) → đường dẫn .wav để renderer phát
@@ -509,6 +495,7 @@ function killTree(p) {
 ipcMain.handle('test-stop', () => {
     if (testRunning) log('TEST', '⏹️ Đang dừng test...');
     testRunning = false;
+    testFlow?.stop();
     killTree(testChild);
 });
 
@@ -542,6 +529,7 @@ app.whenReady().then(() => {
 app.on('window-all-closed', async () => {
     pipeline?.stop();
     tiktokScheduler?.stop();
+    testFlow?.stop();
     await loginCtx?.close().catch(() => {});
     app.quit();
 });

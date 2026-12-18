@@ -172,14 +172,15 @@ function makePipeline(cfg = {}) {
 }
 
 // ---------- TiktokScheduler ----------
-// opts: dir, now, rand, kill, channels {secUid: list | Error}, search (list | {từ khoá: list | Error}), localizeFail [id]
+// opts: dir, now, rand, kill, channels {secUid: list | Error}, search (list | {từ khoá: list | Error}), localizeFail [id],
+// kind (bản tạm Test 1 luồng), openCtx, human(until, isRunning) chạy thay phiên lướt
 function makeScheduler(cfg = {}, opts = {}) {
     const dir = opts.dir ?? tmp();
     const p = new TiktokScheduler({dataDir: dir, caption: '#chung', douyinTimes: '08:00-09:00',
         douyinChannels: 'https://www.douyin.com/user/A\nhttps://www.douyin.com/user/B', douyinKeywords: 'k1', ...cfg},
-    {openCtx: async () => 'dctx', getEnv: async () => ({ffmpeg: 'ff'}), now: opts.now, rand: opts.rand, kill: opts.kill});
+    {openCtx: opts.openCtx ?? (async () => 'dctx'), getEnv: async () => ({ffmpeg: 'ff'}), now: opts.now, rand: opts.rand, kill: opts.kill, kind: opts.kind});
     p.running = true;
-    p.calls = {tiktok: [], captions: [], localize: [], fetch: [], search: [], telegram: []};
+    p.calls = {tiktok: [], captions: [], localize: [], fetch: [], search: [], telegram: [], human: []};
     const channels = opts.channels ?? {A: [V.v3, V.v2, V.v1], B: []};
     p.io = {
         ...p.io,
@@ -205,6 +206,10 @@ function makeScheduler(cfg = {}, opts = {}) {
         },
         uploadToTiktok: async (ctx, file, caption) => { p.calls.tiktok.push(file); p.calls.captions.push(caption); },
         sendTelegram: async (c, text) => { p.calls.telegram.push(text); return true; },
+        humanSession: async (ctx, site, until, isRunning, likeRate) => {
+            p.calls.human.push({ctx, site, until, likeRate});
+            await opts.human?.(until, isRunning);
+        },
     };
     return p;
 }
@@ -340,9 +345,9 @@ async function runSchedule(p, clock, {limit, wake = e => e.at} = {}) {
     const emits = [];
     const on = list => {
         emits.push(list);
-        if (!p.running) return;
+        if (!p.running || list.every(e => e.human)) return; // mới hẹn lướt, chưa lên lượt đăng
         if (list.filter(e => e.status !== 'pending').length >= (limit ?? emits[0].length)) return p.stop();
-        const next = list.find(e => e.status === 'pending');
+        const next = list.filter(e => e.status === 'pending').sort((a, b) => a.at - b.at)[0];
         if (next) clock.t = Math.max(clock.t, wake(next));
     };
     bus.on('douyinPlan', on);
@@ -756,4 +761,379 @@ test('LOGIC-01 TC-21 vlog không sub (allowNoSub) → log chỉ chèn nhạc n�
     assert.ok(indexOfLine(lines, /chỉ chèn nhạc nền vào \/v\/a\.mp4$/) >= 0, JSON.stringify(lines));
     assert.ok(indexOfLine(lines, /Chèn nhạc xong: \/v\/a\.mp4\.music\.mp4$/) >= 0);
     assert.equal(indexOfLine(lines, /Lồng tiếng xong/), -1);
+});
+
+// ================= FEAT-024 BUG-01: bỏ "Việt hóa Douyin", thêm nút Test 1 luồng =================
+const between = (text, from, to) => {
+    const start = text.indexOf(from), end = text.indexOf(to, start);
+    assert.ok(start >= 0 && end > start, `không thấy đoạn ${from} … ${to}`);
+    return text.slice(start, end);
+};
+const tick = () => new Promise(r => setTimeout(r, 5));
+
+test('BUG-01 TC-43 không còn ô, nút, lệnh "Việt hóa Douyin"', () => {
+    const html = src('index.html');
+    for (const s of ['id="tDouyinInput"', 'id="tDouyinCount"', 'data-test="douyin"', 'Việt hóa video']) assert.ok(!html.includes(s), s);
+    for (const f of ['renderer.js', 'main.js']) assert.ok(!src(f).includes('test-douyin'), f);
+    assert.doesNotMatch(src('renderer.js'), /testDouyin\b|douyinResults/);
+});
+
+test('BUG-01 TC-44 ô chất lượng, nút Dừng, banner, nút test nằm trong featTiktok; mọi data-test có trong TESTS', () => {
+    const html = src('index.html');
+    const tab = between(html, 'id="featTiktok"', 'id="dlgTiktok"');
+    for (const s of ['id="tDouyinQuality"', 'id="btnDouyinStop"', 'id="douyinWarn"', 'id="btnDouyinRelogin"', 'id="douyinStatus"', 'id="tDyKind"',
+        'data-test="douyin-flow"', 'data-test="douyin-new"', 'data-test="douyin-backfill"', 'data-test="douyin-dub"',
+        'value="product"', 'value="vlog"']) assert.ok(tab.includes(s), s);
+    const tests = between(src('renderer.js'), 'const TESTS = {', '\n};');
+    for (const [, key] of html.matchAll(/data-test="([\w-]+)"/g)) assert.match(tests, new RegExp(`^    '?${key}'?:`, 'm'));
+});
+
+test('BUG-01 TC-45 loại sản phẩm: video chưa crawl → đăng đúng 1 lần, ghi posted, không kiểm kênh', async () => {
+    const p = makeScheduler({}, {kind: 'product', search: [V.v1, V.v4]});
+    p.ids.add('1001', 'Douyin');
+    assert.equal((await p.runOnce('product')).aweme_id, '1004');
+    assert.equal(p.calls.tiktok.length, 1);
+    assert.equal(p.calls.fetch.length, 0);
+    assert.equal(new ChannelStore(p.store.file).items.get('1004').status, 'posted');
+    assert.equal(p.running, false);
+});
+
+test('BUG-01 TC-46 video sản phẩm đầu không sub → đăng video sau, tổng 1 lần đăng', async () => {
+    const p = makeScheduler({}, {kind: 'product', search: [V.v1, V.v2]});
+    const localize = p.io.localizeOne;
+    p.io.localizeOne = async (ctx, env, aweme, o) => {
+        const r = await localize(ctx, env, aweme, o);
+        return aweme.aweme_id === '1001' ? {...r, output: null, error: 'Video không có sub'} : r;
+    };
+    assert.equal((await p.runOnce('product')).aweme_id, '1002');
+    assert.equal(p.calls.tiktok.length, 1);
+});
+
+test('BUG-01 TC-47 test xong schedule.json không đổi, không phát lịch; khung cuối ngày vẫn bị ép là sản phẩm', async () => {
+    const dir = tmp();
+    const file = path.join(dir, 'douyin', 'schedule.json');
+    fs.mkdirSync(path.dirname(file));
+    const before = JSON.stringify({after: at(17, 8), productDay: '2026-12-16'});
+    fs.writeFileSync(file, before);
+    let emitted = 0;
+    const on = () => { emitted++; };
+    bus.on('douyinPlan', on);
+    try {
+        await makeScheduler({}, {dir, kind: 'product', search: [V.v4], now: () => at(17, 10)}).runOnce('product');
+    } finally {
+        bus.off('douyinPlan', on);
+    }
+    assert.equal(emitted, 0);
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+    assert.equal(makeScheduler({}, {dir, rand: () => 0.9}).pickKind(slotAt(17, 20), 0), 'product');
+});
+
+test('BUG-01 TC-48 loại kênh có video mới → kiểm kênh, vào hàng chờ rồi đăng chính video đó, trả cả mô tả', async () => {
+    const p = makeScheduler({}, {kind: 'vlog'});
+    p.io.fetchDetail = async () => ({...V.v3, desc: 'mô tả'});
+    const video = await p.runOnce('vlog');
+    assert.deepEqual(queueOf(p), ['1003']);
+    assert.deepEqual([video.aweme_id, video.create_time, video.desc], ['1003', 300, 'mô tả']);
+    assert.equal(p.calls.tiktok.length, 1);
+    assert.equal(p.calls.search.length, 0);
+});
+
+test('BUG-01 TC-49 kênh không có video mới, hàng chờ trống → đăng video cũ hơn', async () => {
+    const p = makeScheduler({}, {kind: 'vlog'});
+    p.store.add('A', V.v3, 'posted');
+    assert.equal((await p.runOnce('vlog')).aweme_id, '1002');
+    assert.equal(p.calls.tiktok.length, 1);
+});
+
+test('BUG-01 TC-50 chỉ kiểm mục của loại cần test; thiếu khung giờ hoặc mục loại kia vẫn chạy', () => {
+    assert.throws(() => makeScheduler({douyinKeywords: ''}, {kind: 'product'}), /chưa có từ khoá sản phẩm$/);
+    assert.throws(() => makeScheduler({douyinChannels: 'https://x.com/user/a'}, {kind: 'vlog'}), /chưa có link kênh Douyin hợp lệ$/);
+    makeScheduler({douyinTimes: '', douyinChannels: ''}, {kind: 'product'});
+    makeScheduler({douyinTimes: '', douyinKeywords: ''}, {kind: 'vlog'});
+});
+
+test('BUG-01 TC-51 hết video hoặc 3 video đều lỗi → ném lỗi kèm lý do, không đổi loại', async () => {
+    const empty = makeScheduler({}, {kind: 'product'});
+    empty.nextVlog = async () => assert.fail('không được đổi loại');
+    await assert.rejects(empty.runOnce('product'), /Không còn video chưa đăng/);
+    const bad = makeScheduler({}, {kind: 'product', search: [V.v1, V.v2, V.v3, V.v4], localizeFail: ['1001', '1002', '1003', '1004']});
+    bad.nextVlog = empty.nextVlog;
+    await assert.rejects(bad.runOnce('product'), /tải lỗi/);
+    assert.equal(bad.calls.localize.length, 3);
+    assert.equal(bad.calls.tiktok.length, 0);
+});
+
+test('BUG-01 TC-52 lỗi phiên khi tìm từ khoá hoặc lấy video kênh → vẫn là DouyinSessionError', async () => {
+    const expired = new DouyinSessionError('HTTP 403');
+    await assert.rejects(makeScheduler({}, {kind: 'product', search: {k1: expired}}).runOnce('product'), DouyinSessionError);
+    await assert.rejects(makeScheduler({}, {kind: 'vlog', channels: {A: expired, B: expired}}).runOnce('vlog'), DouyinSessionError);
+});
+
+// Chạy đúng đoạn code lịch / test 1 luồng của main.js với Electron và TiktokScheduler giả
+function mainHarness({openChrome = async () => 'dctx', runOnce}) {
+    const main = src('main.js');
+    const code = ['let testRunning = false, testChild = null;',
+        between(main, 'async function runTest(', '// Crawl tới video'),
+        between(main, 'let tiktokScheduler = null', "ipcMain.handle('tiktok-stop'"),
+        between(main, 'const sessionError = e', '// BR-1: kiểm ô nhập'),
+        between(main, '// BUG-01: Test 1 luồng', '// Nghe thử giọng'),
+        between(main, "ipcMain.handle('test-stop'", "ipcMain.handle('test-telegram'")].join('\n');
+    const handlers = {}, made = [];
+    class FakeScheduler {
+        constructor(cfg, deps) { this.kind = deps.kind; made.push(this); }
+        runOnce(kind) { return runOnce(this, kind); }
+        start() { return new Promise(r => { this.end = r; }); }
+        stop() { this.stopped = true; this.end?.(); }
+    }
+    const noop = () => {};
+    const env = {ipcMain: {handle: (ch, fn) => { handlers[ch] = fn; }}, TiktokScheduler: FakeScheduler, loadConfig: () => ({}), send: noop,
+        log: noop, logOk: noop, logError: noop, checkEnv: noop, killTree: noop, toolChrome: noop, douyinChrome: openChrome, toSessionError: sessionError};
+    new Function(...Object.keys(env), code)(...Object.values(env));
+    return {made, call: async (ch, ...args) => handlers[ch](null, ...args)};
+}
+
+test('BUG-01 TC-53 lịch đang chạy → nút test bị từ chối, lịch không bị dừng; đang test → Chạy lịch bị từ chối, xong thì chạy được', async () => {
+    let finish;
+    const h = mainHarness({runOnce: () => new Promise(r => { finish = r; })});
+    await h.call('tiktok-start');
+    await assert.rejects(h.call('douyin-test-flow', 'product'), /Lịch đăng TikTok đang chạy/);
+    assert.equal(h.made.length, 1);
+    assert.ok(!h.made[0].stopped);
+    h.made[0].stop();
+    await tick();
+
+    const flow = h.call('douyin-test-flow', 'vlog');
+    await tick();
+    assert.equal(h.made[1].kind, 'vlog');
+    await assert.rejects(h.call('tiktok-start'), /Đang test 1 luồng/);
+    assert.ok(!h.made[1].stopped);
+    finish({aweme_id: '1003', create_time: 300, desc: 'd'});
+    assert.deepEqual(await flow, {awemeId: '1003', desc: 'd', createTime: 300, posted: true});
+    await h.call('tiktok-start');
+    assert.equal(h.made.length, 3);
+});
+
+test('BUG-01 TC-52 nút Test 1 luồng: phiên Douyin hỏng → SESSION_EXPIRED; lần test sau vẫn chạy được', async () => {
+    const h = mainHarness({runOnce: async () => { throw new DouyinSessionError('HTTP 403'); }});
+    for (let i = 0; i < 2; i++) await assert.rejects(h.call('douyin-test-flow', 'product'), /^Error: SESSION_EXPIRED /);
+});
+
+test('BUG-01 TC-54 Dừng lúc đang lồng tiếng → kill tiến trình, không đăng, báo "Đã dừng"', async () => {
+    const killed = [];
+    const p = makeScheduler({}, {kind: 'product', search: [V.v4, V.v2], kill: c => killed.push(c.pid)});
+    p.io.localizeOne = async (ctx, env, aweme, o) => {
+        o.onChild({pid: 7});
+        p.stop();
+        throw new Error('tiến trình bị kill');
+    };
+    await assert.rejects(p.runOnce('product'), /^Error: Đã dừng$/);
+    assert.deepEqual(killed, [7]);
+    assert.equal(p.calls.tiktok.length, 0);
+
+    let fail;
+    const h = mainHarness({runOnce: () => new Promise((_, r) => { fail = r; })});
+    const flow = assert.rejects(h.call('douyin-test-flow', 'product'), /Đã dừng/);
+    await tick();
+    await h.call('test-stop');
+    assert.equal(h.made[0].stopped, true);
+    fail(new Error('Đã dừng'));
+    await flow;
+});
+
+test('BUG-01 TC-55 Dừng lúc Chrome đang mở → không chạy luồng', async () => {
+    let opened, ran = 0;
+    const h = mainHarness({openChrome: () => new Promise(r => { opened = r; }), runOnce: async () => { ran++; }});
+    const flow = assert.rejects(h.call('douyin-test-flow', 'product'), /Đã dừng/);
+    await tick();
+    await h.call('test-stop');
+    opened('dctx');
+    await flow;
+    assert.equal(ran, 0);
+});
+
+test('BUG-01 TC-56 Huỷ xác nhận → không gọi gì; đồng ý → lưu cấu hình rồi test đúng loại; lưu lỗi → không test', async () => {
+    const code = between(src('renderer.js'), "    'douyin-flow':", "    'douyin-new':");
+    const run = async (ok, saved) => {
+        const calls = [];
+        const tests = new Function('confirm', 'call', 'readForm', 'testDouyinChannel', '$', `return {${code}};`)(
+            () => ok, async ch => { calls.push(ch); return saved; }, () => ({}), (ch, kind) => calls.push(`${ch}:${kind}`), () => ({value: 'vlog'}));
+        await tests['douyin-flow']();
+        return calls;
+    };
+    assert.deepEqual(await run(false), []);
+    assert.deepEqual(await run(true), ['save-config', 'douyin-test-flow:vlog']);
+    assert.deepEqual(await run(true, false), ['save-config']);
+    assert.match(src('renderer.js'), /r\.posted \? 'Đã đăng TikTok · ' : ''/);
+});
+
+// ================= FEAT-024 PMO #31: lướt TikTok lúc chờ =================
+const HUMAN = {douyinHumanEnabled: true, douyinHumanTimes: '10:00-11:00', douyinHumanMinutes: '12', douyinHumanLikeRate: 25};
+
+test('#31 TC-57 4 khoá lướt có trong defaults, FIELDS, dlgTiktok và lưới giờ; không còn humanTiktok', () => {
+    const dialog = between(src('index.html'), 'id="dlgTiktok"', '</dialog>');
+    const fields = between(src('renderer.js'), 'const FIELDS = [', '];');
+    for (const k of Object.keys(HUMAN)) {
+        assert.match(src('config.js'), new RegExp(`^    ${k}:`, 'm'));
+        assert.ok(fields.includes(`'${k}'`), k);
+        assert.ok(dialog.includes(`id="${k}"`), k);
+    }
+    assert.match(src('config.js'), /douyinHumanEnabled: false/);
+    for (const id of ['tiktokHumanHourGrid', 'tiktokHumanHourCount']) assert.ok(dialog.includes(`id="${id}"`), id);
+    assert.ok(src('renderer.js').includes("hourGrid('tiktokHumanHourGrid', 'douyinHumanTimes', 'tiktokHumanHourCount')"));
+    for (const f of ['config.js', 'renderer.js', 'index.html', 'pipeline.js']) assert.ok(!src(f).includes('humanTiktok'), f);
+});
+
+test('#31 TC-58 bật lướt, 2 khung → lịch có thêm 2 mục "Lướt TikTok" nằm trong khung; Dừng thì bỏ', async () => {
+    const clock = {t: at(17, 0)};
+    const p = makeScheduler({...HUMAN, douyinHumanTimes: '10:00-11:00, 14:00-15:00'}, {now: () => clock.t});
+    const emits = await runSchedule(p, clock, {limit: 0});
+    const full = emits.find(list => list.some(e => !e.human));
+    assert.equal(full.length, 3);
+    const human = full.filter(e => e.text === 'Lướt TikTok');
+    assert.deepEqual(statuses(human), ['pending', 'pending']);
+    human.forEach((e, i) => assert.ok(e.at >= at(17, [10, 14][i]) && e.at < at(17, [11, 15][i])));
+    assert.deepEqual(emits.at(-1), []);
+});
+
+test('#31 TC-59 tới mốc lướt lúc đang chờ → lướt 1 lần bằng Chrome Douyin, đúng tỷ lệ like, rồi vẫn đăng', async () => {
+    const clock = {t: at(17, 0)};
+    const p = makeScheduler({...HUMAN, douyinHumanTimes: '06:00-07:00'}, {now: () => clock.t, search: [V.v4]});
+    const emits = await runSchedule(p, clock, {limit: 2});
+    assert.deepEqual(p.calls.human.map(({ctx, site, likeRate}) => ({ctx, site, likeRate})), [{ctx: 'dctx', site: 'tiktok', likeRate: 25}]);
+    assert.equal(emits.at(-1).find(e => e.human).status, 'done');
+    assert.equal(p.calls.tiktok.length, 1);
+    assert.equal(p.state.humanAfter, at(17, 6));
+});
+
+// Đã tới mốc lướt 10:00 (rand 0 → hẹn ngay đầu khung)
+function dueHuman(opts = {}) {
+    const clock = {t: at(17, 10)};
+    const p = makeScheduler(HUMAN, {now: () => clock.t, rand: () => 0, ...opts});
+    p.planHuman();
+    assert.equal(p.humanSlot.at, clock.t);
+    return {p, clock};
+}
+
+test('#31 TC-60 giờ đăng còn 10 phút, thời lượng 12 phút → xong trước giờ đăng 2 phút', async () => {
+    const {p} = dueHuman();
+    await p.humanTurn(at(17, 10, 10));
+    assert.deepEqual(p.calls.human.map(c => c.until), [at(17, 10, 8)]);
+});
+
+test('#31 TC-61 giờ đăng còn dưới 4 phút → chưa lướt; đăng xong còn trong khung thì lướt', async () => {
+    const {p, clock} = dueHuman();
+    await p.humanTurn(at(17, 10, 3));
+    assert.equal(p.calls.human.length, 0);
+    assert.equal(p.humanSlot.status, 'pending');
+    assert.equal(p.state.humanAfter, undefined);
+    clock.t = at(17, 10, 20);
+    await p.humanTurn(at(17, 20));
+    assert.deepEqual(p.calls.human.map(c => c.until), [at(17, 10, 32)]);
+    assert.equal(p.plan[0].status, 'done');
+});
+
+test('#31 TC-62 hết khung lướt mới rảnh → bỏ phiên, hẹn khung kế', async () => {
+    const {p, clock} = dueHuman();
+    clock.t = at(17, 11, 30);
+    await p.humanTurn(at(17, 20));
+    assert.equal(p.calls.human.length, 0);
+    assert.equal(p.plan[0].status, 'skip');
+    assert.equal(p.humanSlot.start, at(18, 10));
+});
+
+test('#31 TC-63 đang kiểm kênh khi tới giờ lướt → chờ xong mới lướt, giờ kết thúc tính lại', async () => {
+    const {p, clock} = dueHuman();
+    let release;
+    const gate = new Promise(r => { release = r; });
+    p.io.fetchUserPosts = async () => { await gate; return []; };
+    const check = p.checkChannels();
+    const turn = p.humanTurn(at(17, 10, 30));
+    await tick();
+    assert.equal(p.calls.human.length, 0);
+    clock.t = at(17, 10, 5);
+    release();
+    await Promise.all([check, turn]);
+    assert.deepEqual(p.calls.human.map(c => c.until), [at(17, 10, 17)]);
+});
+
+test('#31 TC-64 không bật lướt → không lướt, lịch chỉ có lượt đăng', async () => {
+    const clock = {t: at(17, 0)};
+    const p = makeScheduler({...HUMAN, douyinHumanEnabled: false}, {now: () => clock.t, search: [V.v4]});
+    const emits = await runSchedule(p, clock);
+    assert.deepEqual(statuses(emits.at(-1)), ['done']);
+    assert.ok(emits.flat().every(e => !e.human));
+    assert.equal(p.calls.human.length, 0);
+});
+
+test('#31 TC-65/TC-66 bật lướt mà thiếu khung giờ hoặc sai thời lượng → lịch báo đúng mục; tắt lướt hoặc Test 1 luồng thì bỏ qua', () => {
+    const noTimes = {...HUMAN, douyinHumanTimes: ''}, badMinutes = {...HUMAN, douyinHumanMinutes: 'abc'};
+    assert.throws(() => makeScheduler(noTimes), /chưa tick khung giờ lướt/);
+    assert.throws(() => makeScheduler(badMinutes), /Thời lượng phiên lướt không hợp lệ: "abc"/);
+    for (const cfg of [noTimes, badMinutes]) {
+        makeScheduler({...cfg, douyinHumanEnabled: false});
+        assert.deepEqual(makeScheduler(cfg, {kind: 'product'}).humanSlots, []);
+    }
+});
+
+test('#31 TC-67/TC-68 tab Facebook chỉ lướt Facebook, Xiaohongshu dù cấu hình cũ còn humanTiktok; không tick trang nào → báo lỗi', () => {
+    const human = {humanEnabled: true, humanTimes: '08:00-09:00', humanMinutes: '3-12', humanTiktok: true};
+    assert.deepEqual(makePipeline({...human, humanFacebook: true, humanXhs: true}).humanSites, ['facebook', 'xiaohongshu']);
+    assert.throws(() => makePipeline(human), /chưa tích Lướt Facebook \/ Xiaohongshu$/);
+});
+
+test('#31 TC-69 mở Chrome hoặc phiên lướt lỗi → bỏ phiên, lịch vẫn đăng lượt sau', async () => {
+    let opens = 0;
+    for (const opts of [{human: async () => { throw new Error('newPage lỗi'); }},
+        {openCtx: async () => { if (++opens === 2) throw new Error('Chrome lỗi'); return 'dctx'; }}]) { // lần 1 = kiểm kênh, lần 2 = lướt
+        const clock = {t: at(17, 0)};
+        const p = makeScheduler({...HUMAN, douyinHumanTimes: '06:00-07:00'}, {now: () => clock.t, search: [V.v4], ...opts});
+        const emits = await runSchedule(p, clock, {limit: 2});
+        assert.equal(emits.at(-1).find(e => e.human).status, 'skip');
+        assert.equal(emits.at(-1).find(e => !e.human).status, 'done');
+        assert.equal(p.calls.tiktok.length, 1);
+    }
+});
+
+test('#31 TC-70 Dừng lịch khi đang lướt → phiên lướt kết thúc, không đăng thêm, bỏ mục chưa chạy', async () => {
+    const clock = {t: at(17, 0)};
+    const seen = [];
+    const p = makeScheduler({...HUMAN, douyinHumanTimes: '06:00-07:00'}, {now: () => clock.t, search: [V.v4],
+        human: async (until, isRunning) => { seen.push(isRunning()); p.stop(); seen.push(isRunning()); }});
+    const emits = await runSchedule(p, clock, {limit: 9});
+    assert.deepEqual(seen, [true, false]);
+    assert.equal(p.calls.tiktok.length, 0);
+    assert.deepEqual(emits.at(-1), []);
+});
+
+test('#31 TC-71 nút Human TikTok ở tab Đăng TikTok, không ở Test chung; chạy trên Chrome Douyin, trang khác trên Chrome tab Facebook', () => {
+    const html = src('index.html');
+    const tab = between(html, 'id="featTiktok"', 'id="dlgTiktok"'), common = between(html, 'id="testFeat"', 'id="testTf"');
+    for (const s of ['data-test="human-tiktok"', 'id="tDyHumanMin"']) {
+        assert.ok(tab.includes(s), s);
+        assert.ok(!common.includes(s), s);
+    }
+    for (const s of ['data-test="human-facebook"', 'data-test="human-xhs"', 'id="tHumanMin"']) assert.ok(common.includes(s), s);
+    assert.match(between(src('main.js'), "ipcMain.handle('test-human'", '// Comment link aff'), /site === 'tiktok' \? douyinChrome : toolChrome/);
+    const code = between(src('renderer.js'), "    'human-tiktok':", "    'human-facebook':");
+    const values = {tDyHumanMin: '7', douyinHumanLikeRate: '25'};
+    const calls = [];
+    new Function('call', 'readForm', '$', `return {${code}};`)((...a) => calls.push(a), () => ({humanLikeRate: 90}), id => ({value: values[id]}))['human-tiktok']();
+    assert.deepEqual(calls, [['test-human', 'tiktok', '7', {humanLikeRate: '25'}]]);
+});
+
+test('#31 TC-72 tạo lại lịch sau khi khung lướt đã chạy → không hẹn lại; file trạng thái cũ chưa có mốc lướt → không lỗi', async () => {
+    const dir = tmp();
+    const clock = {t: at(17, 0)};
+    const cfg = {...HUMAN, douyinHumanTimes: '06:00-07:00, 14:00-15:00'};
+    await runSchedule(makeScheduler(cfg, {dir, now: () => clock.t, search: [V.v4], rand: () => 0.2}), clock, {limit: 1});
+    clock.t = at(17, 6, 50); // vẫn trong khung 06:00 đã lướt
+    const again = makeScheduler(cfg, {dir, now: () => clock.t});
+    again.planHuman();
+    assert.deepEqual(again.plan.map(e => e.start), [at(17, 14)]);
+
+    fs.writeFileSync(again.stateFile, JSON.stringify({after: at(17, 8), productDay: '2026-12-17'}));
+    const old = makeScheduler(cfg, {dir, now: () => clock.t});
+    assert.deepEqual(old.state, {after: at(17, 8), productDay: '2026-12-17'});
+    old.planHuman();
+    assert.deepEqual(old.plan.map(e => e.start), [at(17, 6), at(17, 14)]);
 });

@@ -160,8 +160,8 @@ export class Pipeline {
         this.humanSlots = cfg.humanEnabled ? parseSchedule(cfg.humanTimes) : [];
         if (cfg.humanEnabled && !this.humanSlots.length) throw new Error('Đã bật human action nhưng chưa tick khung giờ lướt nào');
         this.humanMinutes = cfg.humanEnabled ? parseMinutes(cfg.humanMinutes) : null;
-        this.humanSites = [cfg.humanTiktok && 'tiktok', cfg.humanFacebook && 'facebook', cfg.humanXhs && 'xiaohongshu'].filter(Boolean);
-        if (cfg.humanEnabled && !this.humanSites.length) throw new Error('Đã bật human action nhưng chưa tích Lướt TikTok / Facebook / Xiaohongshu');
+        this.humanSites = [cfg.humanFacebook && 'facebook', cfg.humanXhs && 'xiaohongshu'].filter(Boolean); // TikTok: tab Đăng TikTok (BR-22)
+        if (cfg.humanEnabled && !this.humanSites.length) throw new Error('Đã bật human action nhưng chưa tích Lướt Facebook / Xiaohongshu');
         // Lịch comment link aff vào reels: mỗi khung đã tick 1 lượt vào phút ngẫu nhiên
         this.commentSlots = cfg.fbCommentEnabled ? parseSchedule(cfg.fbCommentTimes) : [];
         if (cfg.fbCommentEnabled && !this.commentSlots.length) throw new Error('Đã bật comment link aff nhưng chưa tick khung giờ nào');
