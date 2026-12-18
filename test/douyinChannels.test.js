@@ -287,12 +287,126 @@ test('AC-4/TC-10 sản phẩm theo từ khoá: bỏ video đã crawl; toàn vide
     assert.equal(await p.nextProduct('dctx'), null);
 });
 
+// FEAT-025 BR-2: từ khoá của video lỗi bị loại → video kế lấy từ từ khoá khác (rand 0.2 xáo [k1, k2] thành [k2, k1])
 test('TC-11 sản phẩm lỗi/không sub → thử video kế trong cùng khung', async () => {
-    const p = makeScheduler({douyinCaption: '#rieng'}, {search: [V.v1, V.v2], localizeFail: ['1001'], rand: () => 0.2});
+    const p = makeScheduler({douyinCaption: '#rieng', douyinKeywords: 'k1\nk2'},
+        {search: {k2: [V.v1], k1: [V.v2]}, localizeFail: ['1001'], rand: () => 0.2});
     assert.equal(await p.runSlot(slotAt(17, 8), 1), true);
     assert.deepEqual(p.calls.localize.map(c => c.id), ['1001', '1002']);
     assert.equal(p.calls.localize[0].allowNoSub, false);
     assert.deepEqual(p.calls.captions, ['#rieng']);
+});
+
+// ================= FEAT-025: key ngẫu nhiên, loại key lỗi trong lượt, câu follow =================
+const K3 = {douyinKeywords: 'k1\nk2\nk3'};
+const queueAt = (p, ...items) => saveQueue(p.queueFile, items.map(([secUid, v]) => ({secUid, awemeId: v.aweme_id, createTime: v.create_time})));
+
+test('FEAT-025 TC-1 rand khác nhau → thứ tự từ khoá gọi tìm kiếm khác nhau', async () => {
+    const p = makeScheduler(K3, {search: {}, rand: () => 0.99});
+    assert.equal(await p.nextProduct('dctx'), null);
+    p.rand = () => 0;
+    await p.nextProduct('dctx');
+    assert.deepEqual(p.calls.search, ['k1', 'k2', 'k3', 'k2', 'k3', 'k1']);
+});
+
+test('FEAT-025 TC-2/TC-3 từ khoá tìm lỗi hoặc video đăng lỗi → các lần thử sau của lượt không dùng lại', async () => {
+    const p = makeScheduler(K3, {search: {k1: new Error('HTTP 500'), k2: [V.v1, V.v3], k3: [V.v2]}, localizeFail: ['1001'],
+        rand: () => 0.99});
+    assert.equal((await p.tryPost('dctx', 'product')).aweme_id, '1002');
+    assert.deepEqual(p.calls.search, ['k1', 'k2', 'k3']); // không gọi lại k1; k2 không cho video 1003
+    assert.deepEqual(p.calls.localize.map(c => c.id), ['1001', '1002']);
+});
+
+test('FEAT-025 TC-4/TC-7 vlog kênh A đăng lỗi → bỏ video hàng chờ của A, lấy video cũ của kênh khác, không gọi A', async () => {
+    const p = makeScheduler({}, {channels: {A: [V.v4], B: [V.v2]}, localizeFail: ['1003'], rand: () => 0});
+    queueAt(p, ['A', V.v3], ['A', V.v1]);
+    assert.equal((await p.tryPost('dctx', 'vlog')).aweme_id, '1002');
+    assert.deepEqual(p.calls.localize.map(c => c.id), ['1003', '1002']);
+    assert.deepEqual(p.calls.fetch.map(c => c.secUid), ['B']);
+});
+
+test('FEAT-025 TC-4 kênh lỗi lấy video cũ → không lấy lại kênh đó trong lượt', async () => {
+    const p = makeScheduler({}, {channels: {A: new Error('HTTP 500'), B: [V.v2, V.v1]}, localizeFail: ['1001', '1002'],
+        rand: () => 0.99});
+    assert.equal(await p.tryPost('dctx', 'vlog'), null);
+    assert.deepEqual(p.calls.fetch.map(c => c.secUid), ['A', 'B']); // lần thử 2: A lỗi, B đăng lỗi → hết kênh
+});
+
+test('FEAT-025 TC-5 lượt sau dùng lại từ khoá đã lỗi ở lượt trước', async () => {
+    const p = makeScheduler({douyinKeywords: 'k1\nk2'}, {search: {k1: new Error('HTTP 500'), k2: []}, rand: () => 0.99});
+    assert.equal(await p.tryPost('dctx', 'product'), null);
+    assert.equal(await p.tryPost('dctx', 'product'), null);
+    assert.deepEqual(p.calls.search, ['k1', 'k2', 'k1', 'k2']);
+});
+
+test('FEAT-025 TC-6 hàng chờ 3 video, rand 0.5 → chọn video giữa, key là kênh', async () => {
+    const p = makeScheduler({}, {rand: () => 0.5});
+    queueAt(p, ['A', V.v1], ['B', V.v2], ['A', V.v3]);
+    const pick = await p.nextVlog('dctx');
+    assert.equal(pick.aweme.aweme_id, '1002');
+    assert.equal(pick.key, 'B');
+    assert.equal(p.calls.fetch.length, 0);
+});
+
+test('FEAT-025 TC-8/AC-5 1 từ khoá lỗi → null, lastCause là lỗi đó, chỉ tìm 1 lần', async () => {
+    const err = new Error('HTTP 500');
+    const p = makeScheduler({}, {search: {k1: err}});
+    assert.equal(await p.tryPost('dctx', 'product'), null);
+    assert.equal(p.lastCause, err);
+    assert.deepEqual(p.calls.search, ['k1']);
+});
+
+test('FEAT-025 AC-5 mọi từ khoá đăng lỗi → dừng sau khi hết từ khoá, không thử lại từ khoá đã loại', async () => {
+    const p = makeScheduler({douyinKeywords: 'k1\nk2'}, {search: {k1: [V.v1, V.v3], k2: [V.v2, V.v4]},
+        localizeFail: ['1001', '1002'], rand: () => 0.99});
+    assert.equal(await p.tryPost('dctx', 'product'), null);
+    assert.deepEqual(p.calls.localize.map(c => c.id), ['1001', '1002']);
+    assert.match(p.lastError, /^1002: tải lỗi/);
+});
+
+test('FEAT-025 AC-6 postDouyin truyền câu follow trong cấu hình sang localizeOne', async () => {
+    const p = makeScheduler({douyinFollowText: 'Follow nhé'});
+    const seen = [];
+    const localize = p.io.localizeOne;
+    p.io.localizeOne = (ctx, env, aweme, o) => (seen.push(o.followText), localize(ctx, env, aweme, o));
+    assert.equal(await p.postDouyin('dctx', {secUid: 'A', aweme: V.v3}, 'vlog'), true);
+    assert.deepEqual(seen, ['Follow nhé']);
+});
+
+function followIo(output) {
+    const calls = {dub: [], music: []};
+    const io = {...localizeIo(output).io,
+        vietSub: async (ff, file, dir, o) => (calls.dub.push(o.dub), {output}),
+        transformVideo: async (ff, file) => (calls.music.push(file), {output: `${file}.music.mp4`})};
+    return {io, calls};
+}
+
+test('FEAT-025 AC-6/TC-14 câu follow gửi sang subswap trong dub.follow_text; trống/khoảng trắng → không gửi', async () => {
+    const {io, calls} = followIo('/v/a_vi.mp4');
+    const cfg = {dubEnabled: true};
+    await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg, followText: '  Follow nhé ', io});
+    await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg, followText: ' \n', io});
+    await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg, io});
+    assert.equal(calls.dub[0].follow_text, 'Follow nhé');
+    assert.equal(calls.dub[0].vieneu_voice, 'Mai Anh'); // giữ nguyên cấu hình lồng tiếng
+    assert.ok(!('follow_text' in calls.dub[1]));
+    assert.ok(!('follow_text' in calls.dub[2]));
+});
+
+test('FEAT-025 TC-17 vlog không sub có câu follow → chỉ chèn nhạc vào file gốc, vẫn trả file để đăng', async () => {
+    const {io, calls} = followIo(null);
+    const r = await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, allowNoSub: true, followText: 'Follow nhé', io});
+    assert.equal(r.output, '/v/a.mp4.music.mp4');
+    assert.deepEqual(calls.music, ['/v/a.mp4']);
+});
+
+test('FEAT-025 TC-18 khoá douyinFollowText có trong defaults, FIELDS và ô cùng id trong dlgTiktok', () => {
+    const fields = /const FIELDS = \[([\s\S]*?)\];/.exec(src('renderer.js'))[1];
+    const html = src('index.html');
+    const start = html.indexOf('id="dlgTiktok"');
+    assert.ok(fields.includes("'douyinFollowText'"));
+    assert.ok(html.slice(start, html.indexOf('</dialog>', start)).includes('id="douyinFollowText"'));
+    assert.match(src('config.js'), /\bdouyinFollowText: '',/);
 });
 
 test('TC-14 rand 0.2 → sản phẩm, 0.8 → vlog', async () => {
@@ -447,7 +561,9 @@ test('LOGIC-02 TC-33 mọi từ khoá hết video → bỏ khung, 1 Telegram m�
 });
 
 test('LOGIC-02 TC-34 đăng lỗi 3 video liên tiếp → dừng thử, 1 Telegram kèm lý do, không đổi loại', async () => {
-    const p = makeScheduler({}, {rand: () => 0.2, search: [V.v1, V.v2, V.v3, V.v4], localizeFail: ['1001', '1002', '1003', '1004']});
+    // FEAT-025 BR-2: mỗi video lỗi loại từ khoá của nó → cần 4 từ khoá để vẫn chạm trần 3 lần thử (BR-5)
+    const p = makeScheduler({douyinKeywords: 'k1\nk2\nk3\nk4'},
+        {rand: () => 0.2, search: [V.v1, V.v2, V.v3, V.v4], localizeFail: ['1001', '1002', '1003', '1004']});
     p.nextVlog = async () => assert.fail('không được đổi loại');
     assert.equal(await p.runSlot(slotAt(17, 8), 1), false);
     assert.deepEqual(p.calls.localize.map(c => c.id), ['1001', '1002', '1003']);
@@ -799,7 +915,8 @@ test('BUG-01 TC-45 loại sản phẩm: video chưa crawl → đăng đúng 1 l�
 });
 
 test('BUG-01 TC-46 video sản phẩm đầu không sub → đăng video sau, tổng 1 lần đăng', async () => {
-    const p = makeScheduler({}, {kind: 'product', search: [V.v1, V.v2]});
+    // FEAT-025 BR-2: từ khoá của video không sub bị loại → video sau lấy từ từ khoá còn lại
+    const p = makeScheduler({douyinKeywords: 'k1\nk2'}, {kind: 'product', search: [V.v1, V.v2]});
     const localize = p.io.localizeOne;
     p.io.localizeOne = async (ctx, env, aweme, o) => {
         const r = await localize(ctx, env, aweme, o);
@@ -856,7 +973,8 @@ test('BUG-01 TC-51 hết video hoặc 3 video đều lỗi → ném lỗi kèm l
     const empty = makeScheduler({}, {kind: 'product'});
     empty.nextVlog = async () => assert.fail('không được đổi loại');
     await assert.rejects(empty.runOnce('product'), /Không còn video chưa đăng/);
-    const bad = makeScheduler({}, {kind: 'product', search: [V.v1, V.v2, V.v3, V.v4], localizeFail: ['1001', '1002', '1003', '1004']});
+    const bad = makeScheduler({douyinKeywords: 'k1\nk2\nk3\nk4'},
+        {kind: 'product', search: [V.v1, V.v2, V.v3, V.v4], localizeFail: ['1001', '1002', '1003', '1004']});
     bad.nextVlog = empty.nextVlog;
     await assert.rejects(bad.runOnce('product'), /tải lỗi/);
     assert.equal(bad.calls.localize.length, 3);

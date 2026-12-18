@@ -5,6 +5,7 @@ import gc
 import hashlib
 import logging
 import os
+import random
 import subprocess
 import wave
 from pathlib import Path
@@ -38,7 +39,8 @@ def settings(dc):
             "voice": dc["voice"], "speed": speed, "sampling": preset["sampling"],
             "max_speed": float(dc.get("max_speed") or preset["max_speed"]),
             "bg_volume": float(dc["bg_volume"]), "voice_volume": float(dc.get("voice_volume", 1.0)),
-            "skip_longer_than": dc.get("skip_longer_than", 10)}
+            "skip_longer_than": dc.get("skip_longer_than", 10),
+            "follow_text": prepare_text(dc.get("follow_text") or "")}
 
 
 def signature(dc):
@@ -268,7 +270,9 @@ def build_track(segments, translations, duration, workdir, dc, progress=None):
         x = x[:max(len(track) - a, 0)]
         track[a:a + len(x)] += x * st["voice_volume"]
         cursor = t0 + len(x) / SR
-    return fit_length(np.clip(track[:max(int(cursor * SR), n)], -1, 1), duration, clips), late, used
+    track = np.clip(track[:max(int(cursor * SR), n)], -1, 1)
+    f = max(len(track) / max(n, 1), 1.0)  # hệ số fit_length tăng tốc cả track → tốc độ thực tế của giọng (BR-7)
+    return insert_follow(fit_length(track, duration, clips), st, base * common * f, clips), late, used
 
 
 def fit_length(track, duration, workdir):
@@ -282,6 +286,51 @@ def fit_length(track, duration, workdir):
         track = decode(tmp, f)
         tmp.unlink(missing_ok=True)
     return np.pad(track[:n], (0, max(n - len(track), 0)))
+
+
+FOLLOW_INDEX = 99999  # số thứ tự clip câu follow trong thư mục dub (không trùng câu sub)
+FOLLOW_MIN_START = 5.0  # BR-9: không chèn câu follow trong 5s đầu
+FOLLOW_PAD = 0.5  # BR-8: đệm lặng mỗi đầu câu follow (giây)
+VOICE_THRESH = 0.01  # |mẫu| > ngưỡng = có giọng (như trim_silence)
+
+
+def find_gaps(track, need, min_start=FOLLOW_MIN_START):
+    """→ các mẫu bắt đầu chèn được `need` mẫu: trong quãng không có giọng, đệm FOLLOW_PAD mỗi đầu,
+    bắt đầu từ min_start giây, kết thúc trước hết track (BR-8, BR-9)."""
+    voiced = np.flatnonzero(np.abs(track) > VOICE_THRESH)
+    edges = np.concatenate(([-1], voiced, [len(track)]))
+    pad, first = int(FOLLOW_PAD * SR), int(min_start * SR)
+    starts = []
+    for k in np.flatnonzero(np.diff(edges) > 1):
+        gap_start, gap_end = int(edges[k]) + 1, int(edges[k + 1])
+        a = max(gap_start + pad, first)
+        if a + need + pad <= gap_end:
+            starts.append(a)
+    return starts
+
+
+def insert_follow(track, st, tempo, clips, rng=None):
+    """BR-6..BR-11: đọc câu follow bằng giọng lồng tiếng ở tốc độ thực tế `tempo`, chèn 1 lần vào một quãng
+    nghỉ ngẫu nhiên. Câu trống, TTS lỗi hoặc không có quãng → giữ nguyên track (vẫn đăng video)."""
+    text = st.get("follow_text")
+    if not text:
+        return track
+    try:
+        paths, _used, _base = synthesize({FOLLOW_INDEX: text}, Path(clips), st)
+        x = trim_silence(decode(paths[FOLLOW_INDEX], tempo))
+    except Exception as e:  # gồm MemoryError / "bad allocation" của VieNeu
+        log.warning("Không tạo được audio câu follow → không chèn: %s", e)
+        return track
+    starts = find_gaps(track, len(x)) if len(x) else []
+    if not starts:
+        log.info("Không có quãng nghỉ ≥ %.1fs sau giây %d → không chèn câu follow",
+                 len(x) / SR + 2 * FOLLOW_PAD, FOLLOW_MIN_START)
+        return track
+    a = (rng or random.Random()).choice(starts)
+    out = track.copy()
+    out[a:a + len(x)] += x * st["voice_volume"]
+    log.info("Chèn câu follow ở %.1fs (%.1fs, tốc độ ×%.3f)", a / SR, len(x) / SR, tempo)
+    return np.clip(out, -1, 1)
 
 
 LEAD = 0.3  # giây được đọc trước mốc sub

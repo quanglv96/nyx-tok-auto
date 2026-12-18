@@ -77,6 +77,7 @@ const defaults = () => ({
     douyinAutoRun: false,  // mở app là tự bấm Chạy lịch tab Đăng TikTok
     douyinTimes: '',       // tick theo giờ trên UI, mỗi khung 1 video
     douyinCaption: '',     // trống = dùng caption
+    douyinFollowText: '',  // câu kêu gọi follow chèn vào quãng nghỉ của lồng tiếng (FEAT-025); trống = không chèn
     douyinChannels: '',    // link kênh douyin.com/user/…, mỗi dòng 1 link — kiểm video mới mỗi giờ
     douyinKeywords: '',    // từ khoá tìm video sản phẩm, mỗi dòng 1 từ khoá
     douyinHumanEnabled: false, // lịch TikTok đang chạy thì lướt TikTok lúc chờ, bằng Chrome Douyin

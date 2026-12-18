@@ -19,7 +19,7 @@ const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnab
     'dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume',
     'translateUrl', 'translateKey',
     'fbGroupTimes', 'fbGroupUrls', 'fbGroupPageUrl', 'fbGroupTextFile', 'fbGroupImageDir', 'fbGroupAutoRun',
-    'douyinChannels', 'douyinKeywords', 'douyinTimes', 'douyinCaption', 'douyinAutoRun',
+    'douyinChannels', 'douyinKeywords', 'douyinTimes', 'douyinCaption', 'douyinFollowText', 'douyinAutoRun',
     'douyinHumanEnabled', 'douyinHumanTimes', 'douyinHumanMinutes', 'douyinHumanLikeRate'];
 const STEPS = ['B1 Truy cập nguồn', 'B2 Quét video', 'B3 Lọc video mới', 'B4 Tải video', 'B5 Đăng TikTok', 'B6 Đăng Facebook', 'B7 Thông báo & xoá'];
 const MAX_LOG_LINES = 1500;

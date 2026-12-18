@@ -202,11 +202,14 @@ export class TiktokScheduler {
     }
 
     // Thử tối đa 3 video cùng loại (D-15) → video đã đăng, hoặc null. Lịch và nút Test 1 luồng dùng chung
+    // FEAT-025 BR-2, BR-3: key (từ khoá/kênh) lỗi bị loại tới hết lượt này, lượt sau dùng lại
     async tryPost(ctx, kind) {
+        const excluded = new Set();
         for (let i = 0; i < TRIES && this.running; i++) {
-            const pick = kind === 'vlog' ? await this.nextVlog(ctx) : await this.nextProduct(ctx);
+            const pick = kind === 'vlog' ? await this.nextVlog(ctx, excluded) : await this.nextProduct(ctx, excluded);
             if (!pick) return null;
             if (await this.postDouyin(ctx, pick, kind)) return pick.aweme;
+            excluded.add(pick.key);
         }
         return null;
     }
@@ -296,25 +299,28 @@ export class TiktokScheduler {
         });
     }
 
-    // Đầu hàng chờ (bỏ video đã ghi); trống → video cũ hơn video cũ nhất đã đăng của kênh ngẫu nhiên; hết → null
-    async nextVlog(ctx) {
+    // Video ngẫu nhiên trong hàng chờ (bỏ video đã ghi, video của kênh bị loại - FEAT-025 BR-4);
+    // không có → video cũ hơn video cũ nhất đã đăng của kênh ngẫu nhiên chưa bị loại; hết → null
+    async nextVlog(ctx, excluded = new Set()) {
         const queue = loadQueue(this.queueFile);
         const fresh = queue.filter(q => !this.#known(q.awemeId));
         if (fresh.length !== queue.length) saveQueue(this.queueFile, fresh);
-        if (fresh.length) {
-            const q = fresh[0];
-            return {secUid: q.secUid, aweme: {aweme_id: q.awemeId, create_time: q.createTime}};
+        const usable = fresh.filter(q => !excluded.has(q.secUid));
+        if (usable.length) {
+            const q = usable[Math.floor(this.rand() * usable.length)];
+            return {key: q.secUid, secUid: q.secUid, aweme: {aweme_id: q.awemeId, create_time: q.createTime}};
         }
-        for (const secUid of shuffle(this.channels, this.rand)) {
+        for (const secUid of shuffle(this.channels.filter(c => !excluded.has(c)), this.rand)) {
             if (!this.running) return null;
             try {
                 const list = await this.io.fetchUserPosts(ctx, {secUid}, {...this.#crawlOpts(),
                     untilId: this.store.oldest(secUid)?.awemeId, maxScrolls: Math.max(1, Number(this.cfg.maxScrolls) || 20)});
                 const v = pickBackfill(list.filter(a => !this.ids.has(String(a.aweme_id))), this.store, secUid);
-                if (v) return {secUid, aweme: v};
+                if (v) return {key: secUid, secUid, aweme: v};
                 log(TAG, `Kênh ${secUid} không còn video cũ chưa đăng`);
             } catch (err) {
                 if (!this.running) return null;
+                excluded.add(secUid);
                 this.lastError = err.message;
                 this.lastCause = err;
                 logError(TAG, `Lấy video cũ kênh ${secUid} lỗi: ${err.message}`);
@@ -323,17 +329,19 @@ export class TiktokScheduler {
         return null;
     }
 
-    // BR-15: lần lượt mọi từ khoá theo thứ tự ngẫu nhiên → video đầu tiên chưa crawl; hết từ khoá → null
-    async nextProduct(ctx) {
-        for (const keyword of shuffle(this.keywords, this.rand)) {
+    // BR-15: lần lượt từ khoá chưa bị loại (FEAT-025 BR-1, BR-2) theo thứ tự ngẫu nhiên → video đầu tiên chưa crawl;
+    // hết từ khoá → null. Tìm lỗi → loại từ khoá khỏi lượt
+    async nextProduct(ctx, excluded = new Set()) {
+        for (const keyword of shuffle(this.keywords.filter(k => !excluded.has(k)), this.rand)) {
             if (!this.running) return null;
             try {
                 const list = await this.io.cachedSearch(ctx, {keyword}, PRODUCT_SEARCH_MAX, this.#crawlOpts());
                 const v = list.find(a => !this.#known(a.aweme_id));
-                if (v) return {secUid: v.author?.sec_uid || '-', aweme: v};
+                if (v) return {key: keyword, secUid: v.author?.sec_uid || '-', aweme: v};
                 log(TAG, `Từ khoá "${keyword}": không còn video chưa crawl`);
             } catch (err) {
                 if (!this.running) return null;
+                excluded.add(keyword);
                 this.lastError = err.message;
                 this.lastCause = err;
                 logError(TAG, `Tìm từ khoá "${keyword}" lỗi: ${err.message}`);
@@ -353,7 +361,8 @@ export class TiktokScheduler {
             if (!info.video) info = Object.assign(aweme, await this.io.fetchDetail(ctx, {awemeId: id}, {dataDir: this.cfg.dataDir}));
             const headers = await this.io.douyinHeaders(ctx);
             res = await this.io.localizeOne(ctx, this.env, info, {quality: '720', headers, dataDir: this.cfg.dataDir, cfg: this.cfg,
-                allowNoSub: kind === 'vlog', isRunning: () => this.running, onChild: p => this.child = p});
+                allowNoSub: kind === 'vlog', followText: this.cfg.douyinFollowText,
+                isRunning: () => this.running, onChild: p => this.child = p});
             if (!res.output) throw new Error(res.error ?? 'Không render được video');
             if (!this.running) throw new Error('Đã dừng');
             await this.io.uploadToTiktok(ctx, res.output, this.cfg.douyinCaption || this.cfg.caption || '');
