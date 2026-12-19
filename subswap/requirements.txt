@@ -7,3 +7,5 @@ python-dotenv==1.2.4
 anthropic==1.15.0          # chỉ cần cho translate --mode auto
 edge-tts==7.4.1            # lồng tiếng dự phòng (bước dub)
 vieneu==3.8.4              # lồng tiếng chính: VieNeu-TTS, ONNX Runtime trên CPU, không cần torch
+# FEAT-028: vieneu 3.8.x gọi Tokenizer.encode, bị bỏ ở tokenizers 1.0 → ghim 0.x; nâng vieneu thì xem lại
+tokenizers==0.22.1
