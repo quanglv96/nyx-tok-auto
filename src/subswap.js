@@ -59,8 +59,18 @@ export const translateEnv = (cfg = {}) => {
 const IO = {spawn, subEnv};
 const DONE = '@@SUBSWAP_DONE';
 const pyEnv = ffmpeg => ({...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', FFMPEG: ffmpeg});
-const failMsg = (code, tail) =>
-    `subswap lỗi (exit ${code}):\n${tail.split(/[\r\n]+/).filter(l => !l.startsWith(DONE)).slice(-6).join('\n')}`;
+const PY_ERROR = /^\s*[\w.]+(Error|Exception):/;
+const ENV_ERROR = /^\s*(AttributeError|ImportError|ModuleNotFoundError):/;
+const ENV_HINT = '\nGợi ý: thư viện lồng tiếng lệch phiên bản — cập nhật app để cài lại môi trường lồng tiếng.';
+
+// BR-3: có dòng lỗi Python thì chỉ giữ dòng đó (bỏ traceback); BR-4: lỗi thư viện lệch thì kèm gợi ý
+export const failMsg = (code, tail = '') => {
+    const lines = String(tail).split(/[\r\n]+/).filter(l => !l.startsWith(DONE));
+    const err = lines.filter(l => PY_ERROR.test(l)).pop();
+    if (err) return `subswap lỗi (exit ${code}): ${err.trim()}${ENV_ERROR.test(err) ? ENV_HINT : ''}`;
+    if (!lines.some(l => l.trim())) return `subswap lỗi (exit ${code})`;
+    return `subswap lỗi (exit ${code}):\n${lines.slice(-6).join('\n')}`;
+};
 
 // Tiến trình `main.py serve` thường trú: PaddleOCR khởi tạo một lần cho cả phiên app (BR-1).
 // {p, key, turn}: turn = lượt đang chạy {onData, done, fail}, null = rảnh
