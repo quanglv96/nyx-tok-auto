@@ -12,6 +12,21 @@ test('requirements.txt của subswap ghim tokenizers bản dưới 1.0 cho viene
     assert.match(req, /^vieneu==3\.8\./m, 'đổi vieneu thì xem lại ghim tokenizers (R-4)');
 });
 
+// FEAT-028 BUG-01 (TC-11, TC-12): pip đọc requirements.txt theo bảng mã máy (cp1252 trên Windows)
+const reqBytes = () => fs.readFileSync(new URL('../subswap/requirements.txt', import.meta.url));
+// Byte không có trong bảng cp1252 (Python decode strict sẽ lỗi), ví dụ 0x8D trong "gọi"
+const CP1252_UNDEFINED = new Set([0x81, 0x8d, 0x8f, 0x90, 0x9d]);
+
+test('requirements.txt của subswap chỉ chứa ký tự ASCII', () => {
+    const bad = [...reqBytes()].map((b, i) => [b, i]).filter(([b]) => b >= 0x80);
+    assert.deepEqual(bad, [], 'byte ngoài ASCII [giá trị, vị trí]');
+});
+
+test('requirements.txt của subswap giải mã được bằng cp1252 không lỗi', () => {
+    const bad = [...reqBytes()].filter(b => CP1252_UNDEFINED.has(b));
+    assert.deepEqual(bad, []);
+});
+
 const TRACE = [
     'Traceback (most recent call last):',
     '  File "C:\\Users\\Admin\\AppData\\Roaming\\NTT Auto\\subenv\\Lib\\site-packages\\vieneu\\x.py", line 291, in _build_rows',
