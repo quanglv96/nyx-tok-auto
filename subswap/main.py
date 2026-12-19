@@ -13,8 +13,10 @@
 import argparse
 import json
 import logging
+import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import yaml
@@ -47,8 +49,9 @@ def setup_logging(log_file):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     log_file.parent.mkdir(parents=True, exist_ok=True)
+    # force: chạy nhiều lượt trong `serve` thì thay handler lượt trước → log vào đúng subswap.log của lượt này
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-                        handlers=[logging.FileHandler(log_file, encoding="utf-8"), logging.StreamHandler()])
+                        handlers=[logging.FileHandler(log_file, encoding="utf-8"), logging.StreamHandler()], force=True)
     logging.getLogger("ppocr").setLevel(logging.WARNING)
 
 
@@ -467,5 +470,41 @@ def main(argv=None):
         return 130
 
 
+DONE = "@@SUBSWAP_DONE"
+
+
+def serve(stdin=None, stdout=None):
+    """Tiến trình thường trú cho app: mỗi dòng stdin {"argv": [...], "env": {...}} → main(argv) → stdout `@@SUBSWAP_DONE <mã>`.
+
+    _OCR là biến module nên PaddleOCR chỉ khởi tạo ở lượt đầu (BR-1). Env lượt trước được trả về như lúc
+    khởi động trước khi đặt env lượt này (BR-5). Lỗi một lượt chỉ trả mã 1, worker vẫn nhận lệnh sau. EOF thì thoát.
+    """
+    if stdin is None:
+        sys.stdin.reconfigure(encoding="utf-8")
+        stdin = sys.stdin
+    stdout = stdout or sys.stdout
+    base, prev = dict(os.environ), {}
+    for line in stdin:
+        if not line.strip():
+            continue
+        try:
+            req = json.loads(line)
+            for k in prev:
+                if k in base:
+                    os.environ[k] = base[k]
+                else:
+                    os.environ.pop(k, None)
+            prev = {str(k): str(v) for k, v in (req.get("env") or {}).items()}
+            os.environ.update(prev)
+            code = main([str(a) for a in req["argv"]])
+        except SystemExit as e:  # argparse báo sai tham số
+            code = e.code if isinstance(e.code, int) else int(e.code is not None)
+        except Exception:
+            traceback.print_exc()  # giống chạy riêng: Traceback ra stderr, mã 1
+            code = 1
+        stdout.write(f"{DONE} {code or 0}\n")
+        stdout.flush()
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(serve() if sys.argv[1:2] == ["serve"] else main())

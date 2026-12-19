@@ -13,7 +13,7 @@ const subEnv = onStatus => envPromise ??= import('./ensureEnv.js').then(m => m.e
 
 // → {output: <workDir>/<tên video>/nosub.mp4, hoặc null nếu video không có sub, cmd}
 export async function coverSub(ffmpeg, input, workDir, opts = {}) {
-    const {code, cmd} = await runSubswap(ffmpeg, ['--work-dir', workDir, 'cover', input], opts);
+    const {code, cmd} = await runSubswap(ffmpeg, ['--work-dir', workDir, 'cover', input], {...opts, resident: true});
     return {output: code === NO_SUB ? null : path.join(workDir, path.parse(input).name, 'nosub.mp4'), cmd};
 }
 
@@ -23,7 +23,7 @@ export async function coverSub(ffmpeg, input, workDir, opts = {}) {
 // translate: cấu hình app → URL/khoá server dịch qua biến môi trường (không qua dòng lệnh để khoá không lộ)
 export async function vietSub(ffmpeg, input, workDir, {captions, dub, translate, ...opts} = {}) {
     const args = ['--work-dir', workDir, ...dubArgs(dub), 'run', input, '--mode', 'auto', ...(captions ? ['--captions', captions] : [])];
-    const {code, cmd} = await runSubswap(ffmpeg, args, {...opts, env: translateEnv(translate)});
+    const {code, cmd} = await runSubswap(ffmpeg, args, {...opts, env: translateEnv(translate), resident: true});
     return {output: code === NO_SUB ? null : path.join(workDir, path.parse(input).name, 'output.mp4'), cmd};
 }
 
@@ -56,16 +56,70 @@ export const translateEnv = (cfg = {}) => {
     return env;
 };
 
-async function runSubswap(ffmpeg, subArgs, {onChild, onProgress, onLog, startMsg, env} = {}) {
+const IO = {spawn, subEnv};
+const DONE = '@@SUBSWAP_DONE';
+const pyEnv = ffmpeg => ({...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', FFMPEG: ffmpeg});
+const failMsg = (code, tail) =>
+    `subswap lỗi (exit ${code}):\n${tail.split(/[\r\n]+/).filter(l => !l.startsWith(DONE)).slice(-6).join('\n')}`;
+
+// Tiến trình `main.py serve` thường trú: PaddleOCR khởi tạo một lần cho cả phiên app (BR-1).
+// {p, key, turn}: turn = lượt đang chạy {onData, done, fail}, null = rảnh
+let worker = null;
+
+function startWorker(io, sub, ffmpeg, key) {
+    const p = io.spawn(sub.python, [sub.script, 'serve'], {windowsHide: true, env: pyEnv(ffmpeg)});
+    const w = {p, key, turn: null};
+    const end = () => {
+        const t = w.turn;
+        w.turn = null;
+        return t;
+    };
+    let buf = '';
+    p.stdout.on('data', d => {
+        w.turn?.onData(d);
+        const lines = (buf + d).split(/\r?\n/);
+        buf = lines.pop();
+        for (const line of lines) {
+            const m = new RegExp(`^${DONE} (-?\\d+)$`).exec(line.trim());
+            if (m) end()?.done(Number(m[1]));
+        }
+    });
+    p.stderr.on('data', d => w.turn?.onData(d));
+    p.stdin.on('error', () => {}); // ghi vào worker đã chết → lỗi thật báo qua 'close'
+    // BR-3: chết/bị huỷ giữa lượt → lượt đó lỗi kèm mã thoát; lượt sau spawn worker mới
+    const die = reason => {
+        if (worker === w) worker = null;
+        end()?.fail(reason);
+    };
+    p.on('error', die);
+    p.on('close', die);
+    return w;
+}
+
+// worker rảnh (spawn nếu chưa có); bận → null để chạy tiến trình riêng như cũ (BR-4)
+function freeWorker(io, sub, ffmpeg) {
+    if (worker?.turn) return null;
+    const key = [sub.python, sub.script, ffmpeg].join('\n');
+    if (worker && worker.key !== key) {
+        worker.p.kill();
+        worker = null;
+    }
+    return worker ??= startWorker(io, sub, ffmpeg, key);
+}
+
+// resident: lệnh run/cover đi qua worker thường trú; còn lại (say) spawn riêng
+async function runSubswap(ffmpeg, subArgs, {onChild, onProgress, onLog, startMsg, env, resident = false, io = IO} = {}) {
     onProgress?.('Kiểm tra môi trường OCR…');
-    const sub = await subEnv(onProgress);
+    const sub = await io.subEnv(onProgress);
     const args = [sub.script, ...subArgs];
     const cmd = [sub.python, ...args].map(a => /\s/.test(a) ? `"${a}"` : a).join(' ');
-    onProgress?.(startMsg ?? 'Đọc video + khởi tạo OCR (~10–30s, lần đầu tải thêm model ~100 MB)…');
+    const warm = resident && worker && !worker.turn;
+    const w = resident ? freeWorker(io, sub, ffmpeg) : null;
+    onProgress?.(startMsg ?? (warm ? 'Đọc video (OCR đã khởi tạo)…'
+        : 'Đọc video + khởi tạo OCR (~10–30s, lần đầu tải thêm model ~100 MB)…'));
     const code = await new Promise((resolve, reject) => {
-        const p = spawn(sub.python, args, {windowsHide: true, env: {...process.env, ...env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', FFMPEG: ffmpeg}});
-        onChild?.(p);
         let tail = '';
+        const finish = code => code === 0 || code === NO_SUB ? resolve(code) : reject(new Error(failMsg(code, tail)));
         const onData = d => {
             tail = (tail + d).slice(-3000);
             // tqdm ghi đè dòng bằng \r: "OCR:  45%|..." → thanh trạng thái; còn lại → log
@@ -75,11 +129,20 @@ async function runSubswap(ffmpeg, subArgs, {onChild, onProgress, onLog, startMsg
                 else if (/subswap: |Error|Traceback/.test(line)) onLog?.(line.replace(/^.*?subswap: /, ''));
             }
         };
+        if (w) {
+            // worker thoát giữa lượt luôn là lỗi, kể cả mã 0/3
+            w.turn = {onData, done: finish, fail: reason => reject(reason instanceof Error ? reason : new Error(failMsg(reason, tail)))};
+            onChild?.(w.p); // huỷ = kill worker (BR-6)
+            // env lượt này (khoá dịch) chỉ đi qua stdin, không vào cmd/log (BR-5)
+            w.p.stdin.write(`${JSON.stringify({argv: subArgs, env: env ?? {}})}\n`);
+            return;
+        }
+        const p = io.spawn(sub.python, args, {windowsHide: true, env: {...pyEnv(ffmpeg), ...env}});
+        onChild?.(p);
         p.stdout.on('data', onData);
         p.stderr.on('data', onData);
         p.on('error', reject);
-        p.on('close', code => code === 0 || code === NO_SUB ? resolve(code)
-            : reject(new Error(`subswap lỗi (exit ${code}):\n${tail.split(/[\r\n]+/).slice(-6).join('\n')}`)));
+        p.on('close', finish);
     });
     return {code, cmd};
 }
