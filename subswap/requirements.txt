@@ -1,11 +1,12 @@
-# Python 3.10–3.12 (paddlepaddle chưa có wheel cho 3.13+)
-paddlepaddle==3.3.1        # GPU: xem README
-paddleocr==3.7.0           # kéo theo opencv, numpy
+# Python 3.10-3.12 (paddlepaddle has no wheel for 3.13+)
+# Keep this file ASCII only: pip on Windows decodes it with the system code page (cp1252)
+paddlepaddle==3.3.1        # GPU: see README
+paddleocr==3.7.0           # pulls in opencv, numpy
 PyYAML==6.0.2
 tqdm==4.70.1
 python-dotenv==1.2.4
-anthropic==1.15.0          # chỉ cần cho translate --mode auto
-edge-tts==7.4.1            # lồng tiếng dự phòng (bước dub)
-vieneu==3.8.4              # lồng tiếng chính: VieNeu-TTS, ONNX Runtime trên CPU, không cần torch
-# FEAT-028: vieneu 3.8.x gọi Tokenizer.encode, bị bỏ ở tokenizers 1.0 → ghim 0.x; nâng vieneu thì xem lại
+anthropic==1.15.0          # only for translate --mode auto
+edge-tts==7.4.1            # fallback dubbing (dub step)
+vieneu==3.8.4              # main dubbing: VieNeu-TTS, ONNX Runtime on CPU, no torch needed
+# FEAT-028: vieneu 3.8.x calls Tokenizer.encode, removed in tokenizers 1.0 -> pin 0.x; recheck when upgrading vieneu
 tokenizers==0.22.1
