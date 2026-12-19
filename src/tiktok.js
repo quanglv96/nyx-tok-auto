@@ -8,6 +8,8 @@ const UPLOAD_TIMEOUT_MS = 300_000;
 const CHECK_TIMEOUT_MS = 300_000;
 const POST_CONFIRM_TIMEOUT_MS = 60_000;
 const MAX_UPLOAD_RETRY = 3;
+const POST_BTN = '[data-e2e="post_video_button"]';
+const MAX_VIEW_TRIES = 3;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -23,7 +25,7 @@ export async function uploadToTiktok(ctx, filePath, caption) {
         await dropVideoWithRetry(page, filePath);
         await dismissTutorialTooltip(page);
         await fillCaption(page, caption);
-        await scrollDown(page, 2);
+        await scrollToBottom(page);
         await waitForVideoCheck(page);
         await clickPostAndConfirm(page);
     } finally {
@@ -94,15 +96,43 @@ async function fillCaption(page, caption) {
     logOk(TAG, `Caption: ${caption.slice(0, 60)}`);
 }
 
-async function scrollDown(page, times) {
-    const vp = page.viewportSize() ?? {width: 1520, height: 800};
-    await page.mouse.click(vp.width / 2, vp.height / 2);
-    for (let i = 0; i < times; i++) {
-        await page.mouse.wheel(0, 500);
-        await sleep(500);
-        await page.keyboard.press('PageDown');
-        await sleep(500);
+// Cuộn tới cuối mọi khung cuộn chứa nút Đăng (TikTok Studio cuộn trong div, không phải cửa sổ) và cả cửa sổ
+export async function scrollToBottom(page) {
+    await page.evaluate(sel => {
+        for (let el = document.querySelector(sel)?.parentElement; el && el !== document.body; el = el.parentElement) {
+            const {overflowY} = getComputedStyle(el);
+            if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight) {
+                el.scrollTop = el.scrollHeight;
+            }
+        }
+        if (document.scrollingElement) document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight;
+    }, POST_BTN);
+    await page.locator(POST_BTN).scrollIntoViewIfNeeded({timeout: 5000}).catch(() => {});
+    await sleep(400);
+}
+
+// Nút Đăng phải nằm trọn trong viewport và điểm giữa không bị phần tử khác phủ; cuộn lại tối đa MAX_VIEW_TRIES lượt
+export async function ensurePostButtonInView(page, btn) {
+    let box = null;
+    for (let i = 1; i <= MAX_VIEW_TRIES; i++) {
+        await scrollToBottom(page);
+        box = await btn.boundingBox();
+        if (box) {
+            const {vw, vh, hit} = await page.evaluate(({sel, x, y}) => {
+                const b = document.querySelector(sel);
+                const el = document.elementFromPoint(x, y);
+                return {vw: innerWidth, vh: innerHeight, hit: Boolean(b && el && b.contains(el))};
+            }, {sel: POST_BTN, x: box.x + box.width / 2, y: box.y + box.height / 2});
+            const inside = box.x >= 0 && box.y >= 0 && box.x + box.width <= vw && box.y + box.height <= vh;
+            if (inside && hit) {
+                log(TAG, `📜 Đã cuộn tới nút Đăng (lượt ${i})`);
+                return box;
+            }
+        }
+        logWarn(TAG, `Nút Đăng chưa thấy rõ (lượt ${i}/${MAX_VIEW_TRIES}) — cuộn lại`);
     }
+    const where = box ? [box.x, box.y, box.width, box.height].map(Math.round).join(',') : 'không có toạ độ';
+    throw new Error(`Nút Đăng bị che/ngoài màn hình (${where})`);
 }
 
 async function waitForVideoCheck(page) {
@@ -143,17 +173,16 @@ async function turnOffVideoCheck(page) {
 
 // Xác nhận thành công = rời trang /upload (redirect về Studio/profile) hoặc toast thành công
 async function clickPostAndConfirm(page) {
-    const btn = page.locator('[data-e2e="post_video_button"]');
+    const btn = page.locator(POST_BTN);
     await btn.waitFor({state: 'visible', timeout: 15_000});
-    await page.waitForFunction(() => {
-        const b = document.querySelector('[data-e2e="post_video_button"]');
+    await page.waitForFunction(sel => {
+        const b = document.querySelector(sel);
         return b && b.getAttribute('data-disabled') !== 'true'
             && b.getAttribute('data-loading') !== 'true'
             && b.getAttribute('aria-disabled') !== 'true';
-    }, null, {timeout: 60_000});
+    }, POST_BTN, {timeout: 60_000});
 
-    const box = await btn.boundingBox();
-    if (!box) throw new Error('Không lấy được vị trí nút Đăng');
+    const box = await ensurePostButtonInView(page, btn);
     const x = box.x + box.width * (0.4 + Math.random() * 0.2);
     const y = box.y + box.height * (0.4 + Math.random() * 0.2);
     await page.mouse.move(x, y, {steps: 15});
