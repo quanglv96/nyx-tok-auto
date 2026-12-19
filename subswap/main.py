@@ -154,15 +154,32 @@ def resolve_roi(job, meta, roi):
     return out
 
 
+ROI_SAMPLE_SIDE = 960  # cạnh dài frame mẫu khi dò ROI (D-4, D-5)
+
+
+def sample_size(W, H, side=ROI_SAMPLE_SIDE):
+    """→ (w, h) chẵn đã thu nhỏ để cạnh dài ≤ side, hoặc None nếu video đã đủ nhỏ (không phóng to)."""
+    f = side / max(W, H)
+    if f >= 1:
+        return None
+    return max(2, round(W * f / 2) * 2), max(2, round(H * f / 2) * 2)
+
+
 def auto_roi(job, meta):
     import cv2
     ocr = get_ocr(job.cfg)
+    t0 = time.monotonic()  # sau get_ocr: không tính thời gian khởi tạo PaddleOCR (BR-8)
     oc = job.cfg["ocr"]
-    frames = vid.sample_full_frames(job.video, job.dir / "roi_samples", job.cfg["extract"]["auto_roi_samples"], meta["duration"])
-    boxes = [[b for _, _, b in ocrmod.keep_han(ocr.read(cv2.imread(str(f))), oc["min_confidence"])]
+    W, H = meta["width"], meta["height"]
+    size = sample_size(W, H)
+    sx, sy = (W / size[0], H / size[1]) if size else (1, 1)
+    frames = vid.sample_full_frames(job.video, job.dir / "roi_samples", job.cfg["extract"]["auto_roi_samples"],
+                                    meta["duration"], size)
+    boxes = [[[round(b[0] * sx), round(b[1] * sy), round(b[2] * sx), round(b[3] * sy)]
+              for _, _, b in ocrmod.keep_han(ocr.read(cv2.imread(str(f))), oc["min_confidence"])]
              for f in tqdm(frames, desc="Dò ROI", unit="frame")]
-    roi = vid.detect_roi(boxes, meta["width"], meta["height"])
-    log.info("ROI tự dò: %s (%d box chữ Hán)", roi, sum(map(len, boxes)))
+    roi = vid.detect_roi(boxes, W, H)
+    log.info("ROI tự dò: %s (%d box chữ Hán, %.1fs)", roi, sum(map(len, boxes)), time.monotonic() - t0)
     return roi
 
 

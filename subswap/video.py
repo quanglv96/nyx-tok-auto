@@ -111,13 +111,15 @@ def run_with_progress(cmd, duration, progress, cwd=None):
         progress.update(max(duration - done, 0))
 
 
-def sample_full_frames(video, out_dir, n, duration):
+def sample_full_frames(video, out_dir, n, duration, size=None):
+    """size=(w, h): thu nhỏ frame mẫu (dò ROI nhanh hơn); None: giữ độ phân giải gốc."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for f in out_dir.glob("*.jpg"):
         f.unlink()
     rate = n / max(duration, 1)
-    run([FFMPEG, "-y", "-v", "error", "-i", video, "-vf", f"fps={rate}", "-frames:v", n, "-q:v", "2", out_dir / "%04d.jpg"])
+    vf = f"fps={rate}" + (f",scale={size[0]}:{size[1]}" if size else "")
+    run([FFMPEG, "-y", "-v", "error", "-i", video, "-vf", vf, "-frames:v", n, "-q:v", "2", out_dir / "%04d.jpg"])
     return sorted(out_dir.glob("*.jpg"))
 
 
