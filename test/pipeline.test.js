@@ -10,6 +10,7 @@ import {extractVideos} from '../src/crawlers/pinterest.js';
 import {crawlerFor} from '../src/crawlers/index.js';
 import {extractVideoUrl} from '../src/crawlers/xiaohongshu.js';
 import {pickHumanSession, parseMinutes} from '../src/human.js';
+import {bus} from '../src/logger.js';
 
 test('extractVideos lấy id + videoUrl, bỏ event không có video', () => {
     const json = {resource: {options: {events: [
@@ -43,7 +44,7 @@ test('parseSchedule đọc khung giờ, giờ đơn, khung qua nửa đêm, báo
     assert.throws(() => parseSchedule('25:00-26:00'));
 });
 
-test('pickSlot chọn phút random trong khung, mỗi khung 1 lần, sang ngày mai khi hết', () => {
+test('pickSlot chọn phút random trong khung, mỗi khung 1 lần, hết khung hôm nay → null (FEAT-029 BR-4)', () => {
     const slots = parseSchedule('08:00-09:00, 20:00-21:00');
     const at = (h, m, d = 14) => new Date(2026, 9, d, h, m).getTime();
 
@@ -60,9 +61,8 @@ test('pickSlot chọn phút random trong khung, mỗi khung 1 lần, sang ngày 
     s = pickSlot(slots, at(8, 45), at(8, 0), () => 0);
     assert.equal(s.start, at(20, 0));
 
-    // 21:30 hết khung hôm nay → 08:00 hôm sau
-    s = pickSlot(slots, at(21, 30), at(20, 0), () => 0);
-    assert.equal(s.start, at(8, 0, 15));
+    // 21:30 hết khung hôm nay → không lấy khung ngày mai
+    assert.equal(pickSlot(slots, at(21, 30), at(20, 0), () => 0), null);
 
     // khoảng cách tối thiểu đẩy mốc sớm nhất tới 20:30 → random từ 20:30 trong khung 20-21
     s = pickSlot(slots, at(20, 30), at(8, 0), () => 0);
@@ -81,8 +81,143 @@ test('planDay lên lịch hết ngày, tăng dần, bỏ khung đã dùng', () =
     const p = planDay(slots, at(8, 30), 0, () => 0);
     assert.deepEqual(p.map(s => s.at), [at(8, 30), at(20, 0)]);
     assert.deepEqual(planDay(slots, at(8, 30), at(8, 0), () => 0).map(s => s.start), [at(20, 0)]);
-    // hết khung hôm nay → lên cả ngày mai
-    assert.deepEqual(planDay(slots, at(21, 30), at(20, 0), () => 0).map(s => s.start), [at(8, 0, 15), at(20, 0, 15)]);
+    // hết khung hôm nay → [] (FEAT-029 BR-5: chờ 00:00 rồi lên ngày mới)
+    assert.deepEqual(planDay(slots, at(21, 30), at(20, 0), () => 0), []);
+});
+
+test('FEAT-029 TC-5…TC-8, TC-10 chỉ lên khung còn lại của hôm nay', () => {
+    const slots = parseSchedule('08:00-09:00, 12:00-13:00, 20:00-21:00');
+    const at = (h, m, d = 14) => new Date(2026, 9, d, h, m).getTime();
+    assert.equal(pickSlot(slots, at(10, 30), 0, () => 0).at, at(12, 0)); // TC-5
+    const day = planDay(slots, at(10, 30), 0, () => 0.5); // TC-6
+    assert.deepEqual(day.map(s => s.start), [at(12, 0), at(20, 0)]);
+    assert.ok(day.every(s => new Date(s.at).getDate() === 14));
+    const s = pickSlot(slots, at(12, 30), 0, () => 0.5); // TC-7: đang trong khung → hẹn trong phần còn lại
+    assert.ok(s.at >= at(12, 30) && s.at < at(13, 0));
+    assert.deepEqual(planDay(slots, at(22, 0), 0), []); // TC-8
+    // TC-10: khung tự gõ qua nửa đêm, lúc 00:30 → không lấy khung của hôm qua; khung hôm nay chỉ tới 00:00
+    const late = pickSlot(parseSchedule('23:00-01:00'), at(0, 30, 15), 0, () => 0.9999);
+    assert.equal(late.start, at(23, 0, 15));
+    assert.ok(late.at < at(0, 0, 16));
+});
+
+// ---------- FEAT-029: Pipeline.loop với đồng hồ giả (Date + setTimeout) ----------
+const day = (d, h, m = 0) => new Date(2026, 11, d, h, m).getTime();
+async function withPipeline(t, now, cfg, fn, init = () => {}) {
+    t.mock.timers.enable({apis: ['setTimeout', 'Date'], now});
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntt-plan-'));
+    const p = new Pipeline({fbEnabled: true, scheduleEnabled: true, pinterestEnabled: true,
+        searchUrls: 'https://www.pinterest.com/search/videos/?q=a', dataDir: dir, ...cfg}, {});
+    Object.assign(p, {running: true, planFile: path.join(dir, 'plan.json'), ids: new IdStore(path.join(dir, 'ids.txt'))});
+    init(p);
+    const plans = [], logs = [];
+    const onPlan = list => plans.push(list), onLog = e => logs.push(e.msg);
+    bus.on('plan', onPlan);
+    bus.on('log', onLog);
+    // #waitUntil ngủ từng 1s rồi xem lại đồng hồ → nhảy 1 lần là đủ, sau đó cho vòng lặp chạy tiếp vài nhịp
+    const advance = async ms => {
+        t.mock.timers.tick(ms);
+        for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r));
+    };
+    const run = p.loop();
+    try {
+        await fn({p, plans, logs, advance});
+    } finally {
+        p.running = false;
+        await advance(1000);
+        await run;
+        bus.off('plan', onPlan);
+        bus.off('log', onLog);
+    }
+}
+const has = (logs, re) => logs.some(m => re.test(m));
+
+test('FEAT-029 TC-9, TC-11 Pipeline: Bắt đầu sau khung cuối → log hết khung, không lỗi; qua 00:00 lên đăng, lướt, comment ngày mới', async t => {
+    const cfg = {scheduleTimes: '08:00-09:00', humanEnabled: true, humanTimes: '06:00-07:00', humanMinutes: '3-12', humanFacebook: true,
+        fbCommentEnabled: true, fbCommentTimes: '07:00-08:00'};
+    await withPipeline(t, day(17, 22), cfg, async ({p, plans, logs, advance}) => {
+        assert.ok(has(logs, /Hôm nay hết khung giờ đăng/));
+        assert.deepEqual(plans.at(-1), []);
+        await advance(2 * 3600_000 + 2000);
+        assert.equal(p.running, true);
+        const last = plans.at(-1);
+        assert.deepEqual(last.map(e => e.text), ['Lướt Facebook', 'Comment link aff', 'Đăng Facebook']);
+        assert.ok(last.every(e => new Date(e.at).getDate() === 18 && e.status === 'pending'));
+    });
+});
+
+test('FEAT-029 TC-12, TC-13 Pipeline: "Lịch đã lên" bỏ mọi mục hôm qua (kể cả chưa chạy), giữ mục hôm nay từ 00:00', async t => {
+    const preset = [
+        {kind: 'post', start: day(16, 23), end: day(16, 23, 30), at: day(16, 23, 59), status: 'pending'},
+        {kind: 'human', site: 'facebook', start: day(16, 10), end: day(16, 11), at: day(16, 10, 30), status: 'done'},
+        {kind: 'comment', start: day(17, 0), end: day(17, 1), at: day(17, 0), status: 'done'},
+        {kind: 'human', site: 'facebook', start: day(17, 9), end: day(17, 10), at: day(17, 9, 10), status: 'skip'},
+        {kind: 'post', start: day(17, 12), end: day(17, 13), at: day(17, 12, 30), status: 'pending'},
+    ];
+    await withPipeline(t, day(17, 10), {scheduleTimes: '12:00-13:00'}, async ({plans}) => {
+        assert.deepEqual(plans.at(-1).map(e => [e.at, e.status]), [[day(17, 0), 'done'], [day(17, 9, 10), 'skip'], [day(17, 12, 30), 'pending']]);
+    }, p => { p.plan = preset; });
+});
+
+test('FEAT-029 TC-15 Pipeline: khung đã hết vì lượt trước + "Chờ (phút)" → vẫn hẹn đăng ngay khi được, không bỏ', async t => {
+    await withPipeline(t, day(17, 9, 25), {scheduleTimes: '08:00-09:00', delayMinutes: 10}, async ({plans, logs}) => {
+        assert.deepEqual(plans.at(-1).map(e => [e.at, e.status]), [[day(17, 9, 30), 'pending']]);
+        assert.ok(!has(logs, /Bỏ lượt/));
+    }, p => {
+        p.lastPostAt = day(17, 9, 20);
+        p.plan = [{kind: 'post', start: day(17, 8), end: day(17, 9), at: day(17, 8, 30), status: 'pending'}];
+    });
+});
+
+test('FEAT-029 TC-17 Pipeline: lượt khung 23:00 bị đẩy tới 00:10 → bỏ, log "đã qua ngày"', async t => {
+    await withPipeline(t, day(17, 22), {scheduleTimes: '23:00-23:30', delayMinutes: 5}, async ({p, plans, logs}) => {
+        assert.deepEqual(plans.at(-1).map(e => e.status), ['skip']);
+        assert.ok(has(logs, /Bỏ lượt đăng hẹn .*: đã qua ngày/));
+        assert.equal(p.running, true);
+    }, p => { p.lastPostAt = day(18, 0, 5); });
+});
+
+test('FEAT-029 TC-1…TC-3 Lịch tổng trong ngày: mỗi giờ ghi tên lịch đang bật đã tick, lịch tắt không hiện', async () => {
+    const {dayOverview} = (await import('../src/dayOverview.cjs')).default;
+    const rows = dayOverview([
+        {name: 'Đăng video', enabled: true, hours: [8, 23]},
+        {name: 'Đăng TikTok', enabled: true, hours: [8]},
+        {name: 'Đăng group', enabled: true, hours: [8]},
+        {name: 'Lướt TikTok', enabled: false, hours: [8, 10]},
+    ]);
+    assert.deepEqual(rows[8], ['Đăng video', 'Đăng TikTok', 'Đăng group']); // TC-1, TC-2
+    assert.deepEqual(rows[10], []);
+    assert.deepEqual(rows[23], ['Đăng video']); // TC-3
+    assert.deepEqual(rows[0], []);
+    assert.equal(rows.length, 24);
+});
+
+test('FEAT-029 TC-2, TC-4 bảng tổng vẽ lại ngay khi bỏ tick / tắt lịch, khối nằm cạnh "Lịch đã lên"', async () => {
+    const src = f => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
+    const r = src('renderer.js');
+    const code = r.slice(r.indexOf('function renderDayOverview'), r.indexOf('HOUR_GRIDS.forEach(g => g.toggle'));
+    const {dayOverview} = (await import('../src/dayOverview.cjs')).default;
+    const tiktok = [8];
+    const grids = [{name: 'Đăng video', toggle: 'scheduleEnabled', hours: () => [8]}, {name: 'Đăng TikTok', hours: () => tiktok}];
+    const toggles = {scheduleEnabled: {checked: true}};
+    let rows = [];
+    const $ = id => (id === 'dayOverview' ? {replaceChildren: (...els) => { rows = els; }} : toggles[id]);
+    const render = new Function('HOUR_GRIDS', '$', 'document', 'pad', 'dayOverview', `${code}; return renderDayOverview;`)(
+        grids, $, {createElement: () => ({})}, h => `${String(h).padStart(2, '0')}:00`, dayOverview);
+    render();
+    assert.equal(rows[8].textContent, '08:00 Đăng video · Đăng TikTok');
+    tiktok.length = 0; // bỏ tick 08:00 ở Đăng TikTok
+    render();
+    assert.equal(rows[8].textContent, '08:00 Đăng video');
+    toggles.scheduleEnabled.checked = false; // tắt lịch đăng video
+    render();
+    assert.equal(rows[8].textContent, '08:00 —');
+    assert.equal(rows[8].className, 'free');
+    const grid = r.slice(r.indexOf('function hourGrid'), r.indexOf('const HOUR_GRIDS'));
+    assert.match(grid, /const sync = \(\) => \{[\s\S]*renderDayOverview\(\);\r?\n {4}\};/);
+    assert.match(r, /HOUR_GRIDS\.forEach\(g => g\.toggle && \$\(g\.toggle\)\.addEventListener\('change', renderDayOverview\)\)/);
+    const aside = src('index.html').split('<aside>')[1].split('</aside>')[0];
+    assert.ok(aside.indexOf('id="plan"') < aside.indexOf('id="dayOverview"'));
 });
 
 

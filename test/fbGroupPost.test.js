@@ -276,20 +276,39 @@ test('GroupScheduler: lượt 1 chạy xong (kể cả lỗi) → mục 1 done, 
     assert.equal(emits.at(-1)[0].at, emits[0][0].at);
 });
 
-test('GroupScheduler: hết lượt trong ngày → thêm lượt ngày sau, bỏ mục done cũ hơn 24h (TC-39)', async () => {
-    const old = {at: at(15, 6), status: 'done', text: 'Đăng group Facebook'};
-    const recent = {at: at(15, 20), status: 'done', text: 'Đăng group Facebook'};
+test('GroupScheduler: hết khung hôm nay → không lỗi, chờ 00:00 rồi lên ngày mới; chỉ giữ mục hôm nay (FEAT-029 TC-9, TC-11…TC-13)', async () => {
+    const yesterday = {at: at(15, 23, 59), status: 'pending', text: 'Đăng group Facebook'};
+    const midnight = {at: at(16, 0), status: 'done', text: 'Đăng group Facebook'};
     const emits = await runGroupPlan(cfgOf(1, {fbGroupTimes: '08:00-09:00'}), at(16, 7), (list, i, s) => {
-        if (i === 0) return list.at(-1).at;
-        if (i === 2) s.stop();
-    }, [old, recent]);
-    assert.deepEqual(emits[0].map(e => e.status), ['done', 'pending']);
-    assert.equal(emits[0][0].at, recent.at);
-    const [, first, next] = emits[2];
-    assert.equal(emits[2].length, 3);
-    assert.equal(first.status, 'done');
-    assert.equal(next.status, 'pending');
-    assert.ok(next.at >= at(17, 8) && next.at <= at(17, 9));
+        if (i === 0) return list.at(-1).at; // tới lượt 08:xx
+        if (i === 2) return at(17, 0); // hết khung hôm nay → đồng hồ qua 00:00
+        if (i === 3) s.stop();
+    }, [yesterday, midnight]);
+    assert.deepEqual(emits[0].map(e => [e.at, e.status]), [[midnight.at, 'done'], [emits[0][1].at, 'pending']]);
+    assert.deepEqual(emits[2].map(e => e.status), ['done', 'done']); // hết khung: không có mục ngày mai
+    assert.equal(emits[3].length, 1); // sang ngày mới: bỏ mục hôm qua, lên khung 08:00 hôm nay
+    assert.ok(emits[3][0].at >= at(17, 8) && emits[3][0].at < at(17, 9));
+    assert.equal(emits[3][0].status, 'pending');
+});
+
+test('GroupScheduler: lượt bị chờ tới qua 00:00 → bỏ, không đăng (FEAT-029 TC-17)', async () => {
+    const emits = await runGroupPlan(cfgOf(1, {fbGroupTimes: '23:00'}), at(16, 22), (list, i, s) => {
+        if (i === 0) return at(17, 0, 10);
+        s.stop();
+    });
+    assert.deepEqual(emits[1].map(e => e.status), ['skip']);
+});
+
+test('exclusiveRound: lượt đã qua ngày → không mở Chrome, nhả cờ (FEAT-029 TC-17); chưa qua ngày → đăng (TC-16)', async () => {
+    groupRun.busy = false;
+    let opened = 0;
+    const openCtx = async () => { opened++; throw new Error('không mở được Chrome'); };
+    assert.deepEqual(await exclusiveRound(cfgOf(1), {openCtx, expired: () => true}), {expired: true});
+    assert.equal(opened, 0);
+    assert.equal(groupRun.busy, false);
+    await exclusiveRound(cfgOf(1), {openCtx, expired: () => false});
+    assert.equal(opened, 1);
+    assert.equal(groupRun.busy, false);
 });
 
 test('waitTurn: luồng video đang làm việc → chưa chạy; về trạng thái chờ → giữ cờ bận (TC-13)', async () => {

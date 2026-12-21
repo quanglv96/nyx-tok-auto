@@ -56,25 +56,26 @@ export function parseSchedule(text) {
     }).sort((x, y) => x.start - y.start);
 }
 
-// Khung gần nhất chưa dùng (bắt đầu sau `after`) và chưa kết thúc → giờ đăng random trong khung
+// 00:00 của ngày chứa ts / 00:00 ngày kế tiếp (giờ máy)
+export const dayStart = ts => new Date(ts).setHours(0, 0, 0, 0);
+export const nextMidnight = ts => new Date(ts).setHours(24, 0, 0, 0);
+
+// BR-4: khung gần nhất của hôm nay chưa dùng (bắt đầu sau `after`) và chưa kết thúc → giờ đăng random trong khung.
+// Hết khung hôm nay → null. Khung qua nửa đêm chỉ lấy phần trước 00:00.
 export function pickSlot(slots, now, after = 0, rand = Math.random) {
-    const midnight = new Date(now);
-    midnight.setHours(0, 0, 0, 0);
-    for (let d = -1; d <= 1; d++) {
-        for (const s of slots) {
-            const day = new Date(midnight);
-            day.setDate(day.getDate() + d);
-            const start = day.getTime() + s.start * 60_000;
-            const end = day.getTime() + s.end * 60_000;
-            if (start <= after || end < now) continue;
-            const from = Math.max(start, now);
-            return {start, end, at: from + Math.floor(rand() * (end - from))};
-        }
+    const midnight = dayStart(now);
+    const dayEnd = nextMidnight(now);
+    for (const s of slots) {
+        const start = midnight + s.start * 60_000;
+        const end = Math.min(midnight + s.end * 60_000, dayEnd);
+        if (start <= after || end < now) continue;
+        const from = Math.max(start, now);
+        return {start, end, at: from + Math.floor(rand() * (end - from))};
     }
     return null;
 }
 
-// Lên lịch hết ngày: các khung còn lại trong ngày của khung kế tiếp, mỗi khung 1 mốc random (hết ngày mới lên ngày sau)
+// Lên lịch hết ngày: các khung còn lại của hôm nay, mỗi khung 1 mốc random; hết khung → [] (BR-5: chờ 00:00 rồi gọi lại)
 export function planDay(slots, now, after = 0, rand = Math.random) {
     const out = [];
     let dayEnd = Infinity;
@@ -148,6 +149,7 @@ export class Pipeline {
     humanSlot = null; // phiên lướt TikTok/FB kế tiếp (1 mục trong plan)
     postSlot = null; // khung đăng đang chờ / đang crawl (1 mục trong plan)
     commentSlot = null; // lượt comment link aff kế tiếp (1 mục trong plan)
+    dayEnd = nextMidnight(Date.now()); // 00:00 kế tiếp → #rollDay lên lịch ngày mới
     plan = []; // lịch đã lên: {kind: 'post'|'human', start, end, at, site?, status: 'pending'|'done'|'skip'}
 
     constructor(cfg, env) {
@@ -445,8 +447,8 @@ ID video: ${v.id}`);
     }
 
     #savePlan() {
-        const now = Date.now();
-        this.plan = this.plan.filter(e => e.status === 'pending' || e.at > now - DAY_MS).sort((a, b) => a.at - b.at);
+        const today = dayStart(Date.now());
+        this.plan = this.plan.filter(e => e.at >= today).sort((a, b) => a.at - b.at); // BR-6: chỉ giữ mục hôm nay
         try {
             fs.writeFileSync(this.planFile, JSON.stringify({key: this.planKey, plan: this.plan}));
         } catch (err) {
@@ -481,10 +483,19 @@ ID video: ${v.id}`);
         do {
             this.replanned = false;
             if (!this.slots.length) return; // vừa tắt lịch đăng → đăng luôn
-            // "Chờ (phút)" = khoảng cách tối thiểu với video trước; khung nào bị đẩy quá giờ kết thúc thì bỏ
+            // "Chờ (phút)" = khoảng cách tối thiểu với video trước; quá giờ kết thúc khung vẫn đăng (BR-7), qua ngày thì bỏ (BR-8)
             const min = Math.max(Date.now(), this.lastPostAt + this.delayMs);
             let slot;
-            while ((slot = this.#next('post')).end < min) this.#mark(slot, 'skip');
+            while ((slot = this.#next('post')) && nextMidnight(slot.start) <= min) {
+                logWarn('RUN', `Bỏ lượt đăng hẹn ${fmtTime(slot.at)}: đã qua ngày`);
+                this.#mark(slot, 'skip');
+            }
+            if (!slot) { // BR-5: hết khung hôm nay → chờ 00:00 rồi lên lịch ngày mới
+                log('RUN', '🌙 Hôm nay hết khung giờ đăng — chờ tới 00:00 để lên lịch ngày mới');
+                await this.#waitUntil(nextMidnight(Date.now()), 'chờ ngày mới');
+                this.replanned = true;
+                continue;
+            }
             if (slot.at < min) slot.at = min; // lỡ mốc (app tắt / chờ giãn cách) → chạy ngay khi được
             this.postSlot = slot;
             this.#savePlan();
@@ -510,7 +521,9 @@ ID video: ${v.id}`);
 
     // waiting = đang ngủ chờ (đăng group FEAT-021 được chen vào); đang đăng group thì chờ tiếp, không lướt/comment
     async #waitUntil(end, label) {
+        this.#rollDay();
         while (keepWaiting(this, end)) {
+            this.#rollDay();
             if (groupRun.busy) {
                 setStep(0, 'wait', '👥 Đang đăng group Facebook — chờ xong');
             } else {
@@ -528,10 +541,19 @@ ID video: ${v.id}`);
         this.waiting = false;
     }
 
+    // BR-5: qua 00:00 → bỏ mục hôm qua, lên lại lướt/comment đã hết khung hôm qua
+    #rollDay() {
+        if (Date.now() < this.dayEnd) return;
+        this.dayEnd = nextMidnight(Date.now());
+        this.#savePlan();
+        if (!this.humanSlot) this.#planHuman();
+        if (!this.commentSlot) this.#planComment();
+    }
+
     #planHuman() {
-        if (!this.humanSlots.length) return this.humanSlot = null;
-        this.humanSlot = this.#next('human');
-        log('HUMAN', `🧍 Hẹn lướt lúc ${fmtTime(this.humanSlot.at)}`);
+        this.humanSlot = (this.humanSlots.length && this.#next('human')) || null;
+        if (this.humanSlot) log('HUMAN', `🧍 Hẹn lướt lúc ${fmtTime(this.humanSlot.at)}`);
+        else if (this.humanSlots.length) log('HUMAN', '🌙 Hôm nay hết khung giờ lướt — lên lịch lại sau 00:00');
     }
 
     // Lướt TikTok/Facebook trong lúc chờ. Tới giờ mà đang crawl/đăng → lướt ở lần chờ sau; hết khung thì bỏ, sang khung kế
@@ -552,9 +574,9 @@ ID video: ${v.id}`);
     }
 
     #planComment() {
-        if (!this.commentSlots.length) return this.commentSlot = null;
-        this.commentSlot = this.#next('comment');
-        log('FBCMT', `💬 Hẹn comment link aff lúc ${fmtTime(this.commentSlot.at)}`);
+        this.commentSlot = (this.commentSlots.length && this.#next('comment')) || null;
+        if (this.commentSlot) log('FBCMT', `💬 Hẹn comment link aff lúc ${fmtTime(this.commentSlot.at)}`);
+        else if (this.commentSlots.length) log('FBCMT', '🌙 Hôm nay hết khung giờ comment — lên lịch lại sau 00:00');
     }
 
     // Comment link aff trong lúc chờ (1 lượt / khung). Hết khung mà chưa rảnh thì bỏ, sang khung kế

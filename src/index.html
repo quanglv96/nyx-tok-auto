@@ -66,6 +66,7 @@
         .plan div { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; font-size: 12px; font-variant-numeric: tabular-nums; }
         .plan .done { color: var(--ok); }
         .plan .skip { color: var(--muted); text-decoration: line-through; }
+        .plan .free { color: var(--muted); }
         label.check { color: var(--text); display: flex; align-items: center; gap: 6px; margin: 6px 0; }
         label.check input { width: auto; }
         .hour-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); gap: 6px; margin: 6px 0; }
@@ -156,6 +157,8 @@
     <aside>
         <h2>Lịch đã lên</h2>
         <div id="plan" class="plan"><span class="hint">Chưa có lịch — bật Lịch đăng / Human action / Comment link aff rồi bấm Bắt đầu.</span></div>
+        <h2>Lịch tổng trong ngày</h2>
+        <div id="dayOverview" class="plan"></div>
     </aside>
     <section>
         <!-- ================= ĐĂNG VIDEO FACEBOOK (luồng crawl → đăng) ================= -->

@@ -3,7 +3,7 @@
 import fs from 'fs';
 import path from 'path';
 import {bus, log, logOk, logWarn, logError} from './logger.js';
-import {IdStore, parseSchedule, planDay, shuffle, fmtTime} from './pipeline.js';
+import {IdStore, parseSchedule, planDay, shuffle, fmtTime, dayStart, nextMidnight} from './pipeline.js';
 import {parseInput, fetchUserPosts, fetchDetail, cachedSearch} from './crawlers/douyin.js';
 import {douyinHeaders} from './douyinFetch.js';
 import {localizeOne} from './douyin-localize.js';
@@ -128,23 +128,29 @@ export class TiktokScheduler {
     }
 
     async #runDay() {
-        const day = planDay(this.slots, this.now(), this.state.after, this.rand);
-        if (!day.length) throw new Error('Không lên được lịch đăng TikTok');
-        log(TAG, `🗓️ Hẹn ${day.length} lượt đăng TikTok: ${day.map(s => fmtTime(s.at)).join(', ')}`);
+        const now = this.now();
+        const day = planDay(this.slots, now, this.state.after, this.rand);
         const entries = day.map(s => ({at: s.at, status: 'pending', text: PLAN_TEXT}));
-        const cutoff = this.now() - DAY_MS;
-        this.plan = this.plan.filter(e => e.at > cutoff).concat(entries);
+        const today = dayStart(now);
+        this.plan = this.plan.filter(e => e.at >= today).concat(entries); // BR-6: chỉ giữ mục hôm nay
         this.#emitPlan();
+        if (!day.length) { // BR-5
+            log(TAG, '🌙 Hôm nay hết khung giờ đăng TikTok — chờ tới 00:00 để lên lịch ngày mới');
+            await this.#sleepUntil(nextMidnight(now));
+            if (this.running) this.planHuman();
+            return;
+        }
+        log(TAG, `🗓️ Hẹn ${day.length} lượt đăng TikTok: ${day.map(s => fmtTime(s.at)).join(', ')}`);
         for (const [i, slot] of day.entries()) {
             await this.#sleepUntil(slot.at);
             if (!this.running) return;
             this.state.after = slot.start;
             this.saveState();
             let posted = false;
-            if (this.now() > slot.end + LATE_MS) {
-                // BR-11: máy ngủ / video trước chạy lâu → bỏ khung, không đăng dồn
-                logWarn(TAG, `Khung ${fmtTime(slot.start)} đã quá giờ — bỏ`);
-                await this.#notify(`⏭️ Bỏ khung đăng TikTok ${fmtTime(slot.start)}\nLý do: đã quá giờ kết thúc khung`);
+            if (this.now() >= nextMidnight(slot.start)) {
+                // FEAT-029 BR-7, BR-8: video trước chạy quá giờ kết thúc khung vẫn đăng; chỉ bỏ khi đã qua ngày
+                logWarn(TAG, `Khung ${fmtTime(slot.start)} đã qua ngày — bỏ`);
+                await this.#notify(`⏭️ Bỏ khung đăng TikTok ${fmtTime(slot.start)}\nLý do: đã qua ngày`);
             } else {
                 posted = await this.runSlot(slot, day.length - i - 1);
             }

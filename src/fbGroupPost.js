@@ -4,7 +4,7 @@
 import fs from 'fs';
 import path from 'path';
 import {bus, log, logOk, logWarn, logError} from './logger.js';
-import {parseSchedule, planDay, fmtTime} from './pipeline.js';
+import {parseSchedule, planDay, fmtTime, dayStart, nextMidnight} from './pipeline.js';
 import {humanSession} from './human.js';
 
 const TAG = 'FBGROUP';
@@ -209,6 +209,7 @@ export async function exclusiveRound(cfg, deps) {
     if (!await waitTurn(getPipeline, {isRunning, sleep})) return null;
     let ctx = null;
     try {
+        if (deps.expired?.()) return {expired: true}; // lịch hằng ngày: tới lượt đã qua ngày → nhả cờ, không đăng
         ctx = await openCtx();
         return await runRound(ctx, cfg, deps);
     } catch (err) {
@@ -268,20 +269,29 @@ export class GroupScheduler {
         log(TAG, '▶️ Bắt đầu lịch đăng group');
         try {
             while (this.running) {
+                const now = this.now();
                 const plan = this.nextPlan();
-                if (!plan.length) throw new Error('Không lên được lịch đăng group');
-                log(TAG, `🗓️ Hẹn ${plan.length} lượt đăng group: ${plan.map(s => fmtTime(s.at)).join(', ')}`);
                 const entries = plan.map(s => ({at: s.at, status: 'pending', text: PLAN_TEXT}));
-                const cutoff = this.now() - DAY_MS;
-                this.plan = this.plan.filter(e => e.status === 'pending' || e.at > cutoff).concat(entries);
+                const today = dayStart(now);
+                this.plan = this.plan.filter(e => e.at >= today).concat(entries); // BR-6: chỉ giữ mục hôm nay
                 this.#emitPlan();
+                if (!plan.length) { // BR-5
+                    log(TAG, '🌙 Hôm nay hết khung giờ đăng group — chờ tới 00:00 để lên lịch ngày mới');
+                    await this.#sleepUntil(nextMidnight(now));
+                    continue;
+                }
+                log(TAG, `🗓️ Hẹn ${plan.length} lượt đăng group: ${plan.map(s => fmtTime(s.at)).join(', ')}`);
                 for (const [i, s] of plan.entries()) {
                     await this.#sleepUntil(s.at);
                     if (!this.running) break;
                     this.after = s.start;
                     log(TAG, `▶️ Tới lượt đăng group (hẹn ${fmtTime(s.at)})`);
-                    await exclusiveRound(this.cfg, {...this.deps, isRunning: () => this.running, sleep: ms => this.#sleep(ms), rand: this.rand});
-                    entries[i].status = 'done';
+                    // BR-8: chờ luồng video tới qua 00:00 của ngày khung → bỏ lượt
+                    const expired = () => this.now() >= nextMidnight(s.start);
+                    const res = await exclusiveRound(this.cfg, {...this.deps, isRunning: () => this.running, sleep: ms => this.#sleep(ms),
+                        rand: this.rand, expired});
+                    if (res?.expired) logWarn(TAG, `Bỏ lượt đăng group hẹn ${fmtTime(s.at)}: đã qua ngày`);
+                    entries[i].status = res?.expired ? 'skip' : 'done';
                     this.#emitPlan();
                 }
             }

@@ -1,4 +1,5 @@
 const {ipcRenderer} = require('electron');
+const {dayOverview} = require('./dayOverview.cjs');
 
 const $ = id => document.getElementById(id);
 
@@ -179,13 +180,15 @@ for (const id of ['tiktokEnabled', 'fbEnabled']) $(id).onchange = () => { syncPl
 
 // Khung giờ đăng / lướt: 24 ô tick theo giờ, lưu vào field dạng "05:00-06:00, 12:00-13:00" (mỗi ô 1 video / 1 phiên)
 const pad = h => `${String(h % 24).padStart(2, '0')}:00`;
-function hourGrid(gridId, field, countId) {
+// name/toggle: tên lịch và ô bật lịch (không có = luôn bật) cho "Lịch tổng trong ngày" (FEAT-029 BR-2)
+function hourGrid(gridId, field, countId, name, toggle) {
     const boxes = Array.from({length: 24}, (_, h) => Object.assign(document.createElement('input'), {type: 'checkbox', value: h}));
     const sync = () => {
         const on = boxes.filter(b => b.checked).map(b => `${pad(+b.value)}-${pad(+b.value + 1)}`);
         $(field).value = on.join(', ');
         $(countId).replaceChildren('Đã chọn ', Object.assign(document.createElement('b'), {textContent: `${on.length} giờ`}),
             on.length ? `: ${on.join(' · ')}` : ' — chưa tick giờ nào');
+        renderDayOverview();
     };
     $(gridId).replaceChildren(...boxes.map(box => {
         box.onchange = () => { sync(); call('save-config', readForm()); };
@@ -203,11 +206,25 @@ function hourGrid(gridId, field, countId) {
         boxes.forEach(box => box.checked = hit(box.value * 60) || hit(box.value * 60 + 1440));
         sync();
     };
-    return {field, load};
+    const hours = () => boxes.filter(b => b.checked).map(b => +b.value);
+    return {field, load, name, toggle, hours};
 }
-const HOUR_GRIDS = [hourGrid('hourGrid', 'scheduleTimes', 'hourCount'), hourGrid('humanHourGrid', 'humanTimes', 'humanHourCount'),
-    hourGrid('commentHourGrid', 'fbCommentTimes', 'commentHourCount'), hourGrid('groupHourGrid', 'fbGroupTimes', 'groupHourCount'),
-    hourGrid('tiktokHourGrid', 'douyinTimes', 'tiktokHourCount'), hourGrid('tiktokHumanHourGrid', 'douyinHumanTimes', 'tiktokHumanHourCount')];
+const HOUR_GRIDS = [hourGrid('hourGrid', 'scheduleTimes', 'hourCount', 'Đăng video', 'scheduleEnabled'),
+    hourGrid('humanHourGrid', 'humanTimes', 'humanHourCount', 'Lướt FB/XHS', 'humanEnabled'),
+    hourGrid('commentHourGrid', 'fbCommentTimes', 'commentHourCount', 'Comment aff', 'fbCommentEnabled'),
+    hourGrid('groupHourGrid', 'fbGroupTimes', 'groupHourCount', 'Đăng group'),
+    hourGrid('tiktokHourGrid', 'douyinTimes', 'tiktokHourCount', 'Đăng TikTok'),
+    hourGrid('tiktokHumanHourGrid', 'douyinHumanTimes', 'tiktokHumanHourCount', 'Lướt TikTok', 'douyinHumanEnabled')];
+
+// FEAT-029 BR-1…BR-3: "Lịch tổng trong ngày" dựng từ form hiện tại, đổi ngay khi tick giờ / bật tắt lịch (chưa cần Lưu)
+function renderDayOverview() {
+    const rows = dayOverview(HOUR_GRIDS.map(g => ({name: g.name, enabled: !g.toggle || $(g.toggle).checked, hours: g.hours()})));
+    $('dayOverview').replaceChildren(...rows.map((names, h) => Object.assign(document.createElement('div'), {
+        className: names.length ? '' : 'free',
+        textContent: `${pad(h)} ${names.join(' · ') || '—'}`,
+    })));
+}
+HOUR_GRIDS.forEach(g => g.toggle && $(g.toggle).addEventListener('change', renderDayOverview));
 
 $('btnSave').onclick = $('btnSaveCommon').onclick = $('btnGroupSave').onclick = $('btnTiktokSave').onclick =
     async e => {
