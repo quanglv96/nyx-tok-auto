@@ -20,11 +20,11 @@ const sample = (arr, k, rand) => {
     return out;
 };
 
-// "2-5" → [2, 5]; "5-2" → [2, 5]; "3" → [3, 3]; sai → mặc định 2-5
-export function parseCount(str) {
+// "2-5" → [2, 5]; "5-2" → [2, 5]; "3" → [3, 3]; sai → def (mặc định 2-5)
+export function parseCount(str, def = DEFAULT_COUNT) {
     const m = /^\s*(\d+)\s*(?:-\s*(\d+))?\s*$/.exec(String(str ?? ''));
     const a = m && +m[1], b = m && (m[2] ? +m[2] : a);
-    if (!a || !b) return [...DEFAULT_COUNT];
+    if (!a || !b) return [...def];
     return [Math.min(a, b), Math.max(a, b)];
 }
 

@@ -13,6 +13,7 @@ import {ChannelStore, pickBackfill, enqueueNew, loadQueue, saveQueue} from './do
 import {uploadToTiktok} from './tiktok.js';
 import {sendTelegram} from './telegram.js';
 import {humanSession, parseMinutes} from './human.js';
+import {followUsers} from './tiktokFollow.js';
 
 const TAG = 'DOUYIN';
 const DAY_MS = 86_400_000;
@@ -21,6 +22,7 @@ const TRIES = 3;                      // mỗi khung thử tối đa 3 video cù
 const PRODUCT_SEARCH_MAX = 20;
 const PLAN_TEXT = 'Đăng TikTok (Douyin)';
 const HUMAN_TEXT = 'Lướt TikTok';
+const FOLLOW_TEXT = 'Follow TikTok';
 const KIND_TEXT = {product: 'video sản phẩm', vlog: 'video crawl từ kênh'};
 
 const splitList = (text, re) => [...new Set(String(text ?? '').split(re).map(s => s.trim()).filter(Boolean))];
@@ -56,12 +58,12 @@ export function checkHumanConfig(cfg) {
 
 export class TiktokScheduler {
     // thay được trong test
-    io = {fetchUserPosts, fetchDetail, cachedSearch, douyinHeaders, localizeOne, uploadToTiktok, sendTelegram, humanSession};
+    io = {fetchUserPosts, fetchDetail, cachedSearch, douyinHeaders, localizeOne, uploadToTiktok, sendTelegram, humanSession, followUsers};
     running = false;
     plan = []; // {at, status, text} cho "Lịch đã lên"
     lastError = null; // lỗi gần nhất trong khung đang chạy → lý do bỏ khung
     lastCause = null; // lỗi gốc của lastError → runOnce ném lại, giữ được DouyinSessionError
-    humanSlot = null; // phiên lướt TikTok kế tiếp (1 mục trong plan)
+    humanSlot = null; // phiên lướt TikTok hoặc lượt follow kế tiếp (1 mục trong plan)
     #lock = Promise.resolve(); // kiểm kênh và lượt đăng dùng chung Chrome Douyin → chạy tuần tự
     #wake = null;
 
@@ -106,7 +108,7 @@ export class TiktokScheduler {
         const off = onDayPlanChange(() => this.#wake?.()); // AC-2: đổi bảng tổng → lên lại ngay
         try {
             this.env = await this.deps.getEnv();
-            skipPast(this.cfg, ['tiktok', this.humanOn && 'human-tiktok'], this.now(), this.rand);
+            skipPast(this.cfg, ['tiktok', 'follow', this.humanOn && 'human-tiktok'], this.now(), this.rand);
             if (this.running) this.startChannelCheck();
             while (this.running) await this.#runDay();
         } catch (err) {
@@ -126,7 +128,7 @@ export class TiktokScheduler {
 
     // T-36: mục của lịch này trong lịch ngày chung (BR-6: chỉ hôm nay) → this.plan; trả lượt đăng chưa chạy
     #day() {
-        const kinds = ['tiktok', this.humanOn && 'human-tiktok'];
+        const kinds = ['tiktok', 'follow', this.humanOn && 'human-tiktok'];
         this.plan = getDayPlan(this.cfg, this.now(), this.rand).filter(e => kinds.includes(e.kind));
         return this.plan.filter(e => e.kind === 'tiktok' && e.status === 'pending');
     }
@@ -237,12 +239,12 @@ export class TiktokScheduler {
         }
     }
 
-    // T-38: phiên lướt TikTok kế tiếp = mục 'human-tiktok' chưa chạy của lịch ngày chung (giờ Trống, BR-10)
-    // (tắt lướt thì plan không có mục này → null) và phát "Lịch đã lên"
+    // T-38: phiên lướt TikTok hoặc lượt follow (FEAT-030) kế tiếp = mục chưa chạy sớm nhất của lịch ngày chung
+    // (giờ Trống, BR-10; tắt cả hai thì plan không có mục này → null) và phát "Lịch đã lên"
     planHuman() {
         this.#day();
-        const next = this.plan.find(e => e.kind === 'human-tiktok' && e.status === 'pending') ?? null;
-        if (next && next !== this.humanSlot) log(TAG, `🧍 Hẹn lướt TikTok lúc ${fmtTime(next.at)}`);
+        const next = this.plan.find(e => e.kind !== 'tiktok' && e.status === 'pending') ?? null;
+        if (next && next !== this.humanSlot) log(TAG, `🧍 Hẹn ${next.kind === 'follow' ? 'follow' : 'lướt'} TikTok lúc ${fmtTime(next.at)}`);
         this.humanSlot = next;
         this.#emitPlan();
     }
@@ -253,6 +255,7 @@ export class TiktokScheduler {
         const slot = this.humanSlot;
         this.#day();
         if (!this.plan.includes(slot) || slot.status !== 'pending') return this.planHuman(); // giờ này vừa đổi trên bảng tổng
+        if (slot.kind === 'follow') return this.followTurn(slot);
         const res = await runJob('Lướt TikTok', () => this.#withLock(async () => {
             if (!this.running) return null;
             const [lo, hi] = this.humanMinutes;
@@ -271,6 +274,33 @@ export class TiktokScheduler {
         slot.status = res?.expired ? 'skip' : res;
         saveDayPlan();
         this.planHuman();
+    }
+
+    // FEAT-030 T-21: 1 lượt follow qua hàng đợi chung rồi khoá Chrome Douyin. Bỏ tích lúc đang chờ thì không chạy (BR-9);
+    // ghi 'done' trước khi chạy để tắt/bật ô tích giữa lượt không bốc thêm lượt (D-5). Lỗi không làm dừng lịch đăng
+    async followTurn(slot) {
+        const planned = () => this.#day() && this.plan.includes(slot);
+        const res = await runJob(FOLLOW_TEXT, () => this.#withLock(async () => {
+            if (!this.running || !planned()) return;
+            slot.status = 'done';
+            saveDayPlan();
+            try {
+                const {reason} = await this.io.followUsers(await this.deps.openCtx(), this.cfg,
+                    {notify: text => this.#notify(text), isRunning: () => this.running, rand: this.rand});
+                if (reason) slot.status = 'skip';
+            } catch (err) {
+                slot.status = 'skip';
+                if (!this.running) return;
+                logWarn(TAG, `Lượt follow TikTok lỗi: ${err.message}`);
+                await this.#notify(`❌ Lượt Follow TikTok lỗi\n${err.message}`);
+            }
+        }), {deadline: nextMidnight(slot.start), now: this.now, valid: planned});
+        if (res?.expired) {
+            slot.status = 'skip';
+            logWarn(TAG, `Bỏ lượt follow TikTok hẹn ${fmtTime(slot.at)}: đã qua ngày`);
+        }
+        saveDayPlan();
+        if (this.running) this.planHuman();
     }
 
     // Mỗi kênh lấy trang đầu, video mới nhất chưa đăng vào hàng chờ; lỗi một kênh → log + Telegram, kênh khác vẫn kiểm
@@ -404,7 +434,7 @@ export class TiktokScheduler {
     #emitPlan() {
         bus.emit('douyinPlan', this.plan.map(e => (e.kind === 'tiktok'
             ? {at: e.at, status: e.status, text: PLAN_TEXT}
-            : {at: e.at, status: e.status, text: HUMAN_TEXT, human: true})));
+            : {at: e.at, status: e.status, text: e.kind === 'follow' ? FOLLOW_TEXT : HUMAN_TEXT, human: true})));
     }
 
     async #notify(text) {

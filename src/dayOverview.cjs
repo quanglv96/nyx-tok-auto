@@ -52,4 +52,4 @@ function dayCells(hours, entries, now) {
     }));
 }
 
-module.exports = {DAY_JOBS, LEGACY_KEYS, JOB_KEYS, jobAllowed, allowedHours, parseDayHours, formatDayHours, dayCells};
+module.exports = {DAY_JOBS, LEGACY_KEYS, JOB_KEYS, legacyHours, jobAllowed, allowedHours, parseDayHours, formatDayHours, dayCells};

@@ -132,6 +132,8 @@
                 <label class="check"><input type="checkbox" id="jobTiktok"> Đăng TikTok</label>
                 <label class="check"><input type="checkbox" id="jobGroup"> Đăng group</label>
                 <label class="check"><input type="checkbox" id="fbCommentEnabled"> Comment link aff</label>
+                <label class="check"><input type="checkbox" id="tiktokFollowEnabled"> Follow TikTok</label>
+                <div class="hint">Follow TikTok chỉ chạy khi lịch tab Đăng TikTok đang chạy (tab đó cần có kênh và từ khoá Douyin). App tự bốc giờ Trống, không chọn giờ trên lịch tổng. Từ khoá, số người, số lượt: tab Đăng TikTok → ⚙️ Cấu hình.</div>
                 <div class="hint">Tự lưu ngay. Việc không tích thì không chọn được ở tab 🗓️ Lịch tổng trong ngày và không chạy theo lịch; giờ đã chọn được nhớ, tích lại là trở về. Tab Đăng video đang chạy mà bỏ tích Đăng video (khi đang đăng liên tục) hoặc tích thêm Comment link aff thì bấm "Cập nhật lịch" ở tab lịch để áp dụng.</div>
                 <h3>Server dịch phụ đề (Việt hóa Douyin)</h3>
                 <label>URL server dịch</label>
@@ -399,8 +401,9 @@
                 <div class="row">
                     <input id="tDyHumanMin" type="number" min="1" value="3" style="max-width:90px" title="Số phút">
                     <button class="tbtn" data-test="human-tiktok">▶ Human TikTok</button>
+                    <button class="tbtn" data-test="tiktok-follow">▶ Follow TikTok</button>
                 </div>
-                <div class="hint">Lướt TikTok bằng Chrome Douyin trong số phút đã nhập, tỷ lệ like theo ⚙️ Cấu hình.</div>
+                <div class="hint">Lướt TikTok bằng Chrome Douyin trong số phút đã nhập, tỷ lệ like theo ⚙️ Cấu hình. ⚠️ "Follow TikTok" follow thật 1 lượt theo ⚙️ Cấu hình, không tính vào số lượt trong ngày.</div>
                 <h3>Test Douyin theo kênh</h3>
                 <div class="row">
                     <input id="tDyChannel" placeholder="Link kênh https://www.douyin.com/user/... hoặc mã kênh secUid">
@@ -438,6 +441,16 @@
                     <div><label>Tỷ lệ like (%)</label><input id="douyinHumanLikeRate" type="number" min="0" max="100"></div>
                 </div>
                 <div class="hint">Giờ Trống trên Lịch tổng trong ngày có thể là phiên lướt TikTok. Lướt bằng Chrome Douyin, chỉ khi lịch đang chạy; tới giờ mà việc khác đang chạy thì lướt ngay sau đó. Tối đa 3 like / phiên.</div>
+                <h3>➕ Follow TikTok</h3>
+                <label>Từ khoá tìm người dùng</label>
+                <input id="tiktokFollowKeyword" placeholder="1000 flow">
+                <div class="grid2">
+                    <div><label>Số người mỗi lượt (vd 3-5)</label><input id="tiktokFollowCount" placeholder="3-5"></div>
+                    <div><label>Số lượt mỗi ngày (vd 1-2)</label><input id="tiktokFollowTurns" placeholder="1-2"></div>
+                </div>
+                <label>Khoảng giờ được chạy (vd 08:00-23:00)</label>
+                <input id="tiktokFollowHours" placeholder="08:00-23:00">
+                <div class="hint">Bật / tắt ở <b>⚙️ Cấu hình chung</b> → Việc ưu tiên được chạy. App tự bốc giờ Trống ngẫu nhiên trong khoảng giờ. Đổi số lượt mỗi ngày: áp dụng từ ngày mai nếu hôm nay đã bốc. Đổi từ khoá, số người: áp dụng từ lần Chạy lịch sau.</div>
                 <h3>🎙️ Giọng lồng tiếng</h3>
                 <label class="check"><input type="checkbox" id="dubEnabled"> Lồng tiếng Việt sau khi in sub</label>
                 <div class="row">

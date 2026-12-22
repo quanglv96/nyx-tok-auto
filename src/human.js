@@ -210,7 +210,7 @@ async function pickNearCenter(page, sel, {minSize = 0, once = false, labels = nu
     return found ? page.locator(`[data-ntt-pick="${id}"]`) : null;
 }
 
-async function humanClick(page, loc) {
+export async function humanClick(page, loc) {
     const box = await loc.boundingBox().catch(() => null);
     if (!box) return false;
     const x = box.x + box.width * rnd(0.3, 0.7), y = box.y + box.height * rnd(0.3, 0.7);

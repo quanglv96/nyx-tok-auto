@@ -152,6 +152,19 @@ test('FEAT-029 TC-8, TC-9 Pipeline: Bắt đầu sau giờ cuối → log hết 
     });
 });
 
+test('FEAT-030 TC-25 tab Đăng video, Đăng group chạy một mình → lượt follow tới giờ không tự chạy, không hiện trong lịch của tab đó', async t => {
+    const cfg = {dayHours: '12=comment', fbCommentEnabled: true, tiktokFollowEnabled: true, tiktokFollowTurns: '1', tiktokFollowHours: '10:00-11:00'};
+    await withPipeline(t, day(17, 9), cfg, async ({p, plans, logs, advance}) => {
+        await advance(2 * 3600_000);
+        assert.ok(plans.flat().every(e => e.text === 'Comment link aff'));
+        assert.ok(!has(logs, /follow/i));
+        const follow = getDayPlan(p.cfg).filter(e => e.kind === 'follow');
+        assert.deepEqual(follow.map(e => e.status), ['pending']);
+        const group = {cfg: p.cfg, now: Date.now, rand: Math.random};
+        assert.deepEqual(GroupScheduler.prototype.nextPlan.call(group), []);
+    });
+});
+
 test('FEAT-029 TC-26, AC-13 Pipeline: comment bị chờ quá hết giờ hẹn vì việc khác chạy lâu → vẫn chạy khi rảnh, không bỏ', async t => {
     let release;
     await withPipeline(t, day(17, 10), {dayHours: '10=comment', fbCommentEnabled: true}, async ({plans, logs, advance}) => {

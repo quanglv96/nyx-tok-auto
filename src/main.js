@@ -26,6 +26,8 @@ import {commentReels} from './fbComment.js';
 import {GroupScheduler, testRound, stopTestRound} from './fbGroupPost.js';
 import {TiktokScheduler} from './tiktokSchedule.js';
 import {setDayConfig} from './dayPlan.js';
+import {followUsers} from './tiktokFollow.js';
+import {runJob} from './jobQueue.js';
 import {setupAutoUpdater} from './updater.js';
 import {VERSION} from './version.js';
 
@@ -283,6 +285,14 @@ ipcMain.handle('test-fb-comment', (_, cfg) => runTest('Comment link aff', async 
     const conf = {...loadConfig(), ...cfg};
     return commentReels(ctx, conf, await loadLinks(conf), {notify: text => sendTelegram(conf, text).catch(() => {}), isRunning: () => testRunning});
 }));
+// FEAT-030: follow THẬT 1 lượt bằng Chrome tab Đăng TikTok, cfg từ form; xếp hàng chung với các việc theo lịch
+ipcMain.handle('test-tiktok-follow', (_, cfg) => runTest('Follow TikTok', async ctx => {
+    const conf = {...loadConfig(), ...cfg};
+    const res = await runJob('Follow TikTok (chạy thử)', () => followUsers(ctx, conf,
+        {notify: text => sendTelegram(conf, text).catch(() => {}), isRunning: () => testRunning}), {valid: () => testRunning});
+    if (res.dropped) throw new Error('Đã dừng');
+    return res;
+}, douyinChrome));
 // FEAT-023 LOGIC-01: gọi thử API admin bằng giá trị form (chưa cần Lưu), không mở Chrome, không ghi link.update
 ipcMain.handle('test-aff-api', (_, cfg) =>
     runTest('Test API admin', () => testAdminApi({...loadConfig(), ...cfg}), async () => null));

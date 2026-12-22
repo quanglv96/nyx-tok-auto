@@ -1,6 +1,15 @@
 import test, {afterEach} from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import {scrollToBottom, ensurePostButtonInView} from '../src/tiktok.js';
+import {followUsers, blockedReason, loadFollowed, saveFollowed} from '../src/tiktokFollow.js';
+import {followTurns, followWindow, getDayPlan, pickFollowHours, saveDayPlan, setDayConfig, skipPast} from '../src/dayPlan.js';
+import {TiktokScheduler} from '../src/tiktokSchedule.js';
+import {parseCount} from '../src/fbComment.js';
+import {runJob} from '../src/jobQueue.js';
+import {bus} from '../src/logger.js';
 
 const VW = 1520;
 const VH = 800;
@@ -112,4 +121,412 @@ test('scrollToBottom bỏ qua tổ tiên không cuộn được (overflow visibl
     const {page} = fakePage({container, btnY: 1900});
     await scrollToBottom(page);
     assert.equal(container.scrollTop, 0);
+});
+
+// ================= FEAT-030: Follow TikTok =================
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ntt-follow-'));
+const at = (h, m = 0, d = 17) => new Date(2026, 11, d, h, m).getTime();
+const hourOf = e => new Date(e.start).getHours();
+const tick = async (n = 30) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
+const src = f => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
+afterEach(() => { setDayConfig(null); });
+
+// Trang tìm người dùng giả. people: [[tên, chữ trên nút]]; shown = số thẻ có sẵn, mỗi lần cuộn thêm bấy nhiêu;
+// onClick(card, web): việc xảy ra khi bấm nút (mặc định nút đổi thành "Đang Follow"); landing = trang thật khi mở URL
+function fakeTiktok(people, {shown = 99, onClick = card => { card.text = 'Đang Follow'; }, landing, captcha = false} = {}) {
+    const cards = people.map(([user, text]) => ({user, text}));
+    const web = {url: '', visible: 0, clicks: [], scrolls: 0, opened: [], closed: false, captcha, notes: []};
+    const page = {
+        goto: async u => { web.opened.push(u); web.url = landing ?? u; web.visible = shown; },
+        url: () => web.url,
+        $$eval: async (_, fn) => (web.url.includes('/search/user') ? fn(cards.slice(0, web.visible).map(c => ({
+            getAttribute: () => `/@${c.user}`,
+            querySelector: () => (c.text === null ? null : {textContent: ` ${c.text} `}),
+        }))) : []),
+        evaluate: async () => web.captcha,
+        mouse: {wheel: async () => { web.scrolls++; web.visible += shown; }},
+        locator: sel => ({first: () => ({
+            card: cards.find(c => sel.startsWith(`a[href="/@${c.user}"]`)), count: async () => 1, scrollIntoViewIfNeeded: async () => {},
+        })}),
+        close: async () => { web.closed = true; },
+    };
+    const run = (cfg = {}, opts = {}) => followUsers({newPage: async () => page}, {dataDir: web.dir ??= tmp(), ...cfg}, {
+        notify: async text => { web.notes.push(text); }, wait: async () => {}, stepMs: 0,
+        click: async (_, btn) => { web.clicks.push(btn.card.user); onClick(btn.card, web); return true; }, ...opts,
+    });
+    return {web, page, run};
+}
+const strangers = n => Array.from({length: n}, (_, i) => [`user.${i}`, 'Follow']);
+
+test('FEAT-030 TC-1 khoảng 3-5 → follow đúng 3 đến 5 người khác nhau, ghi lịch sử, mở đúng trang tìm kiếm', async () => {
+    for (const [rand, n] of [[0, 3], [0.5, 4], [0.999, 5]]) {
+        const {web, run} = fakeTiktok(strangers(8));
+        assert.deepEqual(await run({tiktokFollowCount: '3-5', tiktokFollowKeyword: '1000 flow'}, {rand: () => rand}), {count: n, reason: null});
+        assert.equal(new Set(web.clicks).size, n);
+        assert.equal(web.clicks.length, n);
+        assert.deepEqual(Object.keys(loadFollowed(web.dir)), web.clicks);
+        assert.equal(web.opened[0], 'https://www.tiktok.com/search/user?q=1000%20flow');
+        assert.equal(web.closed, true);
+    }
+});
+
+test('FEAT-030 TC-2 cần 5, cuộn hết chỉ có 2 → follow 2, cuộn có giới hạn, không lỗi', async () => {
+    const {web, run} = fakeTiktok(strangers(2), {shown: 1});
+    assert.deepEqual(await run({tiktokFollowCount: '5'}), {count: 2, reason: null});
+    assert.equal(web.scrolls, 5);
+    assert.deepEqual(web.notes, []);
+});
+
+test('FEAT-030 TC-3 không có kết quả → 0 người, log cảnh báo', async () => {
+    const logs = [];
+    const on = e => logs.push(e.msg);
+    bus.on('log', on);
+    try {
+        assert.deepEqual(await fakeTiktok([]).run(), {count: 0, reason: null});
+    } finally {
+        bus.off('log', on);
+    }
+    assert.ok(logs.some(m => /Không thấy người nào chưa follow/.test(m)));
+});
+
+test('FEAT-030 TC-4 bấm Follow làm trang chuyển sang hồ sơ → mở lại danh sách, cuộn tìm lại, không bấm lại người đó', async () => {
+    const {web, run} = fakeTiktok(strangers(3), {shown: 1, onClick: (card, w) => {
+        card.text = 'Đang Follow';
+        w.url = `https://www.tiktok.com/@${card.user}`;
+    }});
+    assert.equal((await run({tiktokFollowCount: '3'})).count, 3);
+    assert.deepEqual(web.clicks, ['user.0', 'user.1', 'user.2']);
+    assert.equal(web.opened.length, 4);
+});
+
+test('FEAT-030 TC-5 chỉ bấm nút "Follow", "Follow lại", "Follow back"; bỏ người đang follow, bạn bè và người có trong lịch sử', async () => {
+    const {web, run} = fakeTiktok([['a', 'Đang Follow'], ['b', 'Bạn bè'], ['c', 'Follow lại'], ['old', 'Follow'], ['d', 'Follow back'],
+        ['e', 'Following'], ['f', 'Follow'], ['g', null]]);
+    web.dir = tmp();
+    saveFollowed(web.dir, {old: '2026-12-01T00:00:00.000Z'});
+    assert.equal((await run({tiktokFollowCount: '5'})).count, 3);
+    assert.deepEqual(web.clicks, ['c', 'd', 'f']);
+    assert.deepEqual(Object.keys(loadFollowed(web.dir)), ['old', 'c', 'd', 'f']);
+});
+
+test('FEAT-030 lịch sử hỏng → coi như rỗng, vẫn follow', async () => {
+    const {web, run} = fakeTiktok(strangers(1));
+    web.dir = tmp();
+    fs.writeFileSync(path.join(web.dir, 'followed_users.json'), '{hỏng');
+    assert.equal((await run()).count, 1);
+});
+
+test('FEAT-030 TC-9 trang chuyển tới /login (lúc mở hoặc sau khi bấm) → dừng, đúng 1 Telegram', async () => {
+    const login = 'https://www.tiktok.com/login?redirect_url=x';
+    const closed = fakeTiktok(strangers(3), {landing: login});
+    assert.match((await closed.run()).reason, /chưa đăng nhập/);
+    assert.deepEqual([closed.web.clicks.length, closed.web.notes.length], [0, 1]);
+    const later = fakeTiktok(strangers(3), {onClick: (_, w) => { w.url = login; }});
+    assert.match((await later.run()).reason, /chưa đăng nhập/);
+    assert.deepEqual([later.web.clicks.length, later.web.notes.length], [1, 1]);
+});
+
+test('FEAT-030 TC-10 nút không đổi trạng thái 2 người liên tiếp → dừng, đúng 1 Telegram', async () => {
+    const {web, run} = fakeTiktok(strangers(6), {onClick: () => {}});
+    const r = await run({tiktokFollowCount: '5'});
+    assert.equal(r.count, 0);
+    assert.match(r.reason, /không đổi 2 người liên tiếp/);
+    assert.deepEqual([web.clicks.length, web.notes.length], [2, 1]);
+    assert.deepEqual(loadFollowed(web.dir), {});
+});
+
+test('FEAT-030 TC-26 người 1 không đổi, người 2 đổi, người 3 không đổi → không dừng, lấy người khác bù cho đủ', async () => {
+    const {web, run} = fakeTiktok(strangers(8), {onClick: card => {
+        if (!['user.0', 'user.2'].includes(card.user)) card.text = 'Đang Follow';
+    }, shown: 8});
+    assert.deepEqual(await run({tiktokFollowCount: '3'}), {count: 3, reason: null});
+    assert.deepEqual(web.clicks, ['user.0', 'user.1', 'user.2', 'user.3', 'user.4']);
+    assert.deepEqual(web.notes, []);
+});
+
+test('FEAT-030 TC-12 Dừng sau người thứ 1 → không bấm người thứ 2', async () => {
+    let running = true;
+    const {web, run} = fakeTiktok(strangers(5), {onClick: card => { card.text = 'Đang Follow'; running = false; }});
+    assert.deepEqual(await run({tiktokFollowCount: '3'}, {isRunning: () => running}), {count: 1, reason: null});
+    assert.deepEqual(web.clicks, ['user.0']);
+
+    running = true;
+    const late = fakeTiktok(strangers(5));
+    const locator = late.page.locator;
+    late.page.locator = sel => ({first: () => ({...locator(sel).first(), scrollIntoViewIfNeeded: async () => { running = false; }})});
+    assert.equal((await late.run({}, {isRunning: () => running})).count, 0);
+    assert.deepEqual(late.web.clicks, []); // Dừng lúc đang cuộn tới nút
+});
+
+test('FEAT-030 TC-23 blockedReason: khung captcha đang hiển thị → có lý do; khung ẩn hoặc trang thường → null', async () => {
+    const page = {url: () => 'https://www.tiktok.com/search/user?q=login', evaluate: async (fn, arg) => fn(arg)};
+    const frame = (size, visibility) => ({getBoundingClientRect: () => ({width: size, height: size}), visibility});
+    globalThis.getComputedStyle = el => el;
+    for (const [els, expected] of [[[], null], [[frame(0, 'visible'), frame(300, 'hidden')], null], [[frame(300, 'visible')], 'TikTok hiện captcha']]) {
+        globalThis.document = {querySelectorAll: () => els};
+        assert.equal(await blockedReason(page), expected);
+    }
+});
+
+// ---------- Lịch ngày ----------
+const dayCfg = (extra = {}) => ({dataDir: tmp(), dayHours: '', tiktokFollowEnabled: true, tiktokFollowTurns: '2',
+    tiktokFollowHours: '08:00-23:00', ...extra});
+const follows = plan => plan.filter(e => e.kind === 'follow');
+
+test('FEAT-030 TC-6 khoảng "1-2" → chỉ ra 1 hoặc 2 lượt', () => {
+    const got = new Set();
+    for (let r = 0; r < 1; r += 0.01) got.add(followTurns({tiktokFollowTurns: '1-2'}, 'd', null, () => r).turns);
+    assert.deepEqual([...got], [1, 2]);
+});
+
+test('FEAT-030 TC-15 số người, số lượt, khoảng giờ sai hoặc trống → dùng mặc định', () => {
+    const hours = Array.from({length: 15}, (_, i) => i + 8); // 8…22
+    for (const bad of ['', undefined, 'abc', '08:00-', '25:00-26:00', '8h-9h']) {
+        assert.deepEqual(followWindow({tiktokFollowEnabled: true, tiktokFollowHours: bad}), hours, String(bad));
+    }
+    assert.deepEqual(followWindow({tiktokFollowEnabled: true, tiktokFollowHours: '09:00-11:00'}), [9, 10]);
+    assert.equal(followWindow({tiktokFollowHours: '09:00-11:00'}), null);
+    for (const bad of ['', 'x', '0']) {
+        assert.deepEqual(parseCount(bad, [3, 5]), [3, 5]);
+        assert.deepEqual(parseCount(bad), [2, 5]); // comment link aff giữ mặc định cũ
+        assert.equal(followTurns({tiktokFollowTurns: bad}, 'd', null, () => 0.99).turns, 2);
+    }
+});
+
+test('FEAT-030 TC-18 mọi giá trị ngẫu nhiên → lượt chỉ ở giờ Trống trong khoảng, không trùng giờ, phiên lướt giữ các giờ còn lại', () => {
+    for (let r = 0; r < 1; r += 0.05) {
+        const plan = getDayPlan(dayCfg({dayHours: '9=post,12=tiktok', tiktokFollowHours: '09:00-14:00', humanEnabled: true, humanFacebook: true}),
+            at(7), () => r);
+        const hours = follows(plan).map(hourOf);
+        assert.equal(new Set(hours).size, 2);
+        assert.ok(hours.every(h => [10, 11, 13].includes(h)), String(hours));
+        assert.ok(follows(plan).every(e => e.at >= e.start && e.at < e.end));
+        assert.equal(plan.length, 17); // 7…23, mỗi giờ đúng 1 mục
+    }
+});
+
+test('FEAT-030 TC-17 chỉ còn 1 giờ Trống mà cần 2 lượt → 1 lượt; không còn giờ nào → 0 lượt', () => {
+    assert.equal(follows(getDayPlan(dayCfg({dayHours: '9=post', tiktokFollowHours: '09:00-11:00'}), at(7))).length, 1);
+    assert.equal(follows(getDayPlan(dayCfg({tiktokFollowHours: '09:00-11:00'}), at(15))).length, 0);
+    const done = [{kind: 'human-fb', start: at(10), status: 'done'}];
+    assert.deepEqual(pickFollowHours(Array(24).fill(''), [10], done, 1, at(10)), []);
+});
+
+test('FEAT-030 TC-7 mở lại app, đổi bảng tổng, tắt/bật ô tích hai lần, sửa số lượt → tổng lượt trong ngày không tăng', () => {
+    const cfg = dayCfg();
+    const first = follows(getDayPlan(cfg, at(8))).map(e => e.at);
+    assert.equal(first.length, 2);
+    getDayPlan({dataDir: tmp(), dayHours: ''}, at(8)); // bộ nhớ chuyển sang lịch khác như vừa mở app
+    assert.deepEqual(follows(getDayPlan(cfg, at(8, 1))).map(e => e.at), first);
+    for (let i = 0; i < 2; i++) {
+        assert.equal(follows(getDayPlan({...cfg, tiktokFollowEnabled: false}, at(8, 2))).length, 0);
+        assert.equal(follows(getDayPlan(cfg, at(8, 3))).length, 2);
+    }
+    follows(getDayPlan(cfg, at(8, 4)))[0].status = 'done';
+    saveDayPlan();
+    getDayPlan({...cfg, tiktokFollowEnabled: false}, at(8, 5));
+    getDayPlan({dataDir: tmp(), dayHours: ''}, at(8, 5)); // tắt app lúc đang bỏ tích
+    const plan = follows(getDayPlan({...cfg, tiktokFollowTurns: '9'}, at(8, 6)));
+    assert.deepEqual(plan.map(e => e.status).sort(), ['done', 'pending']);
+});
+
+test('FEAT-030 TC-19 đặt Đăng video vào giờ follow đã bốc → chuyển sang giờ Trống khác, tổng không tăng', () => {
+    const cfg = dayCfg({tiktokFollowTurns: '1'});
+    const [old] = follows(getDayPlan(cfg, at(8)));
+    const plan = getDayPlan({...cfg, dayHours: `${hourOf(old)}=post`}, at(8, 1));
+    assert.equal(follows(plan).length, 1);
+    assert.notEqual(hourOf(follows(plan)[0]), hourOf(old));
+    assert.equal(plan.find(e => hourOf(e) === hourOf(old)).kind, 'post');
+});
+
+test('FEAT-030 TC-21 qua 00:00 → bốc lại số lượt và giờ cho ngày mới', () => {
+    const cfg = dayCfg({tiktokFollowTurns: '1-2'});
+    const today = follows(getDayPlan(cfg, at(8), () => 0));
+    today[0].status = 'done';
+    const next = follows(getDayPlan(cfg, at(0, 1, 18), () => 0.99));
+    assert.equal(today.length, 1);
+    assert.equal(next.length, 2);
+    assert.ok(next.every(e => new Date(e.at).getDate() === 18 && e.status === 'pending'));
+});
+
+test('FEAT-030 TC-24 ô tích tắt → lịch ngày và dayplan.json giống hệt khi không có khoá follow', () => {
+    const plan = extra => {
+        const cfg = {dataDir: tmp(), dayHours: '9=post', humanEnabled: true, humanFacebook: true, douyinHumanEnabled: true, ...extra};
+        let n = 0;
+        getDayPlan(cfg, at(7), () => (n++ % 10) / 10);
+        return fs.readFileSync(path.join(cfg.dataDir, 'dayplan.json'), 'utf8');
+    };
+    assert.equal(plan({tiktokFollowEnabled: false, tiktokFollowTurns: '2', tiktokFollowHours: '08:00-23:00'}), plan({}));
+});
+
+// ---------- Bộ lịch Đăng TikTok ----------
+function makeScheduler(clock, cfg = {}, follow = async () => ({count: 3, reason: null})) {
+    const p = new TiktokScheduler(dayCfg({douyinChannels: 'https://www.douyin.com/user/A', douyinKeywords: 'k1', tiktokFollowTurns: '1',
+        tiktokFollowHours: '09:00-10:00', ...cfg}), {openCtx: async () => 'dctx', getEnv: async () => ({}), now: () => clock.t, rand: () => 0});
+    p.calls = {follow: [], telegram: [], posts: 0};
+    Object.assign(p.io, {
+        fetchUserPosts: async () => [],
+        sendTelegram: async (_, text) => { p.calls.telegram.push(text); },
+        followUsers: async (ctx, c, o) => { p.calls.follow.push(ctx); return follow(ctx, c, o); },
+    });
+    p.runSlot = async () => { p.calls.posts++; return true; };
+    return p;
+}
+
+// Chạy lịch với đồng hồ giả: mỗi lần phát lịch thì nhảy tới mục chờ kế tiếp, hết mục chờ thì Dừng
+async function runDay(p, clock) {
+    const emits = [];
+    const on = list => {
+        emits.push(list);
+        if (!p.running) return;
+        const next = list.find(e => e.status === 'pending');
+        if (next) clock.t = Math.max(clock.t, next.at);
+        else p.stop();
+    };
+    bus.on('douyinPlan', on);
+    try {
+        await p.start();
+    } finally {
+        bus.off('douyinPlan', on);
+    }
+    return emits;
+}
+
+test('FEAT-030 TC-13 tới giờ thì follow 1 lượt bằng Chrome tab Đăng TikTok; lịch gửi ra giao diện có mục "Follow TikTok"', async () => {
+    const clock = {t: at(8)};
+    const p = makeScheduler(clock);
+    const emits = await runDay(p, clock);
+    assert.deepEqual(p.calls.follow, ['dctx']);
+    assert.deepEqual(emits[0].map(e => [e.text, e.status, new Date(e.at).getHours()]), [['Follow TikTok', 'pending', 9]]);
+    assert.deepEqual(emits.at(-1).map(e => [e.text, e.status]), [['Follow TikTok', 'done']]);
+});
+
+test('FEAT-030 TC-23 captcha → đúng 1 Telegram, lượt bị bỏ, lượt đăng TikTok kế tiếp vẫn chạy; lỗi khác cũng vậy', async () => {
+    const web = fakeTiktok(strangers(3), {captcha: true});
+    const blocked = (_, cfg, o) => followUsers({newPage: async () => web.page}, cfg, {...o, stepMs: 0});
+    for (const [follow, text] of [[blocked, /captcha/], [async () => { throw new Error('mất mạng'); }, /mất mạng/]]) {
+        const clock = {t: at(8)};
+        const p = makeScheduler(clock, {dayHours: '11=tiktok', jobTiktok: true}, follow);
+        const emits = await runDay(p, clock);
+        assert.deepEqual(emits.at(-1).map(e => e.status), ['skip', 'done']);
+        assert.equal(p.calls.posts, 1);
+        assert.equal(p.calls.telegram.length, 1);
+        assert.match(p.calls.telegram[0], text);
+    }
+});
+
+test('FEAT-030 TC-8 Chạy lịch sau giờ hẹn → bỏ lượt, không chạy bù, không bốc thêm', async () => {
+    const clock = {t: at(8)};
+    const p = makeScheduler(clock, {tiktokFollowHours: '09:00-23:00'});
+    assert.deepEqual(follows(getDayPlan(p.cfg, at(8), () => 0)).map(hourOf), [9]);
+    clock.t = at(12);
+    await runDay(p, clock);
+    assert.equal(p.calls.follow.length, 0);
+    assert.deepEqual(follows(getDayPlan(p.cfg, at(12))).map(e => e.status), ['skip']);
+    skipPast(p.cfg, ['follow'], at(13));
+    assert.equal(follows(getDayPlan(p.cfg, at(13))).length, 1);
+});
+
+test('FEAT-030 TC-11 bỏ tích lúc đang ngủ chờ → tới giờ không chạy', async () => {
+    const clock = {t: at(8)};
+    const p = makeScheduler(clock);
+    const run = p.start();
+    await tick();
+    assert.deepEqual(p.plan.map(e => [e.kind, e.status]), [['follow', 'pending']]);
+    setDayConfig({...p.cfg, tiktokFollowEnabled: false});
+    clock.t = at(9, 59);
+    await tick();
+    assert.deepEqual(p.plan, []);
+    p.stop();
+    await run;
+    assert.equal(p.calls.follow.length, 0);
+});
+
+// Giữ hàng đợi bằng việc khác tới khi gọi release()
+function holdQueue() {
+    let release;
+    const busy = runJob('Đăng video', () => new Promise(r => { release = r; }));
+    return async () => { release(); await busy; await tick(); };
+}
+
+test('FEAT-030 TC-11 bỏ tích lúc đang xếp hàng → không chạy; TC-22 chỉ trễ vì việc khác, còn trong ngày → vẫn chạy', async () => {
+    for (const untick of [true, false]) {
+        setDayConfig(null);
+        const clock = {t: at(9)};
+        const p = makeScheduler(clock);
+        const release = holdQueue();
+        const run = p.start();
+        await tick();
+        assert.equal(p.calls.follow.length, 0);
+        if (untick) setDayConfig({...p.cfg, tiktokFollowEnabled: false});
+        clock.t = at(11);
+        await release();
+        p.stop();
+        await run;
+        assert.equal(p.calls.follow.length, untick ? 0 : 1);
+    }
+});
+
+test('FEAT-030 BR-7 bị việc khác giữ tới qua 00:00 → bỏ lượt', async () => {
+    const clock = {t: at(23)};
+    const p = makeScheduler(clock, {tiktokFollowHours: '23:00-24:00'});
+    const release = holdQueue();
+    const run = p.start();
+    await tick();
+    const [slot] = p.plan;
+    clock.t = at(0, 10, 18);
+    await release();
+    p.stop();
+    await run;
+    assert.equal(slot.status, 'skip');
+    assert.equal(p.calls.follow.length, 0);
+});
+
+test('FEAT-030 TC-20 tắt rồi bật ô tích lúc lượt đang chạy → lượt đó vẫn tính là đã dùng, không bốc thêm', async () => {
+    const clock = {t: at(8)};
+    const p = makeScheduler(clock, {tiktokFollowHours: '09:00-23:00'}, async () => {
+        setDayConfig({...p.cfg, tiktokFollowEnabled: false});
+        getDayPlan(p.cfg, clock.t);
+        setDayConfig(p.cfg);
+        return {count: 3, reason: null};
+    });
+    const emits = await runDay(p, clock);
+    assert.equal(p.calls.follow.length, 1);
+    assert.deepEqual(emits.at(-1).map(e => e.status), ['done']);
+});
+
+// ---------- Giao diện và nút chạy thử ----------
+const between = (text, from, to) => {
+    const start = text.indexOf(from), end = text.indexOf(to, start);
+    assert.ok(start >= 0 && end > start, `không thấy đoạn ${from} … ${to}`);
+    return text.slice(start, end);
+};
+
+test('FEAT-030 TC-14 mọi khoá follow có trong defaults, FIELDS và có ô nhập đúng chỗ; nút chạy thử ở tab Đăng TikTok', () => {
+    const html = src('index.html');
+    const fields = between(src('renderer.js'), 'const FIELDS', '];');
+    const common = between(html, 'id="dlgCommon"', '</dialog>');
+    const dialog = between(html, 'id="dlgTiktok"', '</dialog>');
+    for (const key of ['tiktokFollowEnabled', 'tiktokFollowKeyword', 'tiktokFollowCount', 'tiktokFollowTurns', 'tiktokFollowHours']) {
+        assert.match(src('config.js'), new RegExp(`\\b${key}:`));
+        assert.ok(fields.includes(`'${key}'`), key);
+        assert.ok((key === 'tiktokFollowEnabled' ? common : dialog).includes(`id="${key}"`), key);
+        assert.equal(html.split(`id="${key}"`).length, 2, key);
+    }
+    assert.ok(between(html, 'id="featTiktok"', 'id="dlgTiktok"').includes('data-test="tiktok-follow"'));
+});
+
+test('FEAT-030 TC-16 chạy thử: trả số người đã follow; đang có test khác → báo bận, không chạy chồng', async () => {
+    const main = src('main.js');
+    const code = between(main, 'async function runTest', '// Crawl tới video') + between(main, "ipcMain.handle('test-tiktok-follow'", '// FEAT-023 LOGIC-01');
+    let handler, finish, runs = 0;
+    new Function('ipcMain', 'log', 'logOk', 'toolChrome', 'douyinChrome', 'loadConfig', 'runJob', 'followUsers', 'sendTelegram',
+        `let testRunning = false;\n${code}`)({handle: (_, fn) => { handler = fn; }}, () => {}, () => {}, null, async () => 'dctx', () => ({}), runJob,
+        (ctx, cfg) => { runs++; return new Promise(r => { finish = () => r({count: 4, reason: null, ctx, keyword: cfg.tiktokFollowKeyword}); }); }, async () => {});
+    const first = handler(null, {tiktokFollowKeyword: 'k'});
+    await tick();
+    await assert.rejects(handler(null, {}), /Đang chạy 1 test khác/);
+    finish();
+    assert.deepEqual(await first, {count: 4, reason: null, ctx: 'dctx', keyword: 'k'});
+    assert.equal(runs, 1);
 });

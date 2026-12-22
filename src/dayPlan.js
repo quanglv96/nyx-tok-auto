@@ -4,8 +4,9 @@ import fs from 'fs';
 import path from 'path';
 import {log, logWarn} from './logger.js';
 import dayOverview from './dayOverview.cjs';
+import {parseCount} from './fbComment.js';
 
-const {DAY_JOBS, allowedHours, formatDayHours} = dayOverview;
+const {DAY_JOBS, allowedHours, formatDayHours, legacyHours} = dayOverview;
 const HOUR_MS = 3600_000;
 const GAP_MS = 30 * 60_000; // BR-9: giờ bắt đầu cách việc ưu tiên trước ≥ 30 phút
 
@@ -46,7 +47,39 @@ export function planToday(hours, kinds, now, rand = Math.random, keep = []) {
     return out;
 }
 
-let state = null; // {file, key, entries} — mọi bộ lịch dùng chung đúng các object này
+// ---------- FEAT-030: lượt Follow TikTok, app tự bốc giờ trong các giờ Trống ----------
+const FOLLOW_HOURS = '08:00-23:00';
+const FOLLOW_TURNS = [1, 2];
+const TIME = '([01]?\\d|2[0-4])(:[0-5]\\d)?';
+const HOUR_RANGE = new RegExp(`^${TIME}\\s*-\\s*${TIME}$`);
+
+// BR-9, BR-10: các giờ được phép follow; null = ô tích tắt. Khoảng giờ sai / trống → 08:00-23:00
+export function followWindow(cfg) {
+    if (!cfg.tiktokFollowEnabled) return null;
+    const text = String(cfg.tiktokFollowHours ?? '');
+    const parts = text.split(/[,;\n]/).map(s => s.trim()).filter(Boolean);
+    const hours = parts.every(p => HOUR_RANGE.test(p)) ? legacyHours(text) : [];
+    return hours.length ? hours : legacyHours(FOLLOW_HOURS);
+}
+
+// Bốc tối đa need giờ khác nhau từ giờ hiện tại: trong window, Trống, chưa có mục đã chạy hay lượt follow khác
+export function pickFollowHours(hours, window, keep, need, now, rand = Math.random) {
+    const first = new Date(now).getHours();
+    const used = new Set(keep.filter(e => e.status !== 'pending' || e.kind === 'follow').map(hourOf));
+    const free = window.filter(h => h >= first && !hours[h] && !used.has(h));
+    const out = [];
+    while (out.length < need && free.length) out.push(free.splice(Math.floor(rand() * free.length), 1)[0]);
+    return out;
+}
+
+// BR-3: số lượt của ngày, bốc đúng một lần; saved = {day, turns} đã lưu
+export function followTurns(cfg, day, saved, rand = Math.random) {
+    if (saved?.day === day && Number.isInteger(saved.turns)) return saved;
+    const [lo, hi] = parseCount(cfg.tiktokFollowTurns, FOLLOW_TURNS);
+    return {day, turns: lo + Math.floor(rand() * (hi - lo + 1))};
+}
+
+let state = null; // {file, key, entries, follow} — mọi bộ lịch dùng chung đúng các object này
 let live = null;  // cấu hình mới nhất (main gọi setDayConfig khi lưu) → bộ lịch giữ cfg cũ vẫn ra cùng một lịch
 
 let version = 0;  // tăng khi bảng tổng / loại lướt đổi → bộ lịch đang ngủ thôi chờ, lấy lại lượt sớm nhất (AC-2)
@@ -61,8 +94,8 @@ export function onDayPlanChange(fn) {
     return () => listeners.delete(fn);
 }
 
-// Lưu cấu hình (main) → bộ lịch dùng cấu hình này; bảng tổng / loại lướt đổi thì đánh thức bộ lịch, trả true
-const sigOf = cfg => JSON.stringify([formatDayHours(allowedHours(cfg)), humanKinds(cfg)]);
+// Lưu cấu hình (main) → bộ lịch dùng cấu hình này; bảng tổng / loại lướt / giờ follow đổi thì đánh thức bộ lịch, trả true
+const sigOf = cfg => JSON.stringify([formatDayHours(allowedHours(cfg)), humanKinds(cfg), followWindow(cfg)]);
 
 export function setDayConfig(cfg) {
     live = cfg;
@@ -84,7 +117,9 @@ export function getDayPlan(cfg, now = Date.now(), rand = Math.random) {
     sig ??= sigOf(c); // mốc so sánh cho lần lưu cấu hình đầu tiên
     const hours = allowedHours(c);
     const kinds = humanKinds(c);
-    const key = JSON.stringify([new Date(now).toLocaleDateString('sv-SE'), formatDayHours(hours), kinds]);
+    const window = followWindow(c);
+    const day = new Date(now).toLocaleDateString('sv-SE');
+    const key = JSON.stringify([day, formatDayHours(hours), kinds, ...(window ? [window] : [])]);
     const file = path.join(c.dataDir, 'dayplan.json');
     if (state?.file === file && state.key === key) return state.entries;
     let saved = null;
@@ -93,15 +128,26 @@ export function getDayPlan(cfg, now = Date.now(), rand = Math.random) {
             saved = JSON.parse(fs.readFileSync(file, 'utf8'));
         } catch { /* chưa có / hỏng → dựng mới */ }
         if (saved?.key === key && Array.isArray(saved.entries)) {
-            state = {file, key, entries: saved.entries};
+            state = {file, key, entries: saved.entries, follow: saved.follow};
             return state.entries;
         }
     }
     const today = new Date(now).setHours(0, 0, 0, 0);
+    const free = e => (e.kind === 'follow' ? !!window?.includes(hourOf(e)) : kinds.includes(e.kind)); // mục giờ Trống còn được phép
     const valid = e => e.start >= today && (e.status !== 'pending'
-        || (isPriority(e) ? hours[hourOf(e)] === e.kind : !hours[hourOf(e)] && kinds.includes(e.kind)));
-    const old = (state?.file === file ? state.entries : saved?.entries) ?? [];
-    state = {file, key, entries: planToday(hours, kinds, now, rand, old.filter(valid)).sort((a, b) => a.at - b.at)};
+        || (isPriority(e) ? hours[hourOf(e)] === e.kind : !hours[hourOf(e)] && free(e)));
+    const old = state?.file === file ? state : saved;
+    let keep = (old?.entries ?? []).filter(valid);
+    let slots = hours;
+    let follow = old?.follow; // ô tích tắt vẫn nhớ số lượt đã bốc → bật lại không bốc thêm (BR-3)
+    if (window) {
+        follow = followTurns(c, day, follow, rand);
+        const need = follow.turns - keep.filter(e => e.kind === 'follow').length;
+        const picked = pickFollowHours(hours, window, keep, need, now, rand);
+        keep = keep.filter(e => e.status !== 'pending' || !picked.includes(hourOf(e))); // phiên lướt nhường giờ cho follow
+        slots = hours.map((kind, h) => (picked.includes(h) ? 'follow' : kind));
+    }
+    state = {file, key, entries: planToday(slots, kinds, now, rand, keep).sort((a, b) => a.at - b.at), follow};
     saveDayPlan();
     return state.entries;
 }
@@ -121,7 +167,7 @@ export function saveDayPlan() {
     if (!state) return;
     try {
         fs.mkdirSync(path.dirname(state.file), {recursive: true});
-        fs.writeFileSync(`${state.file}.tmp`, JSON.stringify({key: state.key, entries: state.entries}));
+        fs.writeFileSync(`${state.file}.tmp`, JSON.stringify({key: state.key, entries: state.entries, follow: state.follow}));
         fs.renameSync(`${state.file}.tmp`, state.file);
     } catch (err) {
         logWarn('PLAN', `Không lưu được lịch ngày: ${err.message}`);

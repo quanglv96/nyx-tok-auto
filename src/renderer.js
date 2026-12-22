@@ -22,7 +22,8 @@ const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnab
     'translateUrl', 'translateKey',
     'fbGroupUrls', 'fbGroupPageUrl', 'fbGroupTextFile', 'fbGroupImageDir', 'fbGroupAutoRun',
     'douyinChannels', 'douyinKeywords', 'douyinCaption', 'douyinFollowText', 'douyinAutoRun',
-    'douyinHumanEnabled', 'douyinHumanMinutes', 'douyinHumanLikeRate'];
+    'douyinHumanEnabled', 'douyinHumanMinutes', 'douyinHumanLikeRate',
+    'tiktokFollowEnabled', 'tiktokFollowKeyword', 'tiktokFollowCount', 'tiktokFollowTurns', 'tiktokFollowHours'];
 // FEAT-029 D-5: 6 khoá giờ cũ thôi dùng — lưu rỗng để cấu hình cũ chỉ được chuyển sang dayHours một lần (BR-3)
 const OLD_HOUR_KEYS = ['scheduleTimes', 'humanTimes', 'fbCommentTimes', 'fbGroupTimes', 'douyinTimes', 'douyinHumanTimes'];
 let dayHours = Array(24).fill(''); // việc ưu tiên từng giờ trên "Lịch tổng trong ngày"
@@ -235,6 +236,7 @@ HUMAN_TOGGLES.forEach(id => $(id).addEventListener('change', renderDayOverview))
 // T-57 (BR-13, BR-15): ô việc được phép chạy và ô tự chạy tab — đổi là lưu ngay
 Object.values(JOB_KEYS).forEach(id => $(id).addEventListener('change', () => { renderDayOverview(); call('save-config', readForm()); }));
 AUTO_RUN_TOGGLES.forEach(id => $(id).addEventListener('change', () => call('save-config', readForm())));
+$('tiktokFollowEnabled').addEventListener('change', () => call('save-config', readForm())); // FEAT-030 BR-9: lượt đang chờ dừng ngay
 
 $('btnSave').onclick = $('btnSaveCommon').onclick = $('btnGroupSave').onclick = $('btnTiktokSave').onclick =
     async e => {
@@ -438,6 +440,13 @@ const TESTS = {
     'douyin-new': () => testDouyinChannel('douyin-test-new', $('tDyChannel').value),
     'douyin-backfill': () => testDouyinChannel('douyin-test-backfill', $('tDyChannel').value),
     'douyin-dub': () => testDouyinChannel('douyin-test-dub', $('tDouyinQuality').value),
+    'tiktok-follow': async () => {
+        if (!confirm('Follow THẬT người dùng TikTok bằng tài khoản tab này?')) return;
+        $('tDyResult').textContent = '';
+        const r = await call('test-tiktok-follow', readForm());
+        if (!r) $('tDyResult').textContent = '❌ Lỗi — xem log';
+        else $('tDyResult').textContent = r.reason ? `⚠️ Đã follow ${r.count} người, dừng vì: ${r.reason}` : `✅ Đã follow ${r.count} người`;
+    },
 };
 
 // FEAT-024 T-12: nút test Douyin (theo kênh, 1 luồng) → mã, mô tả, giờ đăng (giờ VN) hoặc file lồng tiếng
