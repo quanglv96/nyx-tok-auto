@@ -1,7 +1,7 @@
 {
   "name": "ntt-auto",
   "productName": "NTT Auto",
-  "version": "1.0.26",
+  "version": "1.0.27",
   "description": "Crawl video Pinterest / Xiaohongshu -> đăng TikTok Studio",
   "type": "module",
   "main": "src/boot.js",
