@@ -157,7 +157,9 @@ export class Pipeline {
         this.cfg = cfg;
         this.env = env;
         this.delayMs = Math.max(0, Number(cfg.delayMinutes) || 0) * 60_000;
-        this.scheduled = !!cfg.scheduleEnabled; // giờ đăng lấy từ "Lịch tổng trong ngày" (FEAT-029 BR-1)
+        // Giờ đăng lấy từ "Lịch tổng trong ngày" (FEAT-029 BR-1). Bỏ tích Đăng video → coi như có lịch mà không có giờ nào,
+        // nếu không sẽ đăng liên tục (BR-13)
+        this.scheduled = !!cfg.scheduleEnabled || cfg.jobPost === false;
         this.humanMinutes = cfg.humanEnabled ? parseMinutes(cfg.humanMinutes) : null;
         this.humanSites = cfg.humanEnabled ? [cfg.humanFacebook && 'facebook', cfg.humanXhs && 'xiaohongshu'].filter(Boolean) : [];
         if (cfg.humanEnabled && !this.humanSites.length) throw new Error('Đã bật human action nhưng chưa tích Lướt Facebook / Xiaohongshu');
@@ -236,23 +238,32 @@ export class Pipeline {
         this.#planComment();
 
         while (this.running) {
+            // Lượt đang chờ thử lại mà bị bỏ khỏi lịch → đóng lượt, hẹn lại. Đã sang ngày thì để runJob báo "đã qua ngày"
+            if (this.slotOpen && Date.now() < nextMidnight(this.postSlot.start) && !this.#planned(this.postSlot)) this.slotOpen = false;
             // Có lịch: tới giờ hẹn mới crawl; chưa đăng được thì vòng sau thử lại trong cùng lượt
             if (this.scheduled && !this.slotOpen) {
                 await this.#waitSlot();
                 if (!this.running) break;
-                this.slotOpen = true;
+                this.slotOpen = this.scheduled; // vừa chuyển sang đăng liên tục → không có lượt nào để mở
             }
             const slot = this.slotOpen ? this.postSlot : null;
             // FEAT-029 BR-7: có lịch → giữ lượt hàng đợi chung tới khi đăng được hoặc thử hết URL; không lịch → mỗi video 1 lượt,
             // "Chờ (phút)" nằm ngoài lượt để comment/lướt và việc khác chạy được trong lúc chờ
             const batches = slot ? [shuffle(urls)] : shuffle(urls).map(url => [url]);
             const perBatch = slot ? 1 : Math.max(1, Number(this.cfg.videosPerUrl) || 1);
-            let posted = 0, expired = false;
+            const switched = () => !slot && this.scheduled; // đang đăng liên tục mà "Cập nhật lịch" chuyển sang theo lịch → thôi đăng tiếp
+            let posted = 0, closed = false; // closed: lượt đã qua ngày hoặc bị bỏ khỏi lịch
             for (const batch of batches) {
-                for (let i = 0; i < perBatch && this.running; i++) {
-                    const res = await runJob('Đăng video', () => this.#crawlBatch(batch), {deadline: slot ? nextMidnight(slot.start) : Infinity});
+                for (let i = 0; i < perBatch && this.running && !switched(); i++) {
+                    const res = await runJob('Đăng video', () => this.#crawlBatch(batch), {deadline: slot ? nextMidnight(slot.start) : Infinity,
+                        valid: () => (slot ? this.#planned(slot) : !switched())});
+                    if (res?.dropped) {
+                        closed = true;
+                        this.slotOpen = false;
+                        break;
+                    }
                     if (res?.expired) { // BR-8
-                        expired = true;
+                        closed = true;
                         logWarn('RUN', `Bỏ lượt đăng hẹn ${fmtTime(slot.at)}: đã qua ngày`);
                         this.slotOpen = false;
                         this.#mark(slot, 'skip');
@@ -263,7 +274,7 @@ export class Pipeline {
                     if (!slot && this.running) await this.#wait(); // có lịch thì giờ hẹn quyết định
                 }
             }
-            if (!this.running || expired) continue;
+            if (!this.running || closed || switched()) continue;
             if (posted && slot) {
                 this.slotOpen = false;
                 this.#mark(slot, 'done');
@@ -464,6 +475,11 @@ ID video: ${v.id}`);
         return (kinds.includes(kind) && day.find(e => e.kind === kind && e.status === 'pending')) || null;
     }
 
+    // Mục còn trong lịch ngày và chưa chạy (bỏ tích / đổi giờ trên bảng tổng thì không còn)
+    #planned(slot) {
+        return slot.status === 'pending' && getDayPlan(this.cfg, Date.now()).includes(slot);
+    }
+
     async #waitSlot() {
         do {
             this.replanned = false;
@@ -594,8 +610,9 @@ ID video: ${v.id}`);
                 logError('FBCMT', `Lượt comment link aff lỗi: ${err.message}`);
                 await this.#notify(`❌ Comment link aff lỗi\n${err.message}`);
             }
-        }, {deadline: nextMidnight(slot.start)});
+        }, {deadline: nextMidnight(slot.start), valid: () => this.#planned(slot)});
         if (!this.running) return;
+        if (res?.dropped) return this.#planComment();
         if (res?.expired) logWarn('FBCMT', `Bỏ lượt comment hẹn ${fmtTime(slot.at)}: đã qua ngày`);
         this.#mark(slot, res?.expired ? 'skip' : 'done');
         this.#planComment();

@@ -218,6 +218,7 @@ ipcMain.handle('stop', () => pipeline?.stop());
 
 ipcMain.handle('replan', () => {
     if (pipeline?.running) pipeline.replan(loadConfig());
+    else if (groupScheduler?.running || tiktokScheduler) log('RUN', '🔄 Đã cập nhật lịch theo cấu hình mới'); // 2 lịch này tự lên lại lúc lưu cấu hình
     else log('RUN', '🗓️ Chưa chạy — lịch mới được lên khi bấm Bắt đầu');
 });
 

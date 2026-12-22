@@ -66,9 +66,8 @@
         .plan div { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; font-size: 12px; font-variant-numeric: tabular-nums; }
         .plan .done { color: var(--ok); }
         .plan .skip { color: var(--muted); text-decoration: line-through; }
-        .cal { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 4px 4px 12px; }
-        .cal h3 { margin: 6px 0 8px; }
-        .cal-cell { background: color-mix(in srgb, var(--job) 16%, var(--bg)); border: 1px solid var(--line); border-left: 4px solid var(--job); border-radius: 8px; padding: 7px 9px; margin-bottom: 8px; min-height: 84px; }
+        .cal { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; padding: 4px 4px 12px; }
+        .cal-cell { background: color-mix(in srgb, var(--job) 16%, var(--bg)); border: 1px solid var(--line); border-left: 4px solid var(--job); border-radius: 8px; padding: 7px 9px; min-height: 84px; }
         .cal-cell b { display: block; font-size: 16px; font-variant-numeric: tabular-nums; margin-bottom: 4px; }
         .cal-cell small { display: block; margin-top: 4px; font-size: 11px; white-space: pre-line; overflow-wrap: anywhere; }
         .cal-cell.past:not(:focus-within) { opacity: .5; }
@@ -80,7 +79,7 @@
         .job-tiktok { --job: #2dd4bf; }
         .job-comment { --job: #f5a623; }
         .job-free { --job: #3a424e; }
-        @media (max-width: 1000px) { .cal { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        @media (max-width: 1000px) { .cal { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
         label.check { color: var(--text); display: flex; align-items: center; gap: 6px; margin: 6px 0; }
         label.check input { width: auto; }
         .tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px 0 2px; }
@@ -109,7 +108,7 @@
     <span class="chip" id="version"></span>
     <button id="btnUpdate" title="Kiểm tra bản mới">🔄 Kiểm tra cập nhật</button>
     <span class="chip" id="envChip">Đang kiểm tra môi trường…</span>
-    <button data-dialog="dlgCommon" title="Thư mục dữ liệu, tự chạy, server dịch, Chrome, Telegram">⚙️ Cấu hình chung</button>
+    <button data-dialog="dlgCommon" title="Thư mục dữ liệu, việc được chạy, server dịch, Chrome, Telegram">⚙️ Cấu hình chung</button>
     <span class="chip" id="stateChip">Đang dừng</span>
     <span class="chip" id="updChip" hidden></span>
     <div class="spacer"></div>
@@ -128,9 +127,12 @@
                 <label>Thư mục dữ liệu (video, id đã crawl, log, chrome profile)</label>
                 <div class="row"><input id="dataDir"><button data-pick="dataDir">…</button></div>
                 <label class="check"><input type="checkbox" id="autoStart"> Khởi động cùng Windows</label>
-                <label class="check"><input type="checkbox" id="autoRun"> Tự chạy tab Đăng video khi mở app</label>
-                <label class="check"><input type="checkbox" id="fbGroupAutoRun"> Tự chạy tab Đăng group khi mở app</label>
-                <label class="check"><input type="checkbox" id="douyinAutoRun"> Tự chạy tab Đăng TikTok khi mở app</label>
+                <h3>Việc ưu tiên được chạy</h3>
+                <label class="check"><input type="checkbox" id="jobPost"> Đăng video Facebook</label>
+                <label class="check"><input type="checkbox" id="jobTiktok"> Đăng TikTok</label>
+                <label class="check"><input type="checkbox" id="jobGroup"> Đăng group</label>
+                <label class="check"><input type="checkbox" id="fbCommentEnabled"> Comment link aff</label>
+                <div class="hint">Tự lưu ngay. Việc không tích thì không chọn được ở tab 🗓️ Lịch tổng trong ngày và không chạy theo lịch; giờ đã chọn được nhớ, tích lại là trở về. Tab Đăng video đang chạy mà bỏ tích Đăng video (khi đang đăng liên tục) hoặc tích thêm Comment link aff thì bấm "Cập nhật lịch" ở tab lịch để áp dụng.</div>
                 <h3>Server dịch phụ đề (Việt hóa Douyin)</h3>
                 <label>URL server dịch</label>
                 <input id="translateUrl" placeholder="http://10.8.0.1:2060 — trống = lấy từ biến môi trường / config.yaml">
@@ -176,7 +178,6 @@
             <button id="btnStart" class="primary">▶ Bắt đầu</button>
             <button id="btnStop" class="danger" disabled>■ Dừng</button>
             <button data-dialog="dlgVideo">⚙️ Cấu hình</button>
-            <button id="btnReplan" title="Lưu cấu hình và lên lại lịch đăng / lướt / comment ngay, không cần dừng">🗓️ Cập nhật lịch</button>
         </div>
         <nav class="tabs">
             <button data-view="dashView" class="active">📊 Tiến trình</button>
@@ -272,7 +273,7 @@
             </div>
 
             <div class="panel" id="cfgComment" hidden>
-                <label class="check"><input type="checkbox" id="fbCommentEnabled"> Lúc chờ comment link affiliate (link.update) vào reels của page theo khung giờ</label>
+                <div class="hint">Lúc chờ, comment link affiliate (link.update) vào reels của page. Bật / tắt ở <b>⚙️ Cấu hình chung</b> → Việc ưu tiên được chạy.</div>
                 <label>Link trang reels của page</label>
                 <input id="fbProfileUrl">
                 <div class="grid2">
@@ -528,8 +529,14 @@
 
         <!-- ================= LỊCH TỔNG TRONG NGÀY (FEAT-029) ================= -->
         <div class="view feat" id="featCalendar" hidden>
+            <div class="actions">
+                <button id="btnReplan" title="Lưu cấu hình và lên lại lịch đăng / lướt / comment ngay, không cần dừng">🗓️ Cập nhật lịch</button>
+                <label class="check"><input type="checkbox" id="autoRun"> Tự chạy tab Đăng video khi mở app</label>
+                <label class="check"><input type="checkbox" id="fbGroupAutoRun"> Tự chạy tab Đăng group khi mở app</label>
+                <label class="check"><input type="checkbox" id="douyinAutoRun"> Tự chạy tab Đăng TikTok khi mở app</label>
+            </div>
             <h2>Lịch tổng trong ngày</h2>
-            <div class="hint">Chọn việc ưu tiên cho từng giờ — tự lưu ngay. Giờ Trống: lướt ngẫu nhiên nếu có loại lướt đang bật. Đổi giờ đã qua thì áp dụng từ ngày mai.</div>
+            <div class="hint">Chọn việc ưu tiên cho từng giờ — tự lưu ngay. Chỉ có các việc đang tích ở ⚙️ Cấu hình chung. Giờ Trống: lướt ngẫu nhiên nếu có loại lướt đang bật. Đổi giờ đã qua thì áp dụng từ ngày mai.</div>
             <div id="calLegend" class="cal-legend"></div>
             <div id="dayOverview" class="cal"></div>
         </div>

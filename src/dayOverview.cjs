@@ -31,6 +31,11 @@ function parseDayHours(cfg) {
     return hours;
 }
 
+// T-49 (BR-13, BR-14): khoá ô tích của từng việc; thiếu khoá = được phép. Chỉ lọc lúc đọc, dayHours giữ lựa chọn gốc
+const JOB_KEYS = {post: 'jobPost', tiktok: 'jobTiktok', group: 'jobGroup', comment: 'fbCommentEnabled'};
+const jobAllowed = (cfg, kind) => cfg[JOB_KEYS[kind]] !== false;
+const allowedHours = cfg => parseDayHours(cfg).map(kind => (jobAllowed(cfg, kind) ? kind : ''));
+
 // T-20: mảng 24 → "8=post,9=tiktok", bỏ giờ Trống
 const formatDayHours = hours => hours.map((kind, h) => (kind ? `${h}=${kind}` : '')).filter(Boolean).join(',');
 
@@ -47,4 +52,4 @@ function dayCells(hours, entries, now) {
     }));
 }
 
-module.exports = {DAY_JOBS, LEGACY_KEYS, parseDayHours, formatDayHours, dayCells};
+module.exports = {DAY_JOBS, LEGACY_KEYS, JOB_KEYS, jobAllowed, allowedHours, parseDayHours, formatDayHours, dayCells};

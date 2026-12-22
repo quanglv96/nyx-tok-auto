@@ -33,7 +33,9 @@ test('TC-1, LOGIC-02 TC-22 khoá Douyin có trong defaults, FIELDS và ô nhập
     const dialog = id => html.slice(html.indexOf(`id="${id}"`), html.indexOf('</dialog>', html.indexOf(`id="${id}"`)));
     for (const k of ['douyinChannels', 'douyinKeywords', 'douyinCaption', 'douyinAutoRun']) {
         assert.ok(fields.includes(`'${k}'`), `${k} thiếu trong FIELDS`);
-        assert.ok(dialog(k === 'douyinAutoRun' ? 'dlgCommon' : 'dlgTiktok').includes(`id="${k}"`), `${k} thiếu ô nhập`);
+        // FEAT-029 BUG-03: ô tự chạy nằm ở tab "Lịch tổng trong ngày"
+        const block = k === 'douyinAutoRun' ? html.slice(html.indexOf('id="featCalendar"'), html.indexOf('<div class="logbar">')) : dialog('dlgTiktok');
+        assert.ok(block.includes(`id="${k}"`), `${k} thiếu ô nhập`);
         assert.match(src('config.js'), new RegExp(`\\b${k}:`));
     }
     assert.doesNotMatch(dialog('dlgVideo'), /id="douyin/);
@@ -701,6 +703,29 @@ test('FEAT-029 TC-14 việc Facebook và TikTok tới cùng lúc → chỉ một
     const emits = await run;
     assert.deepEqual(statuses(emits.at(-1)), ['done']);
     assert.equal(p.calls.tiktok.length, 1);
+});
+
+test('FEAT-029 TC-69, AC-21 lượt TikTok đang xếp hàng thì bị bỏ tích → tới lượt không đăng, không báo bỏ khung', async () => {
+    const p = makeScheduler({dayHours: '8=tiktok'}, {now: () => at(17, 8), rand: () => 0, search: [V.v4]});
+    let release;
+    const busy = runJob('Đăng group', () => new Promise(r => { release = r; }));
+    const run = p.start();
+    try {
+        for (let i = 0; i < 30; i++) await tick();
+        assert.deepEqual(statuses(p.plan), ['pending']);
+        setDayConfig({...p.cfg, jobTiktok: false});
+        release();
+        await busy;
+        for (let i = 0; i < 30; i++) await tick();
+        assert.equal(p.calls.tiktok.length, 0);
+        assert.equal(p.calls.telegram.length, 0);
+        assert.deepEqual(p.plan, []);
+        assert.equal(p.running, true);
+    } finally {
+        p.stop();
+        await run;
+        setDayConfig(null);
+    }
 });
 
 // FEAT-029 verify #24: lịch TikTok đang ngủ thì đổi bảng tổng (before → after) → lên lại ngay; đồng hồ nhảy tới lượt sớm nhất,

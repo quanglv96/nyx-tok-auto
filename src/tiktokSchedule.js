@@ -148,7 +148,8 @@ export class TiktokScheduler {
         if (this.humanSlot?.at <= slot.at) return this.humanTurn(); // phiên lướt hẹn trước mà chưa chạy → lướt trước (BR-7)
         // T-37 (BR-7, BR-8): xin lượt hàng đợi chung rồi mới lấy khoá Chrome Douyin (R-5); tới lượt đã qua ngày → bỏ
         const res = await runJob('Đăng TikTok', () => this.runSlot(slot, pending.length - 1),
-            {deadline: nextMidnight(slot.start), now: this.now});
+            {deadline: nextMidnight(slot.start), now: this.now, valid: () => this.#day().includes(slot)});
+        if (res?.dropped) return; // bị bỏ khỏi lịch lúc đang xếp hàng → lên lại
         if (res?.expired) {
             logWarn(TAG, `Khung ${fmtTime(slot.start)} đã qua ngày — bỏ`);
             await this.#notify(`⏭️ Bỏ khung đăng TikTok ${fmtTime(slot.start)}\nLý do: đã qua ngày`);

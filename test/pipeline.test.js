@@ -454,6 +454,131 @@ test('FEAT-029 TC-39 Pipeline: 10:30 bật "Chỉ đăng vào các giờ" + "C�
     }, p => { uploads = fakeVideos(p); });
 });
 
+test('FEAT-029 TC-61, AC-22 Pipeline: tắt "Chỉ đăng vào các giờ" và bỏ tích Đăng video → không đăng video, lướt và comment vẫn chạy', async t => {
+    let uploads;
+    const cfg = {scheduleEnabled: false, jobPost: false, dayHours: '9=post,10=comment', fbCommentEnabled: true, delayMinutes: 5,
+        humanEnabled: true, humanFacebook: true, humanMinutes: '3'};
+    await withPipeline(t, day(17, 9), cfg, async ({plans, logs, advance}) => {
+        await advance(61 * 60_000); // 10:01
+        await advance(1000);
+        assert.deepEqual(plans.at(-1).slice(0, 2).map(e => [e.text, e.status]), [['Lướt Facebook', 'done'], ['Comment link aff', 'done']]);
+        assert.equal(uploads.length, 0);
+        assert.ok(!has(logs, /pinterest\.com/), 'không crawl');
+    }, p => { uploads = fakeVideos(p); });
+});
+
+test('FEAT-029 TC-62, AC-22 Pipeline: đang đăng liên tục, bỏ tích Đăng video + "Cập nhật lịch" → không đăng thêm video nào của lô', async t => {
+    let uploads;
+    await withPipeline(t, day(17, 9), {scheduleEnabled: false, videosPerUrl: 5, delayMinutes: 20}, async ({p, advance}) => {
+        await advance(0);
+        assert.equal(uploads.length, 1);
+        p.replan({...p.cfg, jobPost: false});
+        for (let i = 0; i < 4; i++) await advance(30 * 60_000);
+        assert.equal(uploads.length, 1);
+        assert.equal(p.running, true);
+    }, p => { uploads = fakeVideos(p); });
+});
+
+// Vòng lặp không có await sẽ treo cả bộ test → đọc p.running quá nhiều lần thì coi như Dừng, test đỏ thay vì treo
+function limitSpin(p) {
+    let running = p.running, reads = 0;
+    Object.defineProperty(p, 'running', {get: () => (++reads > 100_000 ? false : running), set: v => { running = v; }});
+}
+for (const [name, off, on] of [
+    ['tích rồi bỏ tích Đăng video', {scheduleEnabled: false, jobPost: false}, {scheduleEnabled: false, jobPost: true}],
+    ['tắt rồi bật lại "Chỉ đăng vào các giờ"', {scheduleEnabled: true}, {scheduleEnabled: false}],
+]) {
+    test(`FEAT-029 TC-67, AC-22 Pipeline: ${name} kèm "Cập nhật lịch" → thôi đăng, không treo, comment vẫn chạy`, async t => {
+        let uploads;
+        const cfg = {...off, dayHours: '10=comment', fbCommentEnabled: true, delayMinutes: 20};
+        await withPipeline(t, day(17, 9), cfg, async ({p, plans, advance}) => {
+            assert.equal(uploads.length, 0);
+            p.replan({...p.cfg, ...on});
+            await advance(1000);
+            assert.equal(uploads.length, 1);
+            p.replan({...p.cfg, ...off});
+            await advance(30 * 60_000); // 09:30, hết "Chờ (phút)"
+            await advance(31 * 60_000); // 10:01
+            await advance(1000);
+            assert.equal(p.running, true, 'vòng lặp quay không nghỉ');
+            assert.equal(uploads.length, 1);
+            assert.deepEqual(plans.at(-1).map(e => [e.text, e.status]), [['Comment link aff', 'done']]);
+        }, p => {
+            uploads = fakeVideos(p);
+            limitSpin(p);
+        });
+    });
+}
+
+test('FEAT-029 TC-68, AC-22 Pipeline: lượt 09 đang chờ thử lại, bỏ tích Đăng video → không crawl lại', async t => {
+    await withPipeline(t, day(17, 9), {dayHours: '9=post', delayMinutes: 20}, async ({p, plans, logs, advance}) => {
+        const crawls = () => logs.filter(m => /pinterest\.com/.test(m)).length; // không có Chrome giả → crawl nào cũng lỗi
+        const first = crawls();
+        assert.ok(first > 0);
+        await advance(21 * 60_000);
+        const retried = crawls();
+        assert.ok(retried > first, 'còn tích thì vẫn thử lại');
+        try {
+            setDayConfig({...p.cfg, jobPost: false});
+            for (let i = 0; i < 3; i++) await advance(21 * 60_000);
+            assert.equal(crawls(), retried);
+            assert.deepEqual(plans.at(-1), []);
+            assert.equal(p.running, true);
+        } finally {
+            setDayConfig(null);
+        }
+    });
+});
+
+for (const [label, cfg, untick] of [
+    ['Đăng video', {dayHours: '9=post'}, p => setDayConfig({...p.cfg, jobPost: false})],
+    ['Comment link aff', {dayHours: '9=comment', fbCommentEnabled: true}, p => setDayConfig({...p.cfg, fbCommentEnabled: false})],
+    ['Đăng video', {scheduleEnabled: false}, p => p.replan({...p.cfg, jobPost: false})], // đăng liên tục
+]) {
+    test(`FEAT-029 TC-69 Pipeline: ${label} (${JSON.stringify(cfg)}) đang xếp hàng thì bị bỏ tích → tới lượt không chạy`, async t => {
+        let release;
+        await withPipeline(t, day(17, 9), {delayMinutes: 5, ...cfg}, async ({p, plans, logs, advance}) => {
+            await advance(10 * 60_000);
+            try {
+                untick(p);
+                release();
+                await advance(0);
+                await advance(1000);
+                assert.ok(has(logs, new RegExp(`${label}: không còn trong lịch`)));
+                assert.ok(!has(logs, /pinterest\.com|comment link aff lỗi/));
+                assert.deepEqual(plans.at(-1), []);
+                assert.equal(p.running, true);
+            } finally {
+                setDayConfig(null);
+            }
+        }, () => { runJob('Đăng TikTok', () => new Promise(r => { release = r; })); });
+    });
+}
+
+test('FEAT-029 TC-69, AC-21 lịch group: đang xếp hàng thì bị bỏ tích → tới lượt không đăng, lịch vẫn chạy tiếp', async t => {
+    t.mock.timers.enable({apis: ['setTimeout', 'Date'], now: day(17, 9)});
+    const cfg = groupCfg('9=group');
+    const visited = [];
+    let release;
+    const busy = runJob('Đăng video', () => new Promise(r => { release = r; }));
+    const s = new GroupScheduler(cfg, {rand: () => 0, notify: async () => {}, openCtx: async () => groupCtx(url => visited.push(url))});
+    const run = s.start();
+    try {
+        await settle();
+        setDayConfig({...cfg, jobGroup: false});
+        release();
+        await busy;
+        await settle();
+        assert.deepEqual(visited, []);
+        assert.deepEqual(savedStatus(cfg), []);
+        assert.equal(s.running, true);
+    } finally {
+        s.stop();
+        await run;
+        setDayConfig(null);
+    }
+});
+
 test('FEAT-029 TC-40, AC-13 Pipeline: comment 10 đã bật từ đầu đang trễ vì việc khác, 11:10 "Cập nhật lịch" → vẫn chạy khi rảnh', async t => {
     let release, uploads;
     const cfg = {dayHours: '9=post,10=comment', fbCommentEnabled: true, delayMinutes: 5};

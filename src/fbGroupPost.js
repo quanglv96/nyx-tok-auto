@@ -191,7 +191,7 @@ export async function runRound(ctx, cfg, {isRunning = () => true, notify = async
 // T-35: một lượt trong hàng đợi chung (FEAT-029 BR-7); tới lượt mà đã qua deadline (00:00 sau ngày hẹn) → {expired: true}.
 // Chrome profile group mở lúc chạy, đóng sau lượt cho nhẹ RAM
 export async function exclusiveRound(cfg, deps) {
-    const {openCtx, isRunning = () => true, notify = async () => {}, deadline = Infinity, now} = deps;
+    const {openCtx, isRunning = () => true, notify = async () => {}, deadline = Infinity, now, valid} = deps;
     return runJob('Đăng group', async () => {
         if (!isRunning()) return null;
         let ctx = null;
@@ -205,7 +205,7 @@ export async function exclusiveRound(cfg, deps) {
         } finally {
             await ctx?.close().catch(() => {});
         }
-    }, {deadline, now});
+    }, {deadline, now, valid});
 }
 
 // "Đăng thử 1 lượt" (AC-11): xếp hàng chung với việc khác, không chạy chồng; Dừng (stopTestRound) ngắt trong ≤ 1 giây (BR-10)
@@ -274,7 +274,8 @@ export class GroupScheduler {
                 if (this.now() < s.at || !this.nextPlan().includes(s)) continue; // bảng tổng vừa đổi → lên lại
                 log(TAG, `▶️ Tới lượt đăng group (hẹn ${fmtTime(s.at)})`);
                 const res = await exclusiveRound(this.cfg, {...this.deps, isRunning: () => this.running, sleep: ms => this.#sleep(ms),
-                    rand: this.rand, now: this.now, deadline: nextMidnight(s.start)});
+                    rand: this.rand, now: this.now, deadline: nextMidnight(s.start), valid: () => this.nextPlan().includes(s)});
+                if (res?.dropped) continue; // bị bỏ khỏi lịch lúc đang xếp hàng → lên lại
                 // Dừng khi chưa thử group nào (còn chờ hàng đợi / đang mở Chrome) → giữ "chưa chạy" để Bắt đầu lại thì đăng
                 if (!this.running && !res?.expired && !res?.ok && !res?.fail) break;
                 if (res?.expired) logWarn(TAG, `Bỏ lượt đăng group hẹn ${fmtTime(s.at)}: đã qua ngày`); // BR-8

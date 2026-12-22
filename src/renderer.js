@@ -1,5 +1,5 @@
 const {ipcRenderer} = require('electron');
-const {DAY_JOBS, parseDayHours, formatDayHours, dayCells} = require('./dayOverview.cjs');
+const {DAY_JOBS, JOB_KEYS, jobAllowed, allowedHours, parseDayHours, formatDayHours, dayCells} = require('./dayOverview.cjs');
 
 const $ = id => document.getElementById(id);
 
@@ -14,6 +14,7 @@ for (const name of ['alert', 'confirm']) {
 }
 const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnabled', 'caption', 'tiktokEnabled', 'fbEnabled', 'fbHashtags', 'videosPerUrl', 'delayMinutes', 'maxScrolls',
     'chromePath', 'chromeProfileDir', 'telegramToken', 'telegramAdmin', 'scheduleEnabled', 'humanEnabled', 'humanFacebook', 'humanXhs', 'humanLikeRate', 'humanMinutes', 'autoStart', 'autoRun',
+    'jobPost', 'jobGroup', 'jobTiktok',
     'tfRandom', 'tfRotate', 'tfColor', 'tfFps', 'tfAudio', 'tfPip', 'reactionPath', 'subCover',
     'fbCommentEnabled', 'fbProfileUrl', 'fbCommentCount', 'fbCommentTemplate', 'fbCommentMaxScrolls',
     'affApiUrl', 'affApiKey', 'affCategory', 'affMarketplace',
@@ -184,19 +185,21 @@ function syncPlatforms() {
 }
 for (const id of ['tiktokEnabled', 'fbEnabled']) $(id).onchange = () => { syncPlatforms(); call('save-config', readForm()); };
 
-// FEAT-029 (BR-1, BR-2, BR-10, BR-11): tab "Lịch tổng trong ngày" — 4 cột buổi × 6 ô giờ, mỗi ô chọn 1 việc ưu tiên,
-// đổi là lưu ngay. Giờ Trống ghi "lướt ngẫu nhiên" khi có loại lướt đang bật.
+// FEAT-029 (BR-1, BR-2, BR-10, BR-11): tab "Lịch tổng trong ngày" — 24 ô giờ liền nhau, mỗi ô chọn 1 việc ưu tiên được phép
+// chạy (BR-13), đổi là lưu ngay. Giờ Trống ghi "lướt ngẫu nhiên" khi có loại lướt đang bật.
 const pad = h => `${String(h % 24).padStart(2, '0')}:00`;
 const HUMAN_TOGGLES = ['humanEnabled', 'humanFacebook', 'humanXhs', 'douyinHumanEnabled'];
-const DAY_PARTS = ['🌙 Đêm 00–05', '🌅 Sáng 06–11', '☀️ Chiều 12–17', '🌆 Tối 18–23'];
+const AUTO_RUN_TOGGLES = ['autoRun', 'fbGroupAutoRun', 'douyinAutoRun'];
 const STATUS_ICONS = {done: '✅', skip: '⏭️', pending: '⬜'};
 let calCells = []; // {box, status} của 24 ô, paintCalendar tô lại trên đúng phần tử này
 function renderDayOverview() {
     const browsing = ($('humanEnabled').checked && ($('humanFacebook').checked || $('humanXhs').checked)) || $('douyinHumanEnabled').checked;
-    calCells = dayHours.map((kind, h) => {
+    const cfg = readForm();
+    const options = [['', browsing ? 'Trống — lướt ngẫu nhiên' : 'Trống'], ...Object.entries(DAY_JOBS).filter(([kind]) => jobAllowed(cfg, kind))];
+    // Giờ đang giữ việc bị bỏ tích hiện Trống, dayHours[h] không đổi tới khi PMO chọn việc khác (BR-14)
+    calCells = allowedHours(cfg).map((kind, h) => {
         const select = document.createElement('select');
-        select.append(...Object.entries({'': browsing ? 'Trống — lướt ngẫu nhiên' : 'Trống', ...DAY_JOBS})
-            .map(([value, text]) => Object.assign(document.createElement('option'), {value, textContent: text})));
+        select.append(...options.map(([value, text]) => Object.assign(document.createElement('option'), {value, textContent: text})));
         select.value = kind;
         select.onchange = () => {
             dayHours[h] = select.value;
@@ -208,29 +211,30 @@ function renderDayOverview() {
         box.append(Object.assign(document.createElement('b'), {textContent: pad(h)}), select, status);
         return {box, status};
     });
-    $('dayOverview').replaceChildren(...DAY_PARTS.map((name, i) => {
-        const col = document.createElement('div');
-        col.append(Object.assign(document.createElement('h3'), {textContent: name}), ...calCells.slice(i * 6, i * 6 + 6).map(c => c.box));
-        return col;
-    }));
+    $('dayOverview').replaceChildren(...calCells.map(c => c.box));
     paintCalendar();
 }
 // T-44, T-46 (BR-11, BR-12): chỉ đổi lớp màu và chữ của ô có sẵn — dựng lại select sẽ đóng ô chọn PMO đang mở
 function paintCalendar() {
-    const cells = dayCells(dayHours, Object.values(plans).flat(), Date.now());
+    const cfg = readForm();
+    const hours = allowedHours(cfg); // giờ của việc bị bỏ tích tính là Trống (T-61)
+    const cells = dayCells(hours, Object.values(plans).flat(), Date.now());
     calCells.forEach(({box, status}, h) => {
         const {kind, items, current, past} = cells[h];
         box.className = `cal-cell job-${kind || 'free'}${current ? ' now' : ''}${past ? ' past' : ''}`;
         status.textContent = items.map(e => `${STATUS_ICONS[e.status]} ${fmtHour(e.at)} ${e.text}`).join('\n');
     });
-    $('calLegend').replaceChildren(...Object.entries({...DAY_JOBS, '': 'Trống'}).map(([kind, name]) =>
+    $('calLegend').replaceChildren(...Object.entries({...DAY_JOBS, '': 'Trống'}).filter(([kind]) => jobAllowed(cfg, kind)).map(([kind, name]) =>
         Object.assign(document.createElement('span'), {
             className: `job-${kind || 'free'}`,
-            textContent: `${name} ${dayHours.filter(k => k === kind).length} giờ`,
+            textContent: `${name} ${hours.filter(k => k === kind).length} giờ`,
         })));
 }
 setInterval(paintCalendar, 60_000); // T-45: sang giờ mới thì đổi ô hiện tại
 HUMAN_TOGGLES.forEach(id => $(id).addEventListener('change', renderDayOverview));
+// T-57 (BR-13, BR-15): ô việc được phép chạy và ô tự chạy tab — đổi là lưu ngay
+Object.values(JOB_KEYS).forEach(id => $(id).addEventListener('change', () => { renderDayOverview(); call('save-config', readForm()); }));
+AUTO_RUN_TOGGLES.forEach(id => $(id).addEventListener('change', () => call('save-config', readForm())));
 
 $('btnSave').onclick = $('btnSaveCommon').onclick = $('btnGroupSave').onclick = $('btnTiktokSave').onclick =
     async e => {

@@ -5,10 +5,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import dayOverview from '../src/dayOverview.cjs';
-import {planToday, getDayPlan, saveDayPlan, skipPast} from '../src/dayPlan.js';
+import {planToday, getDayPlan, saveDayPlan, setDayConfig, skipPast} from '../src/dayPlan.js';
 import {runJob, jobState} from '../src/jobQueue.js';
 
-const {parseDayHours, formatDayHours, dayCells, DAY_JOBS} = dayOverview;
+const {parseDayHours, formatDayHours, dayCells, allowedHours, jobAllowed, DAY_JOBS, JOB_KEYS} = dayOverview;
 const at = (h, m = 0, d = 17) => new Date(2026, 11, d, h, m).getTime();
 const hoursOf = map => Object.assign(Array(24).fill(''), map);
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ntt-day-'));
@@ -187,28 +187,41 @@ function calendar({hours = {}, plans = {plan: [], groupPlan: [], douyinPlan: []}
         tag, children: [], className: '', textContent: '', checked: false,
         append(...nodes) { this.children.push(...nodes); },
         replaceChildren(...nodes) { this.children = nodes; },
-        addEventListener() {},
+        addEventListener(type, fn) { this[`on${type}`] = fn; },
     });
     const byId = {};
     const $ = id => (byId[id] ??= element('div'));
     const clock = {now};
     const saved = [];
     const dayHours = hoursOf(hours);
-    const code = between(readSrc('renderer.js'), 'const pad = h =>', 'HUMAN_TOGGLES.forEach');
-    const api = new Function('$', 'document', 'dayHours', 'plans', 'dayCells', 'DAY_JOBS', 'fmtHour', 'call', 'readForm', 'Date', 'setInterval',
-        `${code}\nreturn {renderDayOverview, paintCalendar};`)(
-        $, {createElement: element}, dayHours, plans, dayCells, DAY_JOBS,
+    const forms = []; // cả cấu hình mỗi lần lưu
+    const toggles = [...Object.values(JOB_KEYS), 'autoRun', 'fbGroupAutoRun', 'douyinAutoRun'];
+    Object.values(JOB_KEYS).forEach(id => { $(id).checked = true; });
+    const readForm = () => ({dayHours: formatDayHours(dayHours), ...Object.fromEntries(toggles.map(id => [id, $(id).checked]))});
+    const code = between(readSrc('renderer.js'), 'const pad = h =>', "$('btnSave').onclick");
+    const api = new Function('$', 'document', 'dayHours', 'plans', 'dayCells', 'DAY_JOBS', 'JOB_KEYS', 'jobAllowed', 'allowedHours',
+        'fmtHour', 'call', 'readForm', 'Date', 'setInterval', `${code}\nreturn {renderDayOverview, paintCalendar};`)(
+        $, {createElement: element}, dayHours, plans, dayCells, DAY_JOBS, JOB_KEYS, jobAllowed, allowedHours,
         ts => new Date(ts).toTimeString().slice(0, 5),
-        (channel, cfg) => saved.push([channel, cfg.dayHours]), () => ({dayHours: formatDayHours(dayHours)}),
+        (channel, cfg) => { saved.push([channel, cfg.dayHours]); forms.push(cfg); }, readForm,
         {now: () => clock.now}, () => {});
     api.renderDayOverview();
-    const cols = () => $('dayOverview').children;
+    const boxes = () => $('dayOverview').children;
     const cell = h => {
-        const box = cols()[Math.floor(h / 6)].children[1 + h % 6];
+        const box = boxes()[h];
         const [hour, select, status] = box.children;
-        return {box, hour: hour.textContent, select, status: status.textContent};
+        return {box, hour: hour.textContent, select, status: status.textContent, options: select.children.map(o => o.textContent)};
     };
-    return {...api, $, clock, plans, saved, cols, cell, legend: () => $('calLegend').children.map(s => s.textContent)};
+    const toggle = (id, checked) => {
+        $(id).checked = checked;
+        $(id).onchange();
+    };
+    const choose = (h, kind) => {
+        const {select} = cell(h);
+        select.value = kind;
+        select.onchange();
+    };
+    return {...api, $, clock, plans, saved, forms, boxes, cell, toggle, choose, legend: () => $('calLegend').children.map(s => s.textContent)};
 }
 
 test('TC-1…TC-5 24 ô chọn việc, đổi là lưu ngay; giờ Trống ghi lướt ngẫu nhiên khi bật lướt', () => {
@@ -219,7 +232,7 @@ test('TC-1…TC-5 24 ô chọn việc, đổi là lưu ngay; giờ Trống ghi l
         select.value = kind;
         select.onchange();
     };
-    assert.equal(cal.cols().flatMap(c => c.children.slice(1)).length, 24);
+    assert.equal(cal.boxes().length, 24);
     assert.equal(cal.cell(8).select.value, 'post'); // TC-1
     assert.match(cal.cell(0).box.className, /job-free/); // TC-3
     assert.deepEqual(labels(0), ['Trống', 'Đăng video', 'Đăng group', 'Đăng TikTok', 'Comment link aff']);
@@ -248,14 +261,151 @@ test('TC-41, TC-42 lịch tổng nằm ở tab riêng, mặc định ẩn; cột
     assert.doesNotMatch(html, /màn hình chính|hour-grid/); // T-47, T-42
 });
 
-test('TC-43 24 ô xếp đúng 4 cột buổi: 05 ở Đêm, 06 ở Sáng, 17 ở Chiều, 18 ở Tối', () => {
-    const cols = calendar({now: at(10)}).cols();
-    assert.deepEqual(cols.map(c => c.children.length), [7, 7, 7, 7]); // tiêu đề + 6 ô
-    const hoursIn = name => cols.find(c => c.children[0].textContent.includes(name)).children.slice(1).map(b => b.children[0].textContent);
-    assert.equal(hoursIn('Đêm').at(-1), '05:00');
-    assert.equal(hoursIn('Sáng')[0], '06:00');
-    assert.equal(hoursIn('Chiều').at(-1), '17:00');
-    assert.equal(hoursIn('Tối')[0], '18:00');
+test('TC-43 24 ô giờ liền nhau 00→23, không tiêu đề buổi', () => {
+    const boxes = calendar({now: at(10)}).boxes();
+    assert.deepEqual(boxes.map(b => b.children[0].textContent), Array.from({length: 24}, (_, h) => `${String(h).padStart(2, '0')}:00`));
+    assert.ok(boxes.every(b => b.tag === 'div'));
+    assert.doesNotMatch(between(readSrc('renderer.js'), 'const pad = h =>', "$('btnSave').onclick"), /Đêm|Sáng|Chiều|Tối|'h3'/);
+});
+
+// ---------- BUG-03 (T-48…T-63): điều khiển lịch ở tab lịch, ô tích việc được phép chạy ----------
+test('TC-51, TC-53, TC-55, TC-66 vị trí nút "Cập nhật lịch", 3 ô tự chạy và 4 ô việc được phép chạy', () => {
+    const html = readSrc('index.html');
+    const blocks = {
+        calendar: between(html, 'id="featCalendar"', '<div class="logbar">'),
+        common: between(html, 'id="dlgCommon"', '</dialog>'),
+        comment: between(html, 'id="cfgComment"', 'id="btnSave"'),
+    };
+    const isOnlyIn = (id, name) => {
+        assert.equal(html.split(`id="${id}"`).length, 2, `${id} chỉ có 1`);
+        assert.ok(blocks[name].includes(`id="${id}"`), `${id} nằm trong ${name}`);
+    };
+    for (const id of ['btnReplan', 'autoRun', 'fbGroupAutoRun', 'douyinAutoRun']) isOnlyIn(id, 'calendar');
+    for (const id of ['autoStart', ...Object.values(JOB_KEYS)]) isOnlyIn(id, 'common');
+    for (const id of ['fbProfileUrl', 'fbCommentCount']) isOnlyIn(id, 'comment');
+    assert.match(blocks.comment, /Cấu hình chung/); // AC-25
+    for (const key of ['jobPost', 'jobGroup', 'jobTiktok']) {
+        assert.match(between(readSrc('renderer.js'), 'const FIELDS', '];'), new RegExp(`'${key}'`));
+    }
+});
+
+test('TC-52 "Cập nhật lịch": chỉ lịch group / TikTok chạy → không báo "Chưa chạy"; không gì chạy → báo', () => {
+    const code = between(readSrc('main.js'), "ipcMain.handle('replan'", '// Chrome dùng cho');
+    const press = (pipeline, groupScheduler, tiktokScheduler) => {
+        const logs = [];
+        let handler;
+        new Function('ipcMain', 'pipeline', 'groupScheduler', 'tiktokScheduler', 'loadConfig', 'log', code)(
+            {handle: (_, fn) => { handler = fn; }}, pipeline, groupScheduler, tiktokScheduler, () => ({}), (_, msg) => logs.push(msg));
+        handler();
+        return logs.join('\n');
+    };
+    assert.match(press(null, {running: true}, null), /Đã cập nhật lịch/);
+    assert.match(press(null, null, {}), /Đã cập nhật lịch/);
+    assert.match(press(null, {running: false}, null), /Chưa chạy/);
+    let replanned = 0;
+    assert.equal(press({running: true, replan: () => { replanned++; }}, {running: true}, null), '');
+    assert.equal(replanned, 1);
+});
+
+test('TC-54 đổi từng ô tự chạy → lưu cấu hình ngay với giá trị mới', () => {
+    const cal = calendar({now: at(7)});
+    for (const id of ['autoRun', 'fbGroupAutoRun', 'douyinAutoRun']) {
+        cal.toggle(id, true);
+        assert.equal(cal.saved.at(-1)[0], 'save-config');
+        assert.equal(cal.forms.at(-1)[id], true);
+    }
+    assert.equal(cal.forms.length, 3);
+});
+
+test('TC-55, TC-56 bỏ tích group → lưu ngay, ô chọn và chú thích không còn "Đăng group"; bỏ cả 4 → chỉ còn Trống', () => {
+    const cal = calendar({hours: {8: 'post', 9: 'group'}, now: at(7)});
+    cal.toggle('jobGroup', false);
+    assert.equal(cal.forms.at(-1).jobGroup, false);
+    for (let h = 0; h < 24; h++) assert.deepEqual(cal.cell(h).options, ['Trống', 'Đăng video', 'Đăng TikTok', 'Comment link aff']);
+    assert.deepEqual(cal.legend(), ['Đăng video 1 giờ', 'Đăng TikTok 0 giờ', 'Comment link aff 0 giờ', 'Trống 23 giờ']);
+    Object.values(JOB_KEYS).forEach(id => cal.toggle(id, false));
+    for (let h = 0; h < 24; h++) assert.deepEqual(cal.cell(h).options, ['Trống']);
+    assert.deepEqual(cal.legend(), ['Trống 24 giờ']);
+
+    const off = {dataDir: tmp(), dayHours: '12=post,13=group,14=tiktok,15=comment', jobPost: false, jobGroup: false, jobTiktok: false, fbCommentEnabled: false};
+    assert.deepEqual(getDayPlan(off, at(12)), []);
+    const browsing = getDayPlan({...off, dataDir: tmp(), humanEnabled: true, humanFacebook: true}, at(12));
+    assert.deepEqual([...new Set(browsing.map(e => e.kind))], ['human-fb']);
+    assert.equal(browsing.length, 12);
+});
+
+test('AC-20 (PMO #77) comment không tích: mọi tổ hợp 3 việc đăng → mỗi giờ chỉ có Trống và đúng các việc đang tích', () => {
+    const jobs = [['jobPost', 'Đăng video'], ['jobGroup', 'Đăng group'], ['jobTiktok', 'Đăng TikTok']];
+    const cal = calendar({now: at(7)});
+    cal.toggle('fbCommentEnabled', false);
+    for (let mask = 0; mask < 8; mask++) {
+        jobs.forEach(([id], i) => cal.toggle(id, !!(mask & (1 << i))));
+        const expected = ['Trống', ...jobs.filter((_, i) => mask & (1 << i)).map(([, name]) => name)];
+        for (let h = 0; h < 24; h++) assert.deepEqual(cal.cell(h).options, expected);
+    }
+});
+
+test('TC-57, TC-58 bỏ tích TikTok: ô 09 hiện Trống nhưng vẫn nhớ; tích lại thì trở về, trừ giờ đã chọn việc khác', () => {
+    const cal = calendar({hours: {9: 'tiktok', 11: 'tiktok'}, now: at(7)});
+    cal.toggle('jobTiktok', false);
+    assert.equal(cal.cell(9).select.value, '');
+    assert.match(cal.cell(9).box.className, /job-free/);
+    cal.choose(10, 'group');
+    cal.choose(11, 'post');
+    assert.equal(cal.saved.at(-1)[1], '9=tiktok,10=group,11=post');
+    cal.toggle('jobTiktok', true);
+    assert.deepEqual([9, 10, 11].map(h => cal.cell(h).select.value), ['tiktok', 'group', 'post']);
+    assert.match(cal.cell(9).box.className, /job-tiktok/);
+});
+
+test('TC-59, TC-65 bỏ tích việc đang chờ 15:xx → mục biến mất, giờ 15 có phiên lướt; tích lại → hẹn lại giờ 15', () => {
+    for (const [kind, key] of Object.entries(JOB_KEYS)) {
+        const cfg = {dataDir: tmp(), dayHours: `15=${kind}`, humanEnabled: true, humanFacebook: true};
+        const at15 = (c, now) => getDayPlan(c, now).filter(e => new Date(e.start).getHours() === 15).map(e => e.kind);
+        assert.deepEqual(at15(cfg, at(9)), [kind]);
+        assert.deepEqual(at15({...cfg, [key]: false}, at(10)), ['human-fb'], key);
+        assert.deepEqual(at15({...cfg, [key]: true}, at(11)), [kind]);
+    }
+});
+
+test('TC-59, TC-65 setDayConfig: bỏ tích / tích lại một việc có giờ → đánh thức bộ lịch', () => {
+    const cfg = {dayHours: '15=tiktok'};
+    try {
+        setDayConfig(cfg);
+        assert.equal(setDayConfig({...cfg, jobTiktok: false}), true);
+        assert.equal(setDayConfig({...cfg, jobTiktok: false, jobGroup: false}), false); // group không có giờ nào
+        assert.equal(setDayConfig({...cfg, jobTiktok: true}), true);
+    } finally {
+        setDayConfig(null);
+    }
+});
+
+test('TC-60 bỏ tích 07:00, tích lại 10:30, việc ở 08 và 12 → chỉ hẹn 12, không chạy bù 08', () => {
+    const cfg = {dataDir: tmp(), dayHours: '8=tiktok,12=tiktok'};
+    assert.equal(getDayPlan(cfg, at(6)).length, 2);
+    assert.deepEqual(getDayPlan({...cfg, jobTiktok: false}, at(7)), []);
+    assert.deepEqual(getDayPlan(cfg, at(10, 30)).map(e => new Date(e.at).getHours()), [12]);
+});
+
+test('TC-63, AC-23 (PMO #86) chưa có khoá mới → chỉ Đăng video được tích, giờ việc khác vẫn nhớ; đã lưu thì theo file cấu hình', () => {
+    const dir = tmp();
+    const code = between(readSrc('config.js'), 'const envFile', 'export function loadConfig');
+    const load = new Function('app', 'fs', 'path', `${code}\nreturn dir => ({...defaults(), ...readEnv(dir, Object.keys(defaults()))});`)(
+        {getPath: () => dir}, fs, path);
+    const env = lines => fs.writeFileSync(path.join(dir, '.env'), ['DAY_HOURS="8=post,9=group,11=tiktok"', ...lines].join('\n'));
+    env([]);
+    assert.equal(formatDayHours(allowedHours(load(dir))), '8=post');
+    assert.equal(formatDayHours(parseDayHours(load(dir))), '8=post,9=group,11=tiktok');
+    env(['JOB_POST=false', 'JOB_GROUP=true', 'JOB_TIKTOK=true']);
+    assert.equal(formatDayHours(allowedHours(load(dir))), '9=group,11=tiktok');
+});
+
+test('TC-64 comment đang tắt → giờ comment là Trống, dayHours không đổi', () => {
+    const old = {dayHours: '8=post,9=group,10=comment,11=tiktok', fbCommentEnabled: true};
+    assert.deepEqual(allowedHours(old), parseDayHours(old));
+    const off = {...old, fbCommentEnabled: false};
+    assert.equal(formatDayHours(allowedHours(off)), '8=post,9=group,11=tiktok');
+    assert.equal(formatDayHours(parseDayHours(off)), old.dayHours);
 });
 
 test('TC-44 5 loại ô có 5 màu khác nhau; đổi 09 từ TikTok sang group → ô và chú thích đổi ngay', () => {

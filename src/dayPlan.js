@@ -5,7 +5,7 @@ import path from 'path';
 import {log, logWarn} from './logger.js';
 import dayOverview from './dayOverview.cjs';
 
-const {DAY_JOBS, parseDayHours, formatDayHours} = dayOverview;
+const {DAY_JOBS, allowedHours, formatDayHours} = dayOverview;
 const HOUR_MS = 3600_000;
 const GAP_MS = 30 * 60_000; // BR-9: giờ bắt đầu cách việc ưu tiên trước ≥ 30 phút
 
@@ -62,7 +62,7 @@ export function onDayPlanChange(fn) {
 }
 
 // Lưu cấu hình (main) → bộ lịch dùng cấu hình này; bảng tổng / loại lướt đổi thì đánh thức bộ lịch, trả true
-const sigOf = cfg => JSON.stringify([formatDayHours(parseDayHours(cfg)), humanKinds(cfg)]);
+const sigOf = cfg => JSON.stringify([formatDayHours(allowedHours(cfg)), humanKinds(cfg)]);
 
 export function setDayConfig(cfg) {
     live = cfg;
@@ -82,7 +82,7 @@ export function setDayConfig(cfg) {
 export function getDayPlan(cfg, now = Date.now(), rand = Math.random) {
     const c = live ?? cfg;
     sig ??= sigOf(c); // mốc so sánh cho lần lưu cấu hình đầu tiên
-    const hours = parseDayHours(c);
+    const hours = allowedHours(c);
     const kinds = humanKinds(c);
     const key = JSON.stringify([new Date(now).toLocaleDateString('sv-SE'), formatDayHours(hours), kinds]);
     const file = path.join(c.dataDir, 'dayplan.json');
