@@ -1,17 +1,18 @@
 // Đăng 1 bài (text + ảnh) vào các group Facebook theo khung giờ hằng ngày (FEAT-021).
 // Thao tác Facebook port từ fb-crawler src/core/social/facebook/FacebookPostGroup.js (switchToPage, post).
-// Không chạy cùng lúc luồng video: lượt group chờ pipeline.waiting rồi giữ groupRun.busy, pipeline thấy busy thì đứng chờ.
+// Không chạy cùng lúc việc khác: mỗi lượt xin lượt hàng đợi chung (src/jobQueue.js, FEAT-029 BR-7).
 import fs from 'fs';
 import path from 'path';
 import {bus, log, logOk, logWarn, logError} from './logger.js';
-import {parseSchedule, planDay, fmtTime, dayStart, nextMidnight} from './pipeline.js';
+import {fmtTime, nextMidnight} from './pipeline.js';
 import {humanSession} from './human.js';
+import {runJob} from './jobQueue.js';
+import {getDayPlan, saveDayPlan, skipPast, dayPlanVersion, onDayPlanChange} from './dayPlan.js';
 
 const TAG = 'FBGROUP';
 const MAX_GROUPS = 10;
 const GAP_MIN_MS = 60_000;
 const GAP_MAX_MS = 3 * 60_000;
-const DAY_MS = 24 * 3600_000;
 const PLAN_TEXT = 'Đăng group Facebook';
 const IMAGE_EXT = /\.(jpe?g|png|webp)$/i;
 const SWITCH_BTN = 'span:has-text("Chuyển ngay"), span:has-text("Switch Now")';
@@ -30,8 +31,8 @@ const POST_BUTTONS = [
     'div[role="dialog"] div[role="button"]:has-text("Post")',
 ];
 
-// Cờ xếp hàng dùng chung với Pipeline (src/pipeline.js #waitUntil)
-export const groupRun = {busy: false, testing: false};
+// Lượt "Đăng thử 1 lượt" đang chạy (Dừng tab group ngắt được)
+export const groupRun = {testing: false};
 
 export const sleepMs = ms => new Promise(r => setTimeout(r, ms));
 
@@ -61,17 +62,14 @@ export function loadPost(textFile, imageDir) {
     return {content, images};
 }
 
-// BR-2, BR-4, BR-6: kiểm cấu hình lúc Bắt đầu, báo đủ mọi mục còn thiếu → trả các khung giờ
+// BR-2, BR-4, BR-6: kiểm cấu hình lúc Bắt đầu, báo đủ mọi mục còn thiếu. Giờ đăng chọn ở "Lịch tổng trong ngày" (FEAT-029)
 export function checkGroupConfig(cfg) {
-    const slots = parseSchedule(cfg.fbGroupTimes);
     const missing = [
-        !slots.length && 'khung giờ',
         !parseGroups(cfg.fbGroupUrls).length && 'danh sách group',
         !String(cfg.fbGroupPageUrl ?? '').trim() && 'link quản trị Page',
     ].filter(Boolean);
     if (missing.length) throw new Error(`Đăng group: chưa có ${missing.join(', ')}`);
     loadPost(cfg.fbGroupTextFile, cfg.fbGroupImageDir);
-    return slots;
 }
 
 // BR-4: mở link quản trị Page, bấm "Chuyển ngay". Không thấy nút = đang dùng Page rồi (như fb-crawler)
@@ -190,41 +188,29 @@ export async function runRound(ctx, cfg, {isRunning = () => true, notify = async
     return {ok, fail: failed.length};
 }
 
-// BR-8: chờ tới khi không có lượt group khác và luồng video không chạy hoặc đang ngủ chờ → giữ cờ (cùng tick)
-export async function waitTurn(getPipeline, {isRunning = () => true, sleep = sleepMs, tick = 1000} = {}) {
-    let warned = false;
-    while (isRunning()) {
-        const p = getPipeline();
-        if (!groupRun.busy && (!p?.running || p.waiting)) return (groupRun.busy = true);
-        if (!warned) log(TAG, '⏳ Luồng video đang làm việc — chờ rảnh rồi đăng group');
-        warned = true;
-        await sleep(tick);
-    }
-    return false;
-}
-
-// Một lượt có xếp hàng: Chrome profile group mở lúc chạy, đóng sau lượt cho nhẹ RAM
+// T-35: một lượt trong hàng đợi chung (FEAT-029 BR-7); tới lượt mà đã qua deadline (00:00 sau ngày hẹn) → {expired: true}.
+// Chrome profile group mở lúc chạy, đóng sau lượt cho nhẹ RAM
 export async function exclusiveRound(cfg, deps) {
-    const {openCtx, getPipeline = () => null, isRunning = () => true, notify = async () => {}, sleep = sleepMs} = deps;
-    if (!await waitTurn(getPipeline, {isRunning, sleep})) return null;
-    let ctx = null;
-    try {
-        if (deps.expired?.()) return {expired: true}; // lịch hằng ngày: tới lượt đã qua ngày → nhả cờ, không đăng
-        ctx = await openCtx();
-        return await runRound(ctx, cfg, deps);
-    } catch (err) {
-        logError(TAG, err.message);
-        await notify(`❌ Đăng group lỗi\n${err.message}`);
-        return null;
-    } finally {
-        groupRun.busy = false;
-        await ctx?.close().catch(() => {});
-    }
+    const {openCtx, isRunning = () => true, notify = async () => {}, deadline = Infinity, now} = deps;
+    return runJob('Đăng group', async () => {
+        if (!isRunning()) return null;
+        let ctx = null;
+        try {
+            ctx = await openCtx();
+            return await runRound(ctx, cfg, deps);
+        } catch (err) {
+            logError(TAG, err.message);
+            await notify(`❌ Đăng group lỗi\n${err.message}`);
+            return null;
+        } finally {
+            await ctx?.close().catch(() => {});
+        }
+    }, {deadline, now});
 }
 
-// "Đăng thử 1 lượt" (AC-11): không chạy chồng lượt đang chạy; Dừng (stopTestRound) ngắt trong ≤ 1 giây (BR-10)
+// "Đăng thử 1 lượt" (AC-11): xếp hàng chung với việc khác, không chạy chồng; Dừng (stopTestRound) ngắt trong ≤ 1 giây (BR-10)
 export async function testRound(cfg, deps = {}) {
-    if (groupRun.busy || groupRun.testing) throw new Error('Đang có lượt đăng group chạy — thử lại sau');
+    if (groupRun.testing) throw new Error('Đang có lượt đăng thử group chạy — thử lại sau');
     groupRun.testing = true;
     const base = deps.sleep ?? sleepMs;
     const sleep = async ms => {
@@ -245,59 +231,61 @@ export function stopTestRound() {
     return true;
 }
 
-// Lịch hằng ngày (BR-6, BR-10): mỗi khung đã tick 1 lượt vào giờ ngẫu nhiên trong khung, hết ngày lên lịch ngày sau
+// Lịch hằng ngày: giờ "Đăng group" trên "Lịch tổng trong ngày", mỗi giờ 1 lượt vào phút ngẫu nhiên (FEAT-029 BR-9)
 export class GroupScheduler {
     running = false;
-    after = 0; // mốc bắt đầu khung đã dùng gần nhất
-    plan = []; // {at, status, text} cho "Lịch đã lên"
+    plan = []; // mục 'group' hôm nay của lịch ngày chung, cho "Lịch đã lên"
     #wakers = new Set();
+    #idle = false; // đang ngủ chờ giờ hẹn (không phải nghỉ giữa 2 group) → đổi bảng tổng mới được đánh thức
 
     constructor(cfg, deps = {}) {
-        this.slots = checkGroupConfig(cfg);
+        checkGroupConfig(cfg);
         this.cfg = cfg;
         this.deps = deps;
         this.now = deps.now ?? Date.now;
         this.rand = deps.rand ?? Math.random;
     }
 
+    // T-34: lượt đăng group chưa chạy của hôm nay, theo giờ hẹn
     nextPlan() {
-        return planDay(this.slots, this.now(), this.after, this.rand);
+        this.plan = getDayPlan(this.cfg, this.now(), this.rand).filter(e => e.kind === 'group');
+        return this.plan.filter(e => e.status === 'pending');
     }
 
     async start() {
         this.running = true;
         log(TAG, '▶️ Bắt đầu lịch đăng group');
+        const off = onDayPlanChange(() => this.#idle && [...this.#wakers].forEach(wake => wake())); // AC-2: đổi bảng tổng → lên lại ngay
         try {
+            skipPast(this.cfg, ['group'], this.now(), this.rand);
             while (this.running) {
                 const now = this.now();
                 const plan = this.nextPlan();
-                const entries = plan.map(s => ({at: s.at, status: 'pending', text: PLAN_TEXT}));
-                const today = dayStart(now);
-                this.plan = this.plan.filter(e => e.at >= today).concat(entries); // BR-6: chỉ giữ mục hôm nay
                 this.#emitPlan();
                 if (!plan.length) { // BR-5
                     log(TAG, '🌙 Hôm nay hết khung giờ đăng group — chờ tới 00:00 để lên lịch ngày mới');
                     await this.#sleepUntil(nextMidnight(now));
                     continue;
                 }
-                log(TAG, `🗓️ Hẹn ${plan.length} lượt đăng group: ${plan.map(s => fmtTime(s.at)).join(', ')}`);
-                for (const [i, s] of plan.entries()) {
-                    await this.#sleepUntil(s.at);
-                    if (!this.running) break;
-                    this.after = s.start;
-                    log(TAG, `▶️ Tới lượt đăng group (hẹn ${fmtTime(s.at)})`);
-                    // BR-8: chờ luồng video tới qua 00:00 của ngày khung → bỏ lượt
-                    const expired = () => this.now() >= nextMidnight(s.start);
-                    const res = await exclusiveRound(this.cfg, {...this.deps, isRunning: () => this.running, sleep: ms => this.#sleep(ms),
-                        rand: this.rand, expired});
-                    if (res?.expired) logWarn(TAG, `Bỏ lượt đăng group hẹn ${fmtTime(s.at)}: đã qua ngày`);
-                    entries[i].status = res?.expired ? 'skip' : 'done';
-                    this.#emitPlan();
-                }
+                const s = plan[0];
+                log(TAG, `🗓️ Hẹn đăng group lúc ${fmtTime(s.at)} (${plan.length} lượt còn lại hôm nay)`);
+                await this.#sleepUntil(s.at);
+                if (!this.running) break;
+                if (this.now() < s.at || !this.nextPlan().includes(s)) continue; // bảng tổng vừa đổi → lên lại
+                log(TAG, `▶️ Tới lượt đăng group (hẹn ${fmtTime(s.at)})`);
+                const res = await exclusiveRound(this.cfg, {...this.deps, isRunning: () => this.running, sleep: ms => this.#sleep(ms),
+                    rand: this.rand, now: this.now, deadline: nextMidnight(s.start)});
+                // Dừng khi chưa thử group nào (còn chờ hàng đợi / đang mở Chrome) → giữ "chưa chạy" để Bắt đầu lại thì đăng
+                if (!this.running && !res?.expired && !res?.ok && !res?.fail) break;
+                if (res?.expired) logWarn(TAG, `Bỏ lượt đăng group hẹn ${fmtTime(s.at)}: đã qua ngày`); // BR-8
+                s.status = res?.expired ? 'skip' : 'done';
+                saveDayPlan();
+                this.#emitPlan();
             }
         } catch (err) {
             logError(TAG, err.message);
         } finally {
+            off();
             this.running = false;
             this.plan = this.plan.filter(e => e.status !== 'pending');
             this.#emitPlan();
@@ -307,7 +295,7 @@ export class GroupScheduler {
 
     // BUG-01 (BR-16, D-6): lượt group cho mục "Lịch đã lên", kênh riêng để không đụng lịch của Pipeline
     #emitPlan() {
-        bus.emit('groupPlan', this.plan.map(e => ({...e})));
+        bus.emit('groupPlan', this.plan.map(e => ({at: e.at, status: e.status, text: PLAN_TEXT})));
     }
 
     stop() {
@@ -330,8 +318,11 @@ export class GroupScheduler {
         });
     }
 
-    // Ngủ từng đoạn ≤ 1 phút để máy ngủ/thức dậy không làm lệch giờ hẹn
+    // Ngủ từng đoạn ≤ 1 phút để máy ngủ/thức dậy không làm lệch giờ hẹn; lịch ngày đổi thì thôi chờ (AC-2)
     async #sleepUntil(at) {
-        while (this.running && this.now() < at) await this.#sleep(Math.min(at - this.now(), 60_000));
+        const v = dayPlanVersion();
+        this.#idle = true;
+        while (this.running && this.now() < at && dayPlanVersion() === v) await this.#sleep(Math.min(at - this.now(), 60_000));
+        this.#idle = false;
     }
 }

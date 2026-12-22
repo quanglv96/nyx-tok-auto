@@ -3,19 +3,20 @@
 import fs from 'fs';
 import path from 'path';
 import {bus, log, logOk, logWarn, logError} from './logger.js';
-import {IdStore, parseSchedule, planDay, shuffle, fmtTime, dayStart, nextMidnight} from './pipeline.js';
+import {IdStore, shuffle, fmtTime, nextMidnight} from './pipeline.js';
+import {runJob} from './jobQueue.js';
+import {getDayPlan, saveDayPlan, skipPast, dayPlanVersion, onDayPlanChange} from './dayPlan.js';
 import {parseInput, fetchUserPosts, fetchDetail, cachedSearch} from './crawlers/douyin.js';
 import {douyinHeaders} from './douyinFetch.js';
 import {localizeOne} from './douyin-localize.js';
 import {ChannelStore, pickBackfill, enqueueNew, loadQueue, saveQueue} from './douyin-channels.js';
 import {uploadToTiktok} from './tiktok.js';
 import {sendTelegram} from './telegram.js';
-import {humanSession, parseMinutes, pickHumanSession} from './human.js';
+import {humanSession, parseMinutes} from './human.js';
 
 const TAG = 'DOUYIN';
 const DAY_MS = 86_400_000;
 const CHANNEL_CHECK_MS = 60 * 60_000; // BR-16: kiểm kênh mỗi giờ
-const LATE_MS = 60_000;               // khung "HH:MM" có end = giờ hẹn → cho trễ 1 phút mới tính là quá giờ
 const TRIES = 3;                      // mỗi khung thử tối đa 3 video cùng loại
 const PRODUCT_SEARCH_MAX = 20;
 const PLAN_TEXT = 'Đăng TikTok (Douyin)';
@@ -26,9 +27,8 @@ const splitList = (text, re) => [...new Set(String(text ?? '').split(re).map(s =
 const dayKey = ts => new Date(ts).toLocaleDateString('sv-SE'); // YYYY-MM-DD theo giờ máy
 
 // AC-15: kiểm cấu hình lúc Chạy lịch, báo đủ mọi mục còn thiếu. Link kênh sai → cảnh báo, bỏ qua link đó.
-// Có kind ('product' | 'vlog', nút Test 1 luồng) → chỉ cần mục của loại đó, không cần khung giờ (BR-19)
+// Có kind ('product' | 'vlog', nút Test 1 luồng) → chỉ cần mục của loại đó (BR-19). Giờ đăng chọn ở "Lịch tổng trong ngày" (FEAT-029)
 export function checkTiktokConfig(cfg, kind) {
-    const slots = kind ? [] : parseSchedule(cfg.douyinTimes);
     const keywords = splitList(cfg.douyinKeywords, /[\r\n,;]+/);
     const channels = [];
     for (const link of splitList(cfg.douyinChannels, /[\s,;]+/)) {
@@ -41,20 +41,17 @@ export function checkTiktokConfig(cfg, kind) {
         }
     }
     const missing = [
-        !kind && !slots.length && 'khung giờ',
         kind !== 'product' && !channels.length && 'link kênh Douyin hợp lệ',
         kind !== 'vlog' && !keywords.length && 'từ khoá sản phẩm',
     ].filter(Boolean);
     if (missing.length) throw new Error(`${kind ? 'Test 1 luồng' : 'Lịch đăng TikTok'}: chưa có ${missing.join(', ')}`);
-    return {slots, channels, keywords};
+    return {channels, keywords};
 }
 
-// BR-23: lịch lướt TikTok lúc chờ; tắt → không có khung nào, không kiểm hai mục còn lại
+// BR-23: lướt TikTok lúc chờ; giờ lướt = giờ Trống trên "Lịch tổng trong ngày" (FEAT-029 BR-10)
 export function checkHumanConfig(cfg) {
-    if (!cfg.douyinHumanEnabled) return {humanSlots: [], humanMinutes: null};
-    const humanSlots = parseSchedule(cfg.douyinHumanTimes);
-    if (!humanSlots.length) throw new Error('Đã bật lướt TikTok nhưng chưa tick khung giờ lướt nào');
-    return {humanSlots, humanMinutes: parseMinutes(cfg.douyinHumanMinutes)};
+    if (!cfg.douyinHumanEnabled) return {humanOn: false, humanMinutes: null};
+    return {humanOn: true, humanMinutes: parseMinutes(cfg.douyinHumanMinutes)};
 }
 
 export class TiktokScheduler {
@@ -105,13 +102,12 @@ export class TiktokScheduler {
 
     async start() {
         this.running = true;
-        log(TAG, `▶️ Bắt đầu lịch đăng TikTok (${this.slots.length} video / ngày)`);
+        log(TAG, '▶️ Bắt đầu lịch đăng TikTok');
+        const off = onDayPlanChange(() => this.#wake?.()); // AC-2: đổi bảng tổng → lên lại ngay
         try {
             this.env = await this.deps.getEnv();
-            if (this.running) {
-                this.planHuman();
-                this.startChannelCheck();
-            }
+            skipPast(this.cfg, ['tiktok', this.humanOn && 'human-tiktok'], this.now(), this.rand);
+            if (this.running) this.startChannelCheck();
             while (this.running) await this.#runDay();
         } catch (err) {
             if (this.running) {
@@ -119,6 +115,7 @@ export class TiktokScheduler {
                 await this.#notify(`❌ Lịch đăng TikTok dừng do lỗi\n${err.message}`);
             }
         } finally {
+            off();
             this.running = false;
             clearInterval(this.channelTimer);
             this.plan = this.plan.filter(e => e.status !== 'pending');
@@ -127,37 +124,40 @@ export class TiktokScheduler {
         }
     }
 
+    // T-36: mục của lịch này trong lịch ngày chung (BR-6: chỉ hôm nay) → this.plan; trả lượt đăng chưa chạy
+    #day() {
+        const kinds = ['tiktok', this.humanOn && 'human-tiktok'];
+        this.plan = getDayPlan(this.cfg, this.now(), this.rand).filter(e => kinds.includes(e.kind));
+        return this.plan.filter(e => e.kind === 'tiktok' && e.status === 'pending');
+    }
+
     async #runDay() {
         const now = this.now();
-        const day = planDay(this.slots, now, this.state.after, this.rand);
-        const entries = day.map(s => ({at: s.at, status: 'pending', text: PLAN_TEXT}));
-        const today = dayStart(now);
-        this.plan = this.plan.filter(e => e.at >= today).concat(entries); // BR-6: chỉ giữ mục hôm nay
-        this.#emitPlan();
-        if (!day.length) { // BR-5
+        const pending = this.#day();
+        this.planHuman(); // mỗi vòng lấy lại phiên lướt: lượt đăng vừa rồi có thể đã qua 00:00 hoặc bảng tổng đã đổi
+        if (!pending.length) { // BR-5
             log(TAG, '🌙 Hôm nay hết khung giờ đăng TikTok — chờ tới 00:00 để lên lịch ngày mới');
             await this.#sleepUntil(nextMidnight(now));
-            if (this.running) this.planHuman();
             return;
         }
-        log(TAG, `🗓️ Hẹn ${day.length} lượt đăng TikTok: ${day.map(s => fmtTime(s.at)).join(', ')}`);
-        for (const [i, slot] of day.entries()) {
-            await this.#sleepUntil(slot.at);
-            if (!this.running) return;
-            this.state.after = slot.start;
-            this.saveState();
-            let posted = false;
-            if (this.now() >= nextMidnight(slot.start)) {
-                // FEAT-029 BR-7, BR-8: video trước chạy quá giờ kết thúc khung vẫn đăng; chỉ bỏ khi đã qua ngày
-                logWarn(TAG, `Khung ${fmtTime(slot.start)} đã qua ngày — bỏ`);
-                await this.#notify(`⏭️ Bỏ khung đăng TikTok ${fmtTime(slot.start)}\nLý do: đã qua ngày`);
-            } else {
-                posted = await this.runSlot(slot, day.length - i - 1);
-            }
-            if (!posted && !this.running) return; // Dừng giữa chừng: mục pending do start() dọn
-            entries[i].status = posted ? 'done' : 'skip';
-            this.#emitPlan();
+        const slot = pending[0];
+        log(TAG, `🗓️ Hẹn đăng TikTok lúc ${fmtTime(slot.at)} (${pending.length} lượt còn lại hôm nay)`);
+        await this.#sleepUntil(slot.at);
+        if (!this.running) return;
+        if (this.now() < slot.at || !this.#day().includes(slot)) return; // bảng tổng vừa đổi → lên lại
+        if (this.humanSlot?.at <= slot.at) return this.humanTurn(); // phiên lướt hẹn trước mà chưa chạy → lướt trước (BR-7)
+        // T-37 (BR-7, BR-8): xin lượt hàng đợi chung rồi mới lấy khoá Chrome Douyin (R-5); tới lượt đã qua ngày → bỏ
+        const res = await runJob('Đăng TikTok', () => this.runSlot(slot, pending.length - 1),
+            {deadline: nextMidnight(slot.start), now: this.now});
+        if (res?.expired) {
+            logWarn(TAG, `Khung ${fmtTime(slot.start)} đã qua ngày — bỏ`);
+            await this.#notify(`⏭️ Bỏ khung đăng TikTok ${fmtTime(slot.start)}\nLý do: đã qua ngày`);
         }
+        const posted = res === true;
+        if (!posted && !this.running) return; // Dừng giữa chừng: mục pending không hiện nữa
+        slot.status = posted ? 'done' : 'skip';
+        saveDayPlan();
+        this.#emitPlan();
     }
 
     stop() {
@@ -236,46 +236,40 @@ export class TiktokScheduler {
         }
     }
 
-    // BR-24: mục lướt kế tiếp; hết thì hẹn các khung lướt còn lại trong ngày (như planDay của lượt đăng)
+    // T-38: phiên lướt TikTok kế tiếp = mục 'human-tiktok' chưa chạy của lịch ngày chung (giờ Trống, BR-10)
+    // (tắt lướt thì plan không có mục này → null) và phát "Lịch đã lên"
     planHuman() {
-        if (!this.humanSlots.length) return;
-        const next = () => this.plan.find(e => e.human && e.status === 'pending') ?? null;
-        if (!next()) {
-            const day = planDay(this.humanSlots, this.now(), this.state.humanAfter, this.rand);
-            this.plan = this.plan.concat(day.map(s => ({...s, human: true, status: 'pending', text: HUMAN_TEXT})));
-            this.#emitPlan();
-        }
-        this.humanSlot = next();
-        if (this.humanSlot) log(TAG, `🧍 Hẹn lướt TikTok lúc ${fmtTime(this.humanSlot.at)}`);
+        this.#day();
+        const next = this.plan.find(e => e.kind === 'human-tiktok' && e.status === 'pending') ?? null;
+        if (next && next !== this.humanSlot) log(TAG, `🧍 Hẹn lướt TikTok lúc ${fmtTime(next.at)}`);
+        this.humanSlot = next;
+        this.#emitPlan();
     }
 
-    // Lướt 1 phiên trong lúc chờ giờ đăng postAt. Chờ khoá chung trước rồi mới tính giờ (đang kiểm kênh thì lướt sau đó).
-    // Còn quá ngắn → để lần chờ sau; hết khung → bỏ. Lỗi chỉ ghi log, không làm dừng lịch đăng (BR-25)
-    humanTurn(postAt) {
-        return this.#withLock(async () => {
-            if (!this.running) return;
-            const slot = this.humanSlot;
-            let status = 'skip';
-            if (this.now() > slot.end + LATE_MS) {
-                logWarn(TAG, 'Hết khung lướt TikTok mà chưa có lúc rảnh — bỏ phiên này');
-            } else {
-                const until = pickHumanSession(this.now(), postAt, this.humanMinutes, this.rand);
-                if (!until) return;
-                this.state.humanAfter = slot.start;
-                this.saveState();
-                try {
-                    await this.io.humanSession(await this.deps.openCtx(), 'tiktok', until, () => this.running,
-                        Number(this.cfg.douyinHumanLikeRate) || 0);
-                    status = 'done';
-                } catch (err) {
-                    logWarn(TAG, `Phiên lướt TikTok lỗi: ${err.message}`);
-                }
-                if (!this.running) return; // Dừng giữa phiên: mục pending do start() dọn
+    // T-39: lướt 1 phiên qua hàng đợi chung rồi khoá Chrome Douyin (R-5). Quá giờ hẹn vẫn lướt khi tới lượt (BR-7),
+    // qua ngày thì bỏ (BR-8); dài theo "phút/phiên" (Q-9). Lỗi chỉ ghi log, không làm dừng lịch đăng (BR-25)
+    async humanTurn() {
+        const slot = this.humanSlot;
+        this.#day();
+        if (!this.plan.includes(slot) || slot.status !== 'pending') return this.planHuman(); // giờ này vừa đổi trên bảng tổng
+        const res = await runJob('Lướt TikTok', () => this.#withLock(async () => {
+            if (!this.running) return null;
+            const [lo, hi] = this.humanMinutes;
+            const until = this.now() + (lo + this.rand() * (hi - lo)) * 60_000;
+            try {
+                await this.io.humanSession(await this.deps.openCtx(), 'tiktok', until, () => this.running,
+                    Number(this.cfg.douyinHumanLikeRate) || 0);
+                return 'done';
+            } catch (err) {
+                logWarn(TAG, `Phiên lướt TikTok lỗi: ${err.message}`);
+                return 'skip';
             }
-            slot.status = status;
-            this.#emitPlan();
-            this.planHuman();
-        });
+        }), {deadline: nextMidnight(slot.start), now: this.now});
+        if (!this.running) return; // Dừng giữa phiên: mục pending không hiện nữa
+        if (res?.expired) logWarn(TAG, `Bỏ phiên lướt TikTok hẹn ${fmtTime(slot.at)}: đã qua ngày`);
+        slot.status = res?.expired ? 'skip' : res;
+        saveDayPlan();
+        this.planHuman();
     }
 
     // Mỗi kênh lấy trang đầu, video mới nhất chưa đăng vào hàng chờ; lỗi một kênh → log + Telegram, kênh khác vẫn kiểm
@@ -407,7 +401,9 @@ export class TiktokScheduler {
     }
 
     #emitPlan() {
-        bus.emit('douyinPlan', this.plan.map(e => ({...e})));
+        bus.emit('douyinPlan', this.plan.map(e => (e.kind === 'tiktok'
+            ? {at: e.at, status: e.status, text: PLAN_TEXT}
+            : {at: e.at, status: e.status, text: HUMAN_TEXT, human: true})));
     }
 
     async #notify(text) {
@@ -419,10 +415,12 @@ export class TiktokScheduler {
     }
 
     // Ngủ từng đoạn ≤ 1 phút (máy ngủ dậy không lệch giờ hẹn), stop() đánh thức ngay. Tới mốc lướt thì lướt tại đây (D-16)
+    // Lịch ngày đổi (AC-2) thì thôi chờ để #runDay lấy lại lượt sớm nhất
     async #sleepUntil(at) {
-        while (this.running && this.now() < at) {
-            if (this.humanSlot && this.now() >= this.humanSlot.at) await this.humanTurn(at);
-            if (!this.running) return;
+        const v = dayPlanVersion();
+        while (this.running && this.now() < at && dayPlanVersion() === v) {
+            if (this.humanSlot && this.now() >= this.humanSlot.at) await this.humanTurn();
+            if (!this.running || dayPlanVersion() !== v) return;
             const now = this.now(), human = this.humanSlot?.at;
             const ms = Math.min(at - now, 60_000, human > now ? human - now : Infinity);
             await new Promise(resolve => {

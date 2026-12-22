@@ -25,6 +25,8 @@ const defaults = () => ({
     autoStart: true,       // khởi động cùng Windows
     autoRun: false,        // mở app là tự bấm Bắt đầu tab Đăng video
     fbGroupAutoRun: false, // mở app là tự bấm Bắt đầu tab Đăng group
+    // FEAT-029: việc ưu tiên từng giờ trên "Lịch tổng trong ngày" ("8=post,9=tiktok"); trống = chuyển từ 4 khoá giờ cũ
+    dayHours: '',
     scheduleEnabled: true,
     scheduleTimes: '05:00-06:00, 12:00-13:00, 20:00-21:00', // tick theo giờ trên UI, mỗi khung 1 video
     humanEnabled: true,    // lúc chờ thỉnh thoảng lướt Facebook/Xiaohongshu như người thật (src/human.js)

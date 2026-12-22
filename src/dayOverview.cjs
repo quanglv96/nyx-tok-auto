@@ -1,11 +1,37 @@
-// FEAT-029 BR-1, BR-3: bảng 24 giờ của "Lịch tổng trong ngày" — mỗi giờ ghi tên mọi lịch đang bật đã tick giờ đó.
-// grids: [{name, enabled, hours: [0..23]}] → 24 mảng tên (CommonJS để renderer require và test import được)
-function dayOverview(grids) {
-    const rows = Array.from({length: 24}, () => []);
-    for (const g of grids) {
-        if (g.enabled) g.hours.forEach(h => rows[h].push(g.name));
-    }
-    return rows;
+// FEAT-029 BUG-01: "Lịch tổng trong ngày" — mỗi giờ 0..23 tối đa 1 việc ưu tiên, lưu ở khoá cấu hình dayHours
+// dạng "8=post,9=tiktok" (giờ không ghi = Trống). CommonJS để renderer require và module ESM import được.
+const DAY_JOBS = {post: 'Đăng video', group: 'Đăng group', tiktok: 'Đăng TikTok', comment: 'Comment link aff'};
+// BR-3: cấu hình cũ trùng giờ → giữ theo thứ tự này
+const LEGACY_KEYS = [['post', 'scheduleTimes'], ['group', 'fbGroupTimes'], ['tiktok', 'douyinTimes'], ['comment', 'fbCommentTimes']];
+
+// Khung giờ cũ ("05:00-06:00, 07:30-09:00") → các giờ được tick (như lưới giờ cũ)
+function legacyHours(text) {
+    const ranges = String(text ?? '').split(/[,;\n]/).map(s => s.trim()).filter(Boolean).map(part => part.split('-').map(t => {
+        const [h, m] = t.split(':').map(Number);
+        return h * 60 + (m || 0);
+    })).filter(r => r.every(Number.isFinite)).map(([a, b = a]) => [a, b < a ? b + 1440 : b]);
+    const hit = x => ranges.some(([a, b]) => (a === b ? Math.floor(a / 60) * 60 === x : a <= x && x < b));
+    return Array.from({length: 24}, (_, h) => h).filter(h => hit(h * 60) || hit(h * 60 + 1440));
 }
 
-module.exports = {dayOverview};
+// T-19: cfg → mảng 24 ('post' | 'group' | 'tiktok' | 'comment' | ''). Chưa có dayHours → chuyển từ 4 khoá giờ cũ
+function parseDayHours(cfg) {
+    const hours = Array(24).fill('');
+    const text = String(cfg.dayHours ?? '').trim();
+    if (text) {
+        for (const part of text.split(',')) {
+            const [h, kind] = part.split('=').map(s => s.trim());
+            if (/^\d{1,2}$/.test(h) && +h < 24 && DAY_JOBS[kind]) hours[+h] = kind;
+        }
+        return hours;
+    }
+    for (const [kind, key] of LEGACY_KEYS) {
+        for (const h of legacyHours(cfg[key])) hours[h] ||= kind;
+    }
+    return hours;
+}
+
+// T-20: mảng 24 → "8=post,9=tiktok", bỏ giờ Trống
+const formatDayHours = hours => hours.map((kind, h) => (kind ? `${h}=${kind}` : '')).filter(Boolean).join(',');
+
+module.exports = {DAY_JOBS, LEGACY_KEYS, parseDayHours, formatDayHours};

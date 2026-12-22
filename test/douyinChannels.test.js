@@ -12,6 +12,8 @@ import {IdStore, Pipeline} from '../src/pipeline.js';
 import {TiktokScheduler, checkTiktokConfig} from '../src/tiktokSchedule.js';
 import {fetchVideo} from '../src/douyinFetch.js';
 import {bus} from '../src/logger.js';
+import {runJob} from '../src/jobQueue.js';
+import {getDayPlan, setDayConfig} from '../src/dayPlan.js';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-ch-'));
 const aw = (id, t) => ({aweme_id: id, create_time: t, video: {play_addr: {url_list: [`https://v/${id}`]}}});
@@ -29,15 +31,16 @@ test('TC-1, LOGIC-02 TC-22 khoá Douyin có trong defaults, FIELDS và ô nhập
     const fields = /const FIELDS = \[([\s\S]*?)\];/.exec(src('renderer.js'))[1];
     const html = src('index.html');
     const dialog = id => html.slice(html.indexOf(`id="${id}"`), html.indexOf('</dialog>', html.indexOf(`id="${id}"`)));
-    for (const k of ['douyinChannels', 'douyinKeywords', 'douyinTimes', 'douyinCaption', 'douyinAutoRun']) {
+    for (const k of ['douyinChannels', 'douyinKeywords', 'douyinCaption', 'douyinAutoRun']) {
         assert.ok(fields.includes(`'${k}'`), `${k} thiếu trong FIELDS`);
         assert.ok(dialog(k === 'douyinAutoRun' ? 'dlgCommon' : 'dlgTiktok').includes(`id="${k}"`), `${k} thiếu ô nhập`);
         assert.match(src('config.js'), new RegExp(`\\b${k}:`));
     }
     assert.doesNotMatch(dialog('dlgVideo'), /id="douyin/);
     for (const f of ['config.js', 'renderer.js', 'index.html']) assert.ok(!src(f).includes('douyinEnabled'), f);
-    assert.match(src('renderer.js'), /hourGrid\('tiktokHourGrid', 'douyinTimes', 'tiktokHourCount'[,)]/);
-    for (const id of ['tiktokHourGrid', 'tiktokHourCount', 'btnTiktokStart', 'btnTiktokStop', 'tiktokChip']) {
+    // FEAT-029 BUG-01: giờ đăng TikTok chọn ở "Lịch tổng trong ngày", không còn lưới giờ riêng
+    for (const id of ['tiktokHourGrid', 'tiktokHourCount', 'douyinTimes']) assert.ok(!html.includes(`id="${id}"`), id);
+    for (const id of ['btnTiktokStart', 'btnTiktokStop', 'tiktokChip']) {
         assert.ok(html.includes(`id="${id}"`), id);
     }
 });
@@ -234,15 +237,14 @@ test('TC-4 checkChannels: video mới nhất đã đăng → không thêm vào h
     assert.ok(!fs.existsSync(p.queueFile));
 });
 
-test('LOGIC-02 TC-24 thiếu khung giờ, kênh, từ khoá → lỗi nêu đủ mục; mọi link kênh sai = thiếu kênh', () => {
-    assert.throws(() => checkTiktokConfig({}), /chưa có khung giờ, link kênh Douyin hợp lệ, từ khoá sản phẩm$/);
-    const ok = {douyinTimes: '08:00-09:00', douyinChannels: 'https://www.douyin.com/user/A', douyinKeywords: 'k1'};
+test('LOGIC-02 TC-24 thiếu kênh, từ khoá → lỗi nêu đủ mục; mọi link kênh sai = thiếu kênh; FEAT-029: không còn kiểm khung giờ', () => {
+    assert.throws(() => checkTiktokConfig({}), /chưa có link kênh Douyin hợp lệ, từ khoá sản phẩm$/);
+    const ok = {douyinChannels: 'https://www.douyin.com/user/A', douyinKeywords: 'k1'};
     assert.throws(() => checkTiktokConfig({...ok, douyinChannels: 'https://x.com/user/a\nhttps://www.douyin.com/video/7312345678901234567'}),
         /chưa có link kênh Douyin hợp lệ$/);
-    assert.throws(() => checkTiktokConfig({...ok, douyinTimes: ''}), /chưa có khung giờ$/);
     assert.throws(() => checkTiktokConfig({...ok, douyinKeywords: ' \n'}), /chưa có từ khoá sản phẩm$/);
     assert.deepEqual(checkTiktokConfig({...ok, douyinChannels: `${ok.douyinChannels}\nhttps://x.com/bad`}),
-        {slots: [{start: 480, end: 540}], channels: ['A'], keywords: ['k1']});
+        {channels: ['A'], keywords: ['k1']});
 });
 
 test('AC-2/AC-5/TC-12 vlog từ hàng chờ: đăng TikTok, ghi posted', async () => {
@@ -615,7 +617,8 @@ test('LOGIC-02 TC-38 tạo lại lịch sau khi khung 08:00 đã chạy → khô
     const p = makeScheduler(cfg, {dir, now: () => clock.t, rand: () => 0.9});
     assert.equal(p.pickKind(slotAt(17, 20), 0), 'vlog');
     const emits = await runSchedule(p, clock, {limit: 0});
-    assert.deepEqual(emits[0].map(e => new Date(e.at).getHours()), [20]);
+    // FEAT-029 D-3: lịch ngày chung giữ lượt 08:00 đã chạy (BR-6), chỉ còn 20:00 chờ
+    assert.deepEqual(emits[0].map(e => [new Date(e.at).getHours(), e.status]), [[8, 'done'], [20, 'pending']]);
 });
 
 test('LOGIC-02 TC-39 file trạng thái thiếu hoặc hỏng → coi như chưa chạy gì', () => {
@@ -661,13 +664,82 @@ test('FEAT-029 TC-14 tới lượt khi khung đã quá giờ kết thúc nhưng 
     assert.equal(p.calls.telegram.filter(t => /Bỏ khung/.test(t)).length, 0);
 });
 
-test('FEAT-029 TC-17 lượt TikTok khung 23:00 bị chờ tới 00:10 → bỏ, Telegram lý do "đã qua ngày"', async () => {
-    const clock = {t: at(17, 22)};
-    const p = makeScheduler({douyinTimes: '23:00-23:30'}, {now: () => clock.t, search: [V.v4]});
-    const emits = await runSchedule(p, clock, {wake: () => at(18, 0, 10)});
+test('FEAT-029 TC-15 lượt TikTok 23:xx bị việc khác giữ hàng đợi tới 00:10 → bỏ, Telegram lý do "đã qua ngày"', async () => {
+    const clock = {t: at(17, 23)};
+    const p = makeScheduler({dayHours: '23=tiktok'}, {now: () => clock.t, search: [V.v4]});
+    let release;
+    const busy = runJob('Đăng video', () => new Promise(r => { release = r; }));
+    const run = runSchedule(p, clock, {until: list => list.some(e => e.status === 'skip')});
+    try {
+        for (let i = 0; i < 30; i++) await tick();
+        assert.equal(p.calls.localize.length, 0); // đang chờ lượt, chưa đăng
+        clock.t = at(18, 0, 10);
+    } finally {
+        release();
+    }
+    await busy;
+    const emits = await run;
     assert.deepEqual(statuses(emits.at(-1)), ['skip']);
     assert.equal(p.calls.localize.length, 0);
-    assert.match(p.calls.telegram[0], /Bỏ khung đăng TikTok[\s\S]*Lý do: đã qua ngày/);
+    assert.match(p.calls.telegram.find(t => /đã qua ngày/.test(t)), /Bỏ khung đăng TikTok[\s\S]*Lý do: đã qua ngày/);
+});
+
+test('FEAT-029 TC-14 việc Facebook và TikTok tới cùng lúc → chỉ một chạy, TikTok chờ xong mới đăng', async () => {
+    const clock = {t: at(17, 8)};
+    const p = makeScheduler({dayHours: '8=tiktok'}, {now: () => clock.t, rand: () => 0, search: [V.v4]});
+    let release;
+    const busy = runJob('Đăng group', () => new Promise(r => { release = r; }));
+    const run = runSchedule(p, clock);
+    try {
+        for (let i = 0; i < 30; i++) await tick();
+        assert.equal(p.calls.tiktok.length, 0);
+    } finally {
+        release();
+    }
+    await busy;
+    const emits = await run;
+    assert.deepEqual(statuses(emits.at(-1)), ['done']);
+    assert.equal(p.calls.tiktok.length, 1);
+});
+
+// FEAT-029 verify #24: lịch TikTok đang ngủ thì đổi bảng tổng (before → after) → lên lại ngay; đồng hồ nhảy tới lượt sớm nhất,
+// đăng xong 1 lượt thì Dừng
+async function tiktokChange(now, before, after) {
+    const clock = {t: now};
+    const p = makeScheduler({dayHours: before}, {now: () => clock.t, rand: () => 0, search: [V.v4]});
+    const emits = [];
+    const on = list => {
+        emits.push(list);
+        if (!p.running) return;
+        if (emits.length === 1) return void setImmediate(() => setDayConfig({...p.cfg, dayHours: after})); // lúc đang ngủ
+        if (list.some(e => e.status === 'done')) return p.stop();
+        const next = list.find(e => e.status === 'pending');
+        if (next) clock.t = Math.max(clock.t, next.at);
+    };
+    bus.on('douyinPlan', on);
+    try {
+        await p.start();
+    } finally {
+        bus.off('douyinPlan', on);
+        setDayConfig(null);
+    }
+    return {p, emits};
+}
+
+test('FEAT-029 TC-27 lịch TikTok đang chờ 00:00, 08:00 đổi dòng 09 sang Đăng TikTok → hẹn 09:00 ngay, tới giờ thì đăng', async () => {
+    const {p, emits} = await tiktokChange(at(17, 8), '20=post', '9=tiktok,20=post');
+    assert.deepEqual(emits[0], []);
+    assert.deepEqual(emits[1].map(e => [e.at, e.status]), [[at(17, 9), 'pending']]);
+    assert.deepEqual(emits.at(-1).map(e => [e.at, e.status]), [[at(17, 9), 'done']]);
+    assert.equal(p.calls.tiktok.length, 1);
+});
+
+test('FEAT-029 TC-28 lịch TikTok đang chờ lượt 15:00, 09:30 thêm giờ 10 → đăng lượt 10 trước, lượt 15 vẫn chờ', async () => {
+    const {p, emits} = await tiktokChange(at(17, 9, 30), '15=tiktok', '10=tiktok,15=tiktok');
+    assert.deepEqual(emits[0].map(e => e.at), [at(17, 15)]);
+    const posted = emits.find(list => list.some(e => e.status === 'done')); // emit cuối (sau Dừng) đã bỏ mục pending
+    assert.deepEqual(posted.map(e => [e.at, e.status]), [[at(17, 10), 'done'], [at(17, 15), 'pending']]);
+    assert.equal(p.calls.tiktok.length, 1);
 });
 
 // ================= FEAT-024: 3 nút test Douyin theo kênh =================
@@ -1106,9 +1178,10 @@ test('BUG-01 TC-56 Huỷ xác nhận → không gọi gì; đồng ý → lưu c
 });
 
 // ================= FEAT-024 PMO #31: lướt TikTok lúc chờ =================
-const HUMAN = {douyinHumanEnabled: true, douyinHumanTimes: '10:00-11:00', douyinHumanMinutes: '12', douyinHumanLikeRate: 25};
+// FEAT-029 BUG-01: giờ lướt = giờ Trống trên "Lịch tổng trong ngày"; khoá douyinHumanTimes thôi dùng
+const HUMAN = {douyinHumanEnabled: true, douyinHumanMinutes: '12', douyinHumanLikeRate: 25};
 
-test('#31 TC-57 4 khoá lướt có trong defaults, FIELDS, dlgTiktok và lưới giờ; không còn humanTiktok', () => {
+test('#31 TC-57 3 khoá lướt có trong defaults, FIELDS, dlgTiktok; không còn lưới giờ lướt, không còn humanTiktok', () => {
     const dialog = between(src('index.html'), 'id="dlgTiktok"', '</dialog>');
     const fields = between(src('renderer.js'), 'const FIELDS = [', '];');
     for (const k of Object.keys(HUMAN)) {
@@ -1117,34 +1190,32 @@ test('#31 TC-57 4 khoá lướt có trong defaults, FIELDS, dlgTiktok và lướ
         assert.ok(dialog.includes(`id="${k}"`), k);
     }
     assert.match(src('config.js'), /douyinHumanEnabled: false/);
-    for (const id of ['tiktokHumanHourGrid', 'tiktokHumanHourCount']) assert.ok(dialog.includes(`id="${id}"`), id);
-    assert.ok(src('renderer.js').includes("hourGrid('tiktokHumanHourGrid', 'douyinHumanTimes', 'tiktokHumanHourCount'"));
+    for (const id of ['tiktokHumanHourGrid', 'tiktokHumanHourCount', 'douyinHumanTimes']) assert.ok(!dialog.includes(`id="${id}"`), id);
     for (const f of ['config.js', 'renderer.js', 'index.html', 'pipeline.js']) assert.ok(!src(f).includes('humanTiktok'), f);
 });
 
-test('#31 TC-58 bật lướt, 2 khung → lịch có thêm 2 mục "Lướt TikTok" nằm trong khung; Dừng thì bỏ', async () => {
-    const clock = {t: at(17, 0)};
-    const p = makeScheduler({...HUMAN, douyinHumanTimes: '10:00-11:00, 14:00-15:00'}, {now: () => clock.t});
+test('#31 TC-58, AC-10 bật lướt → mỗi giờ Trống còn lại có 1 mục "Lướt TikTok", giờ đăng không có; Dừng thì bỏ', async () => {
+    const clock = {t: at(17, 21)};
+    const p = makeScheduler({...HUMAN, dayHours: '23=tiktok'}, {now: () => clock.t});
     const emits = await runSchedule(p, clock, {limit: 0});
     const full = emits.find(list => list.some(e => !e.human));
     assert.equal(full.length, 3);
     const human = full.filter(e => e.text === 'Lướt TikTok');
     assert.deepEqual(statuses(human), ['pending', 'pending']);
-    human.forEach((e, i) => assert.ok(e.at >= at(17, [10, 14][i]) && e.at < at(17, [11, 15][i])));
+    human.forEach((e, i) => assert.ok(e.at >= at(17, [21, 22][i]) && e.at < at(17, [22, 23][i])));
     assert.deepEqual(emits.at(-1), []);
 });
 
 test('#31 TC-59 tới mốc lướt lúc đang chờ → lướt 1 lần bằng Chrome Douyin, đúng tỷ lệ like, rồi vẫn đăng', async () => {
-    const clock = {t: at(17, 0)};
-    const p = makeScheduler({...HUMAN, douyinHumanTimes: '06:00-07:00'}, {now: () => clock.t, search: [V.v4]});
+    const clock = {t: at(17, 7)};
+    const p = makeScheduler(HUMAN, {now: () => clock.t, search: [V.v4]});
     const emits = await runSchedule(p, clock, {limit: 2});
     assert.deepEqual(p.calls.human.map(({ctx, site, likeRate}) => ({ctx, site, likeRate})), [{ctx: 'dctx', site: 'tiktok', likeRate: 25}]);
     assert.equal(emits.at(-1).find(e => e.human).status, 'done');
     assert.equal(p.calls.tiktok.length, 1);
-    assert.equal(p.state.humanAfter, at(17, 6));
 });
 
-// Đã tới mốc lướt 10:00 (rand 0 → hẹn ngay đầu khung)
+// Đã tới mốc lướt 10:00 (giờ 10 Trống, rand 0 → hẹn ngay đầu giờ)
 function dueHuman(opts = {}) {
     const clock = {t: at(17, 10)};
     const p = makeScheduler(HUMAN, {now: () => clock.t, rand: () => 0, ...opts});
@@ -1153,34 +1224,160 @@ function dueHuman(opts = {}) {
     return {p, clock};
 }
 
-test('#31 TC-60 giờ đăng còn 10 phút, thời lượng 12 phút → xong trước giờ đăng 2 phút', async () => {
+test('#31 TC-60 FEAT-029 Q-9 phiên lướt dài đủ "phút/phiên", không cắt theo giờ việc kế', async () => {
     const {p} = dueHuman();
-    await p.humanTurn(at(17, 10, 10));
-    assert.deepEqual(p.calls.human.map(c => c.until), [at(17, 10, 8)]);
+    await p.humanTurn();
+    assert.deepEqual(p.calls.human.map(c => c.until), [at(17, 10, 12)]);
+    assert.equal(p.plan.find(e => e.kind === 'human-tiktok').status, 'done');
 });
 
-test('#31 TC-61 giờ đăng còn dưới 4 phút → chưa lướt; đăng xong còn trong khung thì lướt', async () => {
-    const {p, clock} = dueHuman();
-    await p.humanTurn(at(17, 10, 3));
-    assert.equal(p.calls.human.length, 0);
-    assert.equal(p.humanSlot.status, 'pending');
-    assert.equal(p.state.humanAfter, undefined);
-    clock.t = at(17, 10, 20);
-    await p.humanTurn(at(17, 20));
-    assert.deepEqual(p.calls.human.map(c => c.until), [at(17, 10, 32)]);
-    assert.equal(p.plan[0].status, 'done');
+test('#31 TC-22, AC-11 đang lướt thì việc ưu tiên tới giờ phải chờ lướt xong', async () => {
+    let finish;
+    const order = [];
+    const {p} = dueHuman({human: async () => {
+        order.push('lướt');
+        await new Promise(r => { finish = r; });
+        order.push('lướt xong');
+    }});
+    const turn = p.humanTurn();
+    for (let i = 0; i < 10; i++) await tick();
+    const post = runJob('Đăng video', async () => order.push('đăng video'));
+    for (let i = 0; i < 10; i++) await tick();
+    assert.deepEqual(order, ['lướt']);
+    finish();
+    await Promise.all([turn, post]);
+    assert.deepEqual(order, ['lướt', 'lướt xong', 'đăng video']);
 });
 
-test('#31 TC-62 hết khung lướt mới rảnh → bỏ phiên; FEAT-029: hôm nay hết khung thì chưa hẹn, qua 00:00 mới hẹn ngày mới (TC-18, TC-11)', async () => {
+test('#31 TC-25, AC-13 phiên lướt quá giờ hẹn vì đang bận → vẫn lướt khi rảnh; chờ qua 00:00 thì bỏ (BR-8)', async () => {
     const {p, clock} = dueHuman();
-    clock.t = at(17, 11, 30);
-    await p.humanTurn(at(17, 20));
-    assert.equal(p.calls.human.length, 0);
-    assert.equal(p.plan[0].status, 'skip');
-    assert.equal(p.humanSlot, null);
-    clock.t = at(18, 0);
-    p.planHuman();
-    assert.equal(p.humanSlot.start, at(18, 10));
+    const slot = p.humanSlot;
+    clock.t = at(17, 11, 30); // trước FEAT-029: hết khung → bỏ
+    await p.humanTurn();
+    assert.equal(p.calls.human.length, 1);
+    assert.equal(slot.status, 'done');
+
+    const late = dueHuman();
+    const lateSlot = late.p.humanSlot;
+    let release;
+    const busy = runJob('Đăng group', () => new Promise(r => { release = r; }));
+    const turn = late.p.humanTurn();
+    for (let i = 0; i < 10; i++) await tick(); // runJob gọi fn ở microtask sau → mới có release
+    assert.equal(late.p.calls.human.length, 0); // đang chờ lượt
+    late.clock.t = at(18, 0, 10);
+    release();
+    await Promise.all([busy, turn]);
+    assert.equal(late.p.calls.human.length, 0);
+    assert.equal(lateSlot.status, 'skip');
+});
+
+// Lịch TikTok có lướt; onPost chạy lúc đang đăng (đổi giờ / đổi bảng tổng). Đồng hồ chỉ nhảy tới mục chờ kế tiếp
+// (không tự nhảy qua 00:00 như runSchedule). Dừng khi đã lướt 1 phiên hoặc đăng quá 1 lượt
+async function postThenHuman(now, dayHours, onPost) {
+    const clock = {t: now};
+    const p = makeScheduler({...HUMAN, dayHours}, {now: () => clock.t, rand: () => 0, search: [V.v4]});
+    const upload = p.io.uploadToTiktok;
+    p.io.uploadToTiktok = async (...args) => { onPost(clock, p); return upload(...args); };
+    const emits = [];
+    const on = list => {
+        emits.push(list);
+        if (!p.running) return;
+        if (p.calls.human.length > 0 || p.calls.tiktok.length > 1) return p.stop();
+        const next = list.find(e => e.status === 'pending');
+        if (next) clock.t = Math.max(clock.t, next.at);
+    };
+    bus.on('douyinPlan', on);
+    try {
+        await p.start();
+        return {p, emits, clock};
+    } finally {
+        bus.off('douyinPlan', on);
+        setDayConfig(null);
+    }
+}
+
+test('FEAT-029 TC-29 lượt TikTok giờ 23 đăng xong lúc 00:10 → ngày mới vẫn hẹn và chạy phiên lướt đầu tiên', async () => {
+    const {p, clock} = await postThenHuman(at(17, 23), '23=tiktok', c => { c.t = at(18, 0, 10); });
+    assert.equal(p.calls.tiktok.length, 1);
+    assert.equal(p.calls.human.length, 1);
+    assert.ok(clock.t >= at(18, 0, 10) && clock.t < at(18, 2));
+});
+
+test('FEAT-029 TC-30 đang đăng TikTok thì đổi giờ 23 sang Trống → đăng xong vẫn lướt trong giờ 23 hôm nay', async () => {
+    const {p, emits} = await postThenHuman(at(17, 22), '22=tiktok,23=post',
+        (c, s) => setDayConfig({...s.cfg, dayHours: '22=tiktok'}));
+    assert.equal(p.calls.tiktok.length, 1);
+    assert.equal(p.calls.human.length, 1);
+    const human = emits.at(-1).find(e => e.human);
+    assert.equal(human.status, 'done');
+    assert.equal(human.at, at(17, 23));
+});
+
+// Lịch TikTok có lướt, ghi thứ tự lướt/đăng; onPost chạy lúc đang đăng
+function orderedScheduler(clock, dayHours, onPost = () => {}) {
+    const order = [];
+    const p = makeScheduler({...HUMAN, dayHours}, {now: () => clock.t, rand: () => 0, search: [V.v4, V.v2],
+        human: async () => { order.push('lướt'); }});
+    const upload = p.io.uploadToTiktok;
+    p.io.uploadToTiktok = async (...args) => { order.push('đăng'); onPost(); return upload(...args); };
+    return {p, order};
+}
+
+test('FEAT-029 TC-33, AC-7 việc khác giữ hàng đợi tới 11:10, lướt hẹn 10:00 và đăng TikTok hẹn 11:00 đều trễ → lướt trước, đăng sau', async () => {
+    const clock = {t: at(17, 10)};
+    const {p, order} = orderedScheduler(clock, '11=tiktok');
+    let release;
+    const busy = runJob('Đăng group', () => new Promise(r => { release = r; }));
+    const run = runSchedule(p, clock, {until: () => order.includes('đăng')});
+    try {
+        for (let i = 0; i < 30; i++) await tick();
+        assert.deepEqual(order, []);
+        clock.t = at(17, 11, 10);
+    } finally {
+        release();
+    }
+    await Promise.all([busy, run]);
+    assert.deepEqual(order, ['lướt', 'đăng']);
+});
+
+test('FEAT-029 TC-33, AC-7 lượt TikTok 09:00 đăng tới 11:10 → lướt hẹn 10:00 vẫn chạy bù, trước lượt đăng 11:00', async () => {
+    const clock = {t: at(17, 9)};
+    const {p, order} = orderedScheduler(clock, '9=tiktok,11=tiktok', () => { clock.t = Math.max(clock.t, at(17, 11, 10)); });
+    await runSchedule(p, clock, {until: () => order.length >= 3});
+    assert.deepEqual(order, ['đăng', 'lướt', 'đăng']);
+});
+
+// FEAT-029 verify #41 (Lỗi 6): lịch ngày đã dựng từ trước lúc Bắt đầu
+test('FEAT-029 TC-36, TC-38 lịch dựng lúc 07:00, 10:30 mới Bắt đầu lịch TikTok → giờ 07–09 bị bỏ, giờ 10 vẫn lướt, 12 vẫn đăng', async () => {
+    const clock = {t: at(17, 7)};
+    const {p, order} = orderedScheduler(clock, '8=tiktok,12=tiktok,20=tiktok');
+    getDayPlan(p.cfg, clock.t, () => 0); // tab khác chạy trước
+    clock.t = at(17, 10, 30);
+    const emits = await runSchedule(p, clock, {until: () => order.includes('đăng')});
+    const hoursBy = status => emits[0].filter(e => e.status === status).map(e => new Date(e.at).getHours());
+    assert.deepEqual(hoursBy('skip'), [7, 8, 9]);
+    assert.equal(hoursBy('pending')[0], 10);
+    assert.deepEqual(order, ['lướt', 'lướt', 'đăng']); // 10, 11, 12
+    assert.equal(clock.t, at(17, 12));
+});
+
+test('FEAT-029 TC-37 dayplan.json còn lượt TikTok 21:00 chưa chạy, mở lại app Bắt đầu lúc 22:00 → không đăng bù, log hết khung giờ', async () => {
+    const clock = {t: at(17, 21)};
+    const p = makeScheduler({dayHours: '21=tiktok'}, {now: () => clock.t, rand: () => 0, search: [V.v4]});
+    getDayPlan(p.cfg, clock.t, () => 0);
+    getDayPlan({dataDir: tmp(), dayHours: ''}, clock.t); // bộ nhớ sang lịch khác như vừa mở app
+    clock.t = at(17, 22);
+    const logs = [];
+    const onLog = e => logs.push(e.msg);
+    bus.on('log', onLog);
+    try {
+        const emits = await runSchedule(p, clock);
+        assert.deepEqual(statuses(emits[0]), ['skip']);
+    } finally {
+        bus.off('log', onLog);
+    }
+    assert.equal(p.calls.tiktok.length, 0);
+    assert.ok(logs.some(m => /Hôm nay hết khung giờ đăng TikTok/.test(m)));
 });
 
 test('#31 TC-63 đang kiểm kênh khi tới giờ lướt → chờ xong mới lướt, giờ kết thúc tính lại', async () => {
@@ -1207,14 +1404,12 @@ test('#31 TC-64 không bật lướt → không lướt, lịch chỉ có lượ
     assert.equal(p.calls.human.length, 0);
 });
 
-test('#31 TC-65/TC-66 bật lướt mà thiếu khung giờ hoặc sai thời lượng → lịch báo đúng mục; tắt lướt hoặc Test 1 luồng thì bỏ qua', () => {
-    const noTimes = {...HUMAN, douyinHumanTimes: ''}, badMinutes = {...HUMAN, douyinHumanMinutes: 'abc'};
-    assert.throws(() => makeScheduler(noTimes), /chưa tick khung giờ lướt/);
+test('#31 TC-65/TC-66 bật lướt mà sai thời lượng → lịch báo lỗi; tắt lướt hoặc Test 1 luồng thì bỏ qua; FEAT-029: không cần khung giờ lướt', () => {
+    const badMinutes = {...HUMAN, douyinHumanMinutes: 'abc'};
+    assert.equal(makeScheduler(HUMAN).humanOn, true);
     assert.throws(() => makeScheduler(badMinutes), /Thời lượng phiên lướt không hợp lệ: "abc"/);
-    for (const cfg of [noTimes, badMinutes]) {
-        makeScheduler({...cfg, douyinHumanEnabled: false});
-        assert.deepEqual(makeScheduler(cfg, {kind: 'product'}).humanSlots, []);
-    }
+    assert.equal(makeScheduler({...badMinutes, douyinHumanEnabled: false}).humanOn, false);
+    assert.equal(makeScheduler(badMinutes, {kind: 'product'}).humanOn, false);
 });
 
 test('#31 TC-67/TC-68 tab Facebook chỉ lướt Facebook, Xiaohongshu dù cấu hình cũ còn humanTiktok; không tick trang nào → báo lỗi', () => {
@@ -1227,8 +1422,8 @@ test('#31 TC-69 mở Chrome hoặc phiên lướt lỗi → bỏ phiên, lịch 
     let opens = 0;
     for (const opts of [{human: async () => { throw new Error('newPage lỗi'); }},
         {openCtx: async () => { if (++opens === 2) throw new Error('Chrome lỗi'); return 'dctx'; }}]) { // lần 1 = kiểm kênh, lần 2 = lướt
-        const clock = {t: at(17, 0)};
-        const p = makeScheduler({...HUMAN, douyinHumanTimes: '06:00-07:00'}, {now: () => clock.t, search: [V.v4], ...opts});
+        const clock = {t: at(17, 7)}; // giờ 07 Trống → lướt, giờ 08 đăng
+        const p = makeScheduler(HUMAN, {now: () => clock.t, search: [V.v4], ...opts});
         const emits = await runSchedule(p, clock, {limit: 2});
         assert.equal(emits.at(-1).find(e => e.human).status, 'skip');
         assert.equal(emits.at(-1).find(e => !e.human).status, 'done');
@@ -1263,19 +1458,19 @@ test('#31 TC-71 nút Human TikTok ở tab Đăng TikTok, không ở Test chung; 
     assert.deepEqual(calls, [['test-human', 'tiktok', '7', {humanLikeRate: '25'}]]);
 });
 
-test('#31 TC-72 tạo lại lịch sau khi khung lướt đã chạy → không hẹn lại; file trạng thái cũ chưa có mốc lướt → không lỗi', async () => {
+test('#31 TC-72 tạo lại lịch sau khi phiên lướt đã chạy → không hẹn lại; file trạng thái cũ chưa có mốc lướt → không lỗi', async () => {
     const dir = tmp();
-    const clock = {t: at(17, 0)};
-    const cfg = {...HUMAN, douyinHumanTimes: '06:00-07:00, 14:00-15:00'};
-    await runSchedule(makeScheduler(cfg, {dir, now: () => clock.t, search: [V.v4], rand: () => 0.2}), clock, {limit: 1});
-    clock.t = at(17, 6, 50); // vẫn trong khung 06:00 đã lướt
-    const again = makeScheduler(cfg, {dir, now: () => clock.t});
+    const clock = {t: at(17, 7)};
+    await runSchedule(makeScheduler(HUMAN, {dir, now: () => clock.t, search: [V.v4], rand: () => 0.2}), clock, {limit: 1});
+    clock.t = at(17, 7, 50); // vẫn trong giờ 07 đã lướt
+    const again = makeScheduler(HUMAN, {dir, now: () => clock.t});
     again.planHuman();
-    assert.deepEqual(again.plan.map(e => e.start), [at(17, 14)]);
+    assert.equal(again.plan.find(e => e.start === at(17, 7)).status, 'done');
+    assert.equal(again.humanSlot.start, at(17, 9)); // giờ 08 là giờ đăng
 
     fs.writeFileSync(again.stateFile, JSON.stringify({after: at(17, 8), productDay: '2026-12-17'}));
-    const old = makeScheduler(cfg, {dir, now: () => clock.t});
+    const old = makeScheduler(HUMAN, {dir, now: () => clock.t});
     assert.deepEqual(old.state, {after: at(17, 8), productDay: '2026-12-17'});
     old.planHuman();
-    assert.deepEqual(old.plan.map(e => e.start), [at(17, 6), at(17, 14)]);
+    assert.equal(old.humanSlot.start, at(17, 9));
 });

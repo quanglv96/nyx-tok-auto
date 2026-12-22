@@ -25,6 +25,7 @@ import {refreshOnStartup, loadLinks, refreshLinks, loadLinksInBackground, affApi
 import {commentReels} from './fbComment.js';
 import {GroupScheduler, testRound, stopTestRound} from './fbGroupPost.js';
 import {TiktokScheduler} from './tiktokSchedule.js';
+import {setDayConfig} from './dayPlan.js';
 import {setupAutoUpdater} from './updater.js';
 import {VERSION} from './version.js';
 
@@ -120,9 +121,11 @@ ipcMain.handle('save-config', (_, cfg) => {
     saveConfig(cfg);
     const next = loadConfig();
     if (affApiChanged(prev, next)) loadLinksInBackground(next); // FEAT-023 BR-8
+    const dayChanged = setDayConfig(next); // FEAT-029 BR-2: bảng tổng đổi giờ → mọi bộ lịch đang chạy lên lại ngay
     if (app.isPackaged) app.setLoginItemSettings({openAtLogin: !!loadConfig().autoStart});
     setLogDir(path.join(loadConfig().dataDir, 'logs'));
-    logOk('CONFIG', 'Đã lưu cấu hình' + (pipeline?.running ? ' — áp dụng từ lần chạy sau' : ''));
+    const later = dayChanged ? ' — lịch tổng áp dụng ngay, mục khác từ lần chạy sau' : ' — áp dụng từ lần chạy sau';
+    logOk('CONFIG', 'Đã lưu cấu hình' + (pipeline?.running ? later : ''));
 });
 
 ipcMain.handle('pick-dir', async () =>
@@ -341,7 +344,7 @@ async function fbGroupChrome() {
     }
     return fbGroupCtx;
 }
-const groupDeps = cfg => ({openCtx: fbGroupChrome, getPipeline: () => pipeline, notify: text => sendTelegram(cfg, text).catch(() => {})});
+const groupDeps = cfg => ({openCtx: fbGroupChrome, notify: text => sendTelegram(cfg, text).catch(() => {})});
 
 ipcMain.handle('fbgroup-login', async () => {
     const ctx = await fbGroupChrome();

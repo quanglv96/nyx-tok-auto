@@ -1,5 +1,5 @@
 const {ipcRenderer} = require('electron');
-const {dayOverview} = require('./dayOverview.cjs');
+const {DAY_JOBS, parseDayHours, formatDayHours} = require('./dayOverview.cjs');
 
 const $ = id => document.getElementById(id);
 
@@ -13,15 +13,18 @@ for (const name of ['alert', 'confirm']) {
     };
 }
 const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnabled', 'caption', 'tiktokEnabled', 'fbEnabled', 'fbHashtags', 'videosPerUrl', 'delayMinutes', 'maxScrolls',
-    'chromePath', 'chromeProfileDir', 'telegramToken', 'telegramAdmin', 'scheduleEnabled', 'scheduleTimes', 'humanEnabled', 'humanFacebook', 'humanXhs', 'humanLikeRate', 'humanTimes','humanMinutes', 'autoStart', 'autoRun',
+    'chromePath', 'chromeProfileDir', 'telegramToken', 'telegramAdmin', 'scheduleEnabled', 'humanEnabled', 'humanFacebook', 'humanXhs', 'humanLikeRate', 'humanMinutes', 'autoStart', 'autoRun',
     'tfRandom', 'tfRotate', 'tfColor', 'tfFps', 'tfAudio', 'tfPip', 'reactionPath', 'subCover',
-    'fbCommentEnabled', 'fbProfileUrl', 'fbCommentCount', 'fbCommentTemplate', 'fbCommentMaxScrolls', 'fbCommentTimes',
+    'fbCommentEnabled', 'fbProfileUrl', 'fbCommentCount', 'fbCommentTemplate', 'fbCommentMaxScrolls',
     'affApiUrl', 'affApiKey', 'affCategory', 'affMarketplace',
     'dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume',
     'translateUrl', 'translateKey',
-    'fbGroupTimes', 'fbGroupUrls', 'fbGroupPageUrl', 'fbGroupTextFile', 'fbGroupImageDir', 'fbGroupAutoRun',
-    'douyinChannels', 'douyinKeywords', 'douyinTimes', 'douyinCaption', 'douyinFollowText', 'douyinAutoRun',
-    'douyinHumanEnabled', 'douyinHumanTimes', 'douyinHumanMinutes', 'douyinHumanLikeRate'];
+    'fbGroupUrls', 'fbGroupPageUrl', 'fbGroupTextFile', 'fbGroupImageDir', 'fbGroupAutoRun',
+    'douyinChannels', 'douyinKeywords', 'douyinCaption', 'douyinFollowText', 'douyinAutoRun',
+    'douyinHumanEnabled', 'douyinHumanMinutes', 'douyinHumanLikeRate'];
+// FEAT-029 D-5: 6 khoá giờ cũ thôi dùng — lưu rỗng để cấu hình cũ chỉ được chuyển sang dayHours một lần (BR-3)
+const OLD_HOUR_KEYS = ['scheduleTimes', 'humanTimes', 'fbCommentTimes', 'fbGroupTimes', 'douyinTimes', 'douyinHumanTimes'];
+let dayHours = Array(24).fill(''); // việc ưu tiên từng giờ trên "Lịch tổng trong ngày"
 const STEPS = ['B1 Truy cập nguồn', 'B2 Quét video', 'B3 Lọc video mới', 'B4 Tải video', 'B5 Đăng TikTok', 'B6 Đăng Facebook', 'B7 Thông báo & xoá'];
 const MAX_LOG_LINES = 1500;
 
@@ -65,7 +68,8 @@ async function loadConfig() {
     FIELDS.forEach(f => $(f).type === 'checkbox' ? $(f).checked = !!cfg[f] : $(f).value = cfg[f] ?? '');
     syncPlatforms();
     syncDub();
-    HOUR_GRIDS.forEach(g => g.load(cfg[g.field] ?? ''));
+    dayHours = parseDayHours(cfg);
+    renderDayOverview();
     URL_LISTS.forEach(l => l.load(cfg[l.field] ?? ''));
     $('version').textContent = `v${cfg.version}`;
     $('st-total').textContent = cfg.total;
@@ -74,6 +78,8 @@ async function loadConfig() {
 function readForm() {
     const cfg = {};
     FIELDS.forEach(f => cfg[f] = $(f).type === 'checkbox' ? $(f).checked : $(f).type === 'number' ? Number($(f).value) : $(f).value.trim());
+    OLD_HOUR_KEYS.forEach(k => cfg[k] = '');
+    cfg.dayHours = formatDayHours(dayHours);
     return cfg;
 }
 
@@ -178,53 +184,28 @@ function syncPlatforms() {
 }
 for (const id of ['tiktokEnabled', 'fbEnabled']) $(id).onchange = () => { syncPlatforms(); call('save-config', readForm()); };
 
-// Khung giờ đăng / lướt: 24 ô tick theo giờ, lưu vào field dạng "05:00-06:00, 12:00-13:00" (mỗi ô 1 video / 1 phiên)
+// FEAT-029 BUG-01 (BR-1, BR-2, BR-10): "Lịch tổng trong ngày" — 24 dòng, mỗi dòng chọn 1 việc ưu tiên, đổi là lưu ngay.
+// Giờ Trống ghi "lướt ngẫu nhiên" khi có loại lướt đang bật.
 const pad = h => `${String(h % 24).padStart(2, '0')}:00`;
-// name/toggle: tên lịch và ô bật lịch (không có = luôn bật) cho "Lịch tổng trong ngày" (FEAT-029 BR-2)
-function hourGrid(gridId, field, countId, name, toggle) {
-    const boxes = Array.from({length: 24}, (_, h) => Object.assign(document.createElement('input'), {type: 'checkbox', value: h}));
-    const sync = () => {
-        const on = boxes.filter(b => b.checked).map(b => `${pad(+b.value)}-${pad(+b.value + 1)}`);
-        $(field).value = on.join(', ');
-        $(countId).replaceChildren('Đã chọn ', Object.assign(document.createElement('b'), {textContent: `${on.length} giờ`}),
-            on.length ? `: ${on.join(' · ')}` : ' — chưa tick giờ nào');
-        renderDayOverview();
-    };
-    $(gridId).replaceChildren(...boxes.map(box => {
-        box.onchange = () => { sync(); call('save-config', readForm()); };
-        const label = Object.assign(document.createElement('label'), {className: 'check'});
-        label.append(box, `${pad(+box.value)}-${pad(+box.value + 1)}`);
-        return label;
-    }));
-    // Cấu hình cũ dạng tự gõ ("07:30-09:00") → tick các giờ nằm trong khung
-    const load = text => {
-        const ranges = text.split(/[,;\n]/).map(s => s.trim().split('-').map(t => {
-            const [h, m] = t.split(':').map(Number);
-            return h * 60 + (m || 0);
-        })).filter(r => r.every(Number.isFinite)).map(([a, b = a]) => [a, b < a ? b + 1440 : b]);
-        const hit = x => ranges.some(([a, b]) => a === b ? Math.floor(a / 60) * 60 === x : a <= x && x < b);
-        boxes.forEach(box => box.checked = hit(box.value * 60) || hit(box.value * 60 + 1440));
-        sync();
-    };
-    const hours = () => boxes.filter(b => b.checked).map(b => +b.value);
-    return {field, load, name, toggle, hours};
-}
-const HOUR_GRIDS = [hourGrid('hourGrid', 'scheduleTimes', 'hourCount', 'Đăng video', 'scheduleEnabled'),
-    hourGrid('humanHourGrid', 'humanTimes', 'humanHourCount', 'Lướt FB/XHS', 'humanEnabled'),
-    hourGrid('commentHourGrid', 'fbCommentTimes', 'commentHourCount', 'Comment aff', 'fbCommentEnabled'),
-    hourGrid('groupHourGrid', 'fbGroupTimes', 'groupHourCount', 'Đăng group'),
-    hourGrid('tiktokHourGrid', 'douyinTimes', 'tiktokHourCount', 'Đăng TikTok'),
-    hourGrid('tiktokHumanHourGrid', 'douyinHumanTimes', 'tiktokHumanHourCount', 'Lướt TikTok', 'douyinHumanEnabled')];
-
-// FEAT-029 BR-1…BR-3: "Lịch tổng trong ngày" dựng từ form hiện tại, đổi ngay khi tick giờ / bật tắt lịch (chưa cần Lưu)
+const HUMAN_TOGGLES = ['humanEnabled', 'humanFacebook', 'humanXhs', 'douyinHumanEnabled'];
 function renderDayOverview() {
-    const rows = dayOverview(HOUR_GRIDS.map(g => ({name: g.name, enabled: !g.toggle || $(g.toggle).checked, hours: g.hours()})));
-    $('dayOverview').replaceChildren(...rows.map((names, h) => Object.assign(document.createElement('div'), {
-        className: names.length ? '' : 'free',
-        textContent: `${pad(h)} ${names.join(' · ') || '—'}`,
-    })));
+    const browsing = ($('humanEnabled').checked && ($('humanFacebook').checked || $('humanXhs').checked)) || $('douyinHumanEnabled').checked;
+    $('dayOverview').replaceChildren(...dayHours.map((kind, h) => {
+        const select = document.createElement('select');
+        select.append(...Object.entries({'': browsing ? 'Trống — lướt ngẫu nhiên' : 'Trống', ...DAY_JOBS})
+            .map(([value, text]) => Object.assign(document.createElement('option'), {value, textContent: text})));
+        select.value = kind;
+        select.onchange = () => {
+            dayHours[h] = select.value;
+            row.className = select.value ? '' : 'free';
+            call('save-config', readForm());
+        };
+        const row = Object.assign(document.createElement('div'), {className: kind ? '' : 'free'});
+        row.append(`${pad(h)} `, select);
+        return row;
+    }));
 }
-HOUR_GRIDS.forEach(g => g.toggle && $(g.toggle).addEventListener('change', renderDayOverview));
+HUMAN_TOGGLES.forEach(id => $(id).addEventListener('change', renderDayOverview));
 
 $('btnSave').onclick = $('btnSaveCommon').onclick = $('btnGroupSave').onclick = $('btnTiktokSave').onclick =
     async e => {

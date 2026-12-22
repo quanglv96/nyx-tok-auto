@@ -158,6 +158,7 @@
         <h2>Lịch đã lên</h2>
         <div id="plan" class="plan"><span class="hint">Chưa có lịch — bật Lịch đăng / Human action / Comment link aff rồi bấm Bắt đầu.</span></div>
         <h2>Lịch tổng trong ngày</h2>
+        <div class="hint">Chọn việc ưu tiên cho từng giờ — tự lưu ngay. Giờ Trống: lướt ngẫu nhiên nếu có loại lướt đang bật.</div>
         <div id="dayOverview" class="plan"></div>
     </aside>
     <section>
@@ -233,11 +234,8 @@
             </div>
 
             <div class="panel" id="cfgSchedule" hidden>
-                <label class="check"><input type="checkbox" id="scheduleEnabled"> Chỉ đăng trong các khung giờ</label>
-                <input id="scheduleTimes" type="hidden">
-                <div id="hourGrid" class="hour-grid"></div>
-                <div class="hour-picked" id="hourCount"></div>
-                <div class="hint">Số giờ đã chọn = <b>số video / ngày</b>. Mỗi khung đăng 1 video vào một phút ngẫu nhiên trong giờ đó; tới phút đó mới crawl + tải + đăng. Bật lịch thì "Chờ giữa 2 video" là khoảng cách tối thiểu.</div>
+                <label class="check"><input type="checkbox" id="scheduleEnabled"> Chỉ đăng vào các giờ "Đăng video" trên Lịch tổng trong ngày</label>
+                <div class="hint">Chọn giờ ở bảng <b>Lịch tổng trong ngày</b> (màn hình chính): mỗi giờ "Đăng video" = 1 video vào một phút ngẫu nhiên trong giờ đó; tới phút đó mới crawl + tải + đăng. Bật lịch thì "Chờ giữa 2 video" là khoảng cách tối thiểu.</div>
             </div>
 
             <div class="panel" id="cfgTransform" hidden>
@@ -260,14 +258,9 @@
                 <label class="check"><input type="checkbox" id="humanXhs"> Lướt Xiaohongshu (RedNote)</label>
                 <label>Tỷ lệ like (%)</label>
                 <input id="humanLikeRate" type="number" min="0" max="100">
-                <label>Khung giờ lướt</label>
-                <input id="humanTimes" type="hidden">
-                <div id="humanHourGrid" class="hour-grid"></div>
-                <div class="hour-picked" id="humanHourCount"></div>
-                <div class="hint">Số giờ đã chọn = <b>số phiên / ngày</b>.</div>
                 <label>Thời lượng mỗi phiên (phút, vd 3-12)</label>
                 <input id="humanMinutes" placeholder="3-12">
-                <div class="hint">Giống lịch đăng: mỗi khung đã tick lướt 1 phiên vào phút ngẫu nhiên trong giờ đó. Chỉ lướt lúc đang chờ và luôn xong trước giờ crawl/đăng 2 phút; tới giờ mà đang đăng thì lướt ở lần chờ sau, hết khung thì bỏ. Mỗi phiên chọn ngẫu nhiên Facebook / Xiaohongshu trong các ô đã tick ở trên. Tối đa 3 like / phiên. Lướt TikTok: tab Đăng TikTok → ⚙️ Cấu hình.</div>
+                <div class="hint">Mỗi giờ Trống trên Lịch tổng trong ngày có 1 phiên lướt vào phút ngẫu nhiên, loại lướt ngẫu nhiên trong các loại đang bật (Lướt FB/XHS, Lướt TikTok). Tới giờ mà việc khác đang chạy thì lướt ngay sau khi việc đó xong. Mỗi phiên chọn ngẫu nhiên Facebook / Xiaohongshu trong các ô đã tick ở trên. Tối đa 3 like / phiên.</div>
             </div>
 
             <div class="panel" id="cfgComment" hidden>
@@ -280,11 +273,7 @@
                 </div>
                 <label>Mẫu comment ({name} = tên SP, {link} = link)</label>
                 <input id="fbCommentTemplate" placeholder="{name} 👉 {link}">
-                <label>Khung giờ comment</label>
-                <input id="fbCommentTimes" type="hidden">
-                <div id="commentHourGrid" class="hour-grid"></div>
-                <div class="hour-picked" id="commentHourCount"></div>
-                <div class="hint">Mỗi khung đã tick 1 lượt vào phút ngẫu nhiên. ~70% reel mới (10 reel đầu) / 30% reel cũ, mỗi reel 1 SP chưa từng comment vào reel đó. Link SP cập nhật từ beacons.ai/pinmeow khi mở app (file cũ hơn 24h).</div>
+                <div class="hint">Mỗi giờ "Comment link aff" trên Lịch tổng trong ngày 1 lượt vào phút ngẫu nhiên. ~70% reel mới (10 reel đầu) / 30% reel cũ, mỗi reel 1 SP chưa từng comment vào reel đó. Link SP cập nhật từ beacons.ai/pinmeow khi mở app (file cũ hơn 24h).</div>
                 <h3>Lấy danh sách sản phẩm affiliate từ admin</h3>
                 <label>Link API admin (gồm /api, vd https://admin.xvibe.me/api/admin)</label>
                 <input id="affApiUrl" placeholder="Trống = lấy link từ beacons.ai như cũ">
@@ -432,22 +421,14 @@
                 <label>Câu kêu gọi follow (đọc bằng giọng lồng tiếng)</label>
                 <input id="douyinFollowText" placeholder="Trống = không chèn. Vd: Hãy ủng hộ bằng 1 follow để ra video nhiều hơn">
                 <div class="hint">Chèn 1 lần vào một quãng nghỉ ngẫu nhiên đủ dài của lồng tiếng, không chèn trong 5 giây đầu. Video không lồng tiếng hoặc không có quãng nghỉ phù hợp thì không chèn, vẫn đăng.</div>
-                <label>Khung giờ đăng</label>
-                <input id="douyinTimes" type="hidden">
-                <div id="tiktokHourGrid" class="hour-grid"></div>
-                <div class="hour-picked" id="tiktokHourCount"></div>
-                <div class="hint">Số giờ đã chọn = <b>số video / ngày</b>. Mỗi khung đăng 1 video vào phút ngẫu nhiên, chọn ngẫu nhiên video sản phẩm hoặc video crawl từ kênh, <b>tối thiểu 1 video sản phẩm / ngày</b>. Không có video của loại đã chọn thì bỏ khung đó và báo Telegram. Kênh được kiểm video mới mỗi giờ.</div>
+                <div class="hint">Giờ đăng chọn ở Lịch tổng trong ngày: số giờ "Đăng TikTok" = <b>số video / ngày</b>. Mỗi khung đăng 1 video vào phút ngẫu nhiên, chọn ngẫu nhiên video sản phẩm hoặc video crawl từ kênh, <b>tối thiểu 1 video sản phẩm / ngày</b>. Không có video của loại đã chọn thì bỏ khung đó và báo Telegram. Kênh được kiểm video mới mỗi giờ.</div>
                 <h3>🧍 Lướt TikTok lúc chờ</h3>
                 <label class="check"><input type="checkbox" id="douyinHumanEnabled"> Lướt TikTok lúc chờ giữa các lượt đăng (giả lập người dùng rảnh rỗi)</label>
-                <label>Khung giờ lướt</label>
-                <input id="douyinHumanTimes" type="hidden">
-                <div id="tiktokHumanHourGrid" class="hour-grid"></div>
-                <div class="hour-picked" id="tiktokHumanHourCount"></div>
                 <div class="grid2">
                     <div><label>Thời lượng mỗi phiên (phút, vd 3-12)</label><input id="douyinHumanMinutes" placeholder="3-12"></div>
                     <div><label>Tỷ lệ like (%)</label><input id="douyinHumanLikeRate" type="number" min="0" max="100"></div>
                 </div>
-                <div class="hint">Số giờ đã chọn = <b>số phiên / ngày</b>. Lướt bằng Chrome Douyin, chỉ khi lịch đang chạy, xong trước giờ đăng 2 phút; hết khung mà không rảnh thì bỏ. Tối đa 3 like / phiên.</div>
+                <div class="hint">Giờ Trống trên Lịch tổng trong ngày có thể là phiên lướt TikTok. Lướt bằng Chrome Douyin, chỉ khi lịch đang chạy; tới giờ mà việc khác đang chạy thì lướt ngay sau đó. Tối đa 3 like / phiên.</div>
                 <h3>🎙️ Giọng lồng tiếng</h3>
                 <label class="check"><input type="checkbox" id="dubEnabled"> Lồng tiếng Việt sau khi in sub</label>
                 <div class="row">
@@ -532,11 +513,7 @@
                 <div class="row"><input id="fbGroupTextFile"><button data-pick-file="fbGroupTextFile" data-kind="text" title="Chọn file">📄</button></div>
                 <label>Thư mục ảnh (đăng mọi ảnh jpg / jpeg / png / webp trong thư mục)</label>
                 <div class="row"><input id="fbGroupImageDir"><button data-pick="fbGroupImageDir" title="Chọn thư mục">📁</button></div>
-                <label>Khung giờ đăng</label>
-                <input id="fbGroupTimes" type="hidden">
-                <div id="groupHourGrid" class="hour-grid"></div>
-                <div class="hour-picked" id="groupHourCount"></div>
-                <div class="hint">Số giờ đã chọn = <b>số lượt / ngày</b>. Mỗi khung đăng 1 lượt vào một phút ngẫu nhiên trong giờ đó, lặp lại hằng ngày. Mỗi lượt đăng cùng 1 bài, báo Telegram số group thành công / lỗi.</div>
+                <div class="hint">Giờ đăng chọn ở Lịch tổng trong ngày: số giờ "Đăng group" = <b>số lượt / ngày</b>. Mỗi khung đăng 1 lượt vào một phút ngẫu nhiên trong giờ đó, lặp lại hằng ngày. Mỗi lượt đăng cùng 1 bài, báo Telegram số group thành công / lỗi.</div>
                 <div class="actions"><button id="btnGroupSave" class="primary">💾 Lưu cấu hình</button></div>
             </dialog>
         </div>

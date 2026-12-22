@@ -6,7 +6,16 @@ import path from 'path';
 import {register} from 'node:module';
 import {keepWaiting, Pipeline} from '../src/pipeline.js';
 import {bus} from '../src/logger.js';
-import {groupRun, loadPost, checkGroupConfig, groupGap, runRound, waitTurn, exclusiveRound, testRound, stopTestRound, GroupScheduler} from '../src/fbGroupPost.js';
+import {groupRun, loadPost, checkGroupConfig, groupGap, runRound, exclusiveRound, testRound, stopTestRound, GroupScheduler} from '../src/fbGroupPost.js';
+import {runJob} from '../src/jobQueue.js';
+
+const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); };
+// Việc khác đang giữ hàng đợi chung (FEAT-029 BR-7) cho tới khi gọi release()
+const holdQueue = () => {
+    let release;
+    const done = runJob('Đăng video', () => new Promise(r => { release = r; }));
+    return {done, release: () => release()};
+};
 
 const PAGE_URL = 'https://www.facebook.com/profile.php?id=1';
 const groupsOf = n => Array.from({length: n}, (_, i) => `https://www.facebook.com/groups/g${i + 1}`);
@@ -23,7 +32,7 @@ function postDir({text = 'Xin chào\nBài test', images = ['b.jpg', 'a.png']} = 
 const cfgOf = (n, extra = {}) => {
     const {textFile, imageDir} = postDir();
     return {fbGroupUrls: groupsOf(n).join('\n'), fbGroupPageUrl: PAGE_URL, fbGroupTextFile: textFile, fbGroupImageDir: imageDir,
-        fbGroupTimes: '08:00-09:00, 20:00-21:00', ...extra};
+        fbGroupTimes: '08:00-09:00, 20:00-21:00', dataDir: path.dirname(textFile), ...extra};
 };
 
 // Page Playwright giả: ghi lại URL đã mở; group trong failOn không có ô viết bài; failGoto ném lỗi khi mở URL đó
@@ -70,14 +79,13 @@ test('loadPost: thư mục ảnh không tồn tại hoặc không có ảnh → 
     assert.throws(() => loadPost(empty.textFile, empty.imageDir), /không có ảnh/);
 });
 
-test('checkGroupConfig: thiếu khung giờ / group / link Page → báo đủ mục thiếu (TC-5)', () => {
-    assert.throws(() => checkGroupConfig(cfgOf(2, {fbGroupTimes: ''})), /chưa có khung giờ$/);
+test('checkGroupConfig: thiếu group / link Page → báo đủ mục thiếu (TC-5); FEAT-029: giờ đăng ở bảng tổng, không kiểm khung giờ', () => {
+    assert.doesNotThrow(() => checkGroupConfig(cfgOf(2, {fbGroupTimes: ''})));
     assert.throws(() => checkGroupConfig(cfgOf(2, {fbGroupUrls: '  '})), /chưa có danh sách group$/);
     assert.throws(() => checkGroupConfig(cfgOf(2, {fbGroupPageUrl: ''})), /chưa có link quản trị Page$/);
     assert.throws(() => checkGroupConfig(cfgOf(2, {fbGroupTimes: '', fbGroupUrls: '', fbGroupPageUrl: ''})),
-        /khung giờ, danh sách group, link quản trị Page/);
+        /chưa có danh sách group, link quản trị Page$/);
     assert.throws(() => checkGroupConfig(cfgOf(2, {fbGroupTextFile: ''})), /Chưa chọn file/);
-    assert.equal(checkGroupConfig(cfgOf(2)).length, 2);
 });
 
 test('runRound: 12 group → chỉ 10 group đầu đúng thứ tự, mỗi group gõ bài và gắn mọi ảnh (TC-6)', async () => {
@@ -276,85 +284,82 @@ test('GroupScheduler: lượt 1 chạy xong (kể cả lỗi) → mục 1 done, 
     assert.equal(emits.at(-1)[0].at, emits[0][0].at);
 });
 
-test('GroupScheduler: hết khung hôm nay → không lỗi, chờ 00:00 rồi lên ngày mới; chỉ giữ mục hôm nay (FEAT-029 TC-9, TC-11…TC-13)', async () => {
-    const yesterday = {at: at(15, 23, 59), status: 'pending', text: 'Đăng group Facebook'};
-    const midnight = {at: at(16, 0), status: 'done', text: 'Đăng group Facebook'};
+test('GroupScheduler: hết giờ hôm nay → không lỗi, chờ 00:00 rồi lên ngày mới; chỉ giữ mục hôm nay (FEAT-029 TC-8, TC-9)', async () => {
     const emits = await runGroupPlan(cfgOf(1, {fbGroupTimes: '08:00-09:00'}), at(16, 7), (list, i, s) => {
         if (i === 0) return list.at(-1).at; // tới lượt 08:xx
-        if (i === 2) return at(17, 0); // hết khung hôm nay → đồng hồ qua 00:00
+        if (i === 2) return at(17, 0); // hết giờ hôm nay → đồng hồ qua 00:00
         if (i === 3) s.stop();
-    }, [yesterday, midnight]);
-    assert.deepEqual(emits[0].map(e => [e.at, e.status]), [[midnight.at, 'done'], [emits[0][1].at, 'pending']]);
-    assert.deepEqual(emits[2].map(e => e.status), ['done', 'done']); // hết khung: không có mục ngày mai
-    assert.equal(emits[3].length, 1); // sang ngày mới: bỏ mục hôm qua, lên khung 08:00 hôm nay
+    });
+    assert.deepEqual(emits[0].map(e => e.status), ['pending']);
+    assert.deepEqual(emits[2].map(e => e.status), ['done']); // hết giờ: không có mục ngày mai
+    assert.equal(emits[3].length, 1); // sang ngày mới: bỏ mục hôm qua, lên giờ 08 hôm nay
     assert.ok(emits[3][0].at >= at(17, 8) && emits[3][0].at < at(17, 9));
     assert.equal(emits[3][0].status, 'pending');
 });
 
-test('GroupScheduler: lượt bị chờ tới qua 00:00 → bỏ, không đăng (FEAT-029 TC-17)', async () => {
-    const emits = await runGroupPlan(cfgOf(1, {fbGroupTimes: '23:00'}), at(16, 22), (list, i, s) => {
-        if (i === 0) return at(17, 0, 10);
-        s.stop();
-    });
-    assert.deepEqual(emits[1].map(e => e.status), ['skip']);
+test('GroupScheduler: lượt bị việc khác giữ hàng đợi tới qua 00:00 → bỏ, không đăng (FEAT-029 TC-15, AC-8)', async () => {
+    let t = at(16, 23);
+    let opened = 0;
+    const s = new GroupScheduler(cfgOf(1, {fbGroupTimes: '23:00'}), {now: () => t, rand: () => 0,
+        openCtx: async () => { opened++; throw new Error('không mở được Chrome'); }});
+    const emits = [];
+    const listener = list => {
+        emits.push(list.map(e => e.status));
+        if (list.some(e => e.status === 'skip')) s.stop();
+    };
+    const busy = holdQueue();
+    bus.on('groupPlan', listener);
+    const run = s.start();
+    try {
+        await flush();
+        assert.equal(opened, 0);
+        t = at(17, 0, 10);
+    } finally {
+        busy.release();
+    }
+    await busy.done;
+    await run;
+    bus.off('groupPlan', listener);
+    assert.ok(emits.some(list => list[0] === 'skip'));
+    assert.equal(opened, 0);
 });
 
-test('exclusiveRound: lượt đã qua ngày → không mở Chrome, nhả cờ (FEAT-029 TC-17); chưa qua ngày → đăng (TC-16)', async () => {
-    groupRun.busy = false;
+test('exclusiveRound: tới lượt đã qua ngày → không mở Chrome (FEAT-029 TC-15); chưa qua ngày → đăng', async () => {
     let opened = 0;
     const openCtx = async () => { opened++; throw new Error('không mở được Chrome'); };
-    assert.deepEqual(await exclusiveRound(cfgOf(1), {openCtx, expired: () => true}), {expired: true});
+    assert.deepEqual(await exclusiveRound(cfgOf(1), {openCtx, deadline: at(17, 0), now: () => at(17, 0, 10)}), {expired: true});
     assert.equal(opened, 0);
-    assert.equal(groupRun.busy, false);
-    await exclusiveRound(cfgOf(1), {openCtx, expired: () => false});
+    await exclusiveRound(cfgOf(1), {openCtx, deadline: at(17, 0), now: () => at(16, 23, 50)});
     assert.equal(opened, 1);
-    assert.equal(groupRun.busy, false);
 });
 
-test('waitTurn: luồng video đang làm việc → chưa chạy; về trạng thái chờ → giữ cờ bận (TC-13)', async () => {
-    groupRun.busy = false;
-    const pipeline = {running: true, waiting: false};
-    let ticks = 0;
-    const ok = await waitTurn(() => pipeline, {sleep: async () => { ticks++; if (ticks === 3) pipeline.waiting = true; }});
-    assert.equal(ok, true);
-    assert.equal(ticks, 3);
-    assert.equal(groupRun.busy, true);
-    groupRun.busy = false;
-    // luồng video không chạy → chạy ngay; đã dừng lịch → không giữ cờ
-    assert.equal(await waitTurn(() => null), true);
-    groupRun.busy = false;
-    assert.equal(await waitTurn(() => ({running: true}), {isRunning: () => false}), false);
-    assert.equal(groupRun.busy, false);
+test('exclusiveRound: việc khác đang giữ hàng đợi chung → chưa đăng group; việc đó xong → đăng ngay (FEAT-029 TC-11)', async () => {
+    let opened = 0;
+    const busy = holdQueue();
+    const round = exclusiveRound(cfgOf(1), {openCtx: async () => { opened++; throw new Error('x'); }});
+    try {
+        await flush();
+        assert.equal(opened, 0);
+    } finally {
+        busy.release();
+    }
+    await Promise.all([busy.done, round]);
+    assert.equal(opened, 1);
 });
 
-test('keepWaiting: đang đăng group thì luồng video chờ tiếp dù tới giờ; không đăng group thì như cũ (TC-14, TC-15)', () => {
+test('keepWaiting: tới mốc / Dừng / đổi lịch thì thôi chờ; FEAT-029: không còn chờ cờ group riêng', () => {
     const p = {running: true, replanned: false};
-    groupRun.busy = true;
-    assert.equal(keepWaiting(p, 1000, 5000), true);
-    assert.equal(keepWaiting({...p, running: false}, 1000, 5000), false);
-    groupRun.busy = false;
     assert.equal(keepWaiting(p, 1000, 5000), false);
+    assert.equal(keepWaiting({...p, running: false}, 9000, 5000), false);
     assert.equal(keepWaiting(p, 9000, 5000), true);
     assert.equal(keepWaiting({...p, replanned: true}, 9000, 5000), false);
 });
 
-test('Pipeline.waitGroup: không lịch, đang đăng group → chưa crawl tới khi nhả cờ, lúc chờ waiting=true (TC-18)', async () => {
+test('Pipeline FEAT-029 T-33: không còn cờ chờ group riêng (waitGroup / waiting), xếp lượt qua hàng đợi chung', async () => {
     const p = new Pipeline({tiktokEnabled: true, delayMinutes: 0}, {});
-    assert.equal(p.slots.length, 0);
-    p.running = true;
-    groupRun.busy = true;
-    let passed = false;
-    const gate = p.waitGroup().then(() => { passed = true; });
-    await new Promise(r => setTimeout(r, 50));
-    assert.equal(passed, false);
-    assert.equal(p.waiting, true);
-    groupRun.busy = false;
-    await gate;
-    assert.equal(p.waiting, false);
-    // không đăng group → qua ngay như cũ
-    const t = Date.now();
-    await p.waitGroup();
-    assert.ok(Date.now() - t < 100);
+    assert.equal(p.scheduled, false);
+    assert.equal(p.waitGroup, undefined);
+    assert.ok(!('waiting' in p));
 });
 
 // config.js import electron: thay bằng stub có app.getPath trỏ vào thư mục tạm
@@ -444,14 +449,21 @@ test('exclusiveRound: xong lượt (kể cả lỗi mở Chrome) thì nhả cờ
     assert.match(msgs[0], /Chrome lỗi/);
 });
 
-test('testRound: đang có lượt chạy → báo đang chạy, không chạy chồng (TC-17)', async () => {
+test('testRound: đang có lượt thử chạy → báo đang chạy, không chạy chồng; việc khác giữ hàng đợi → chờ xong mới đăng (TC-17, FEAT-029 D-6)', async () => {
     let opened = 0;
     const deps = {openCtx: async () => { opened++; return fakeCtx(fakePage()); }, sleep: async () => {}};
-    groupRun.busy = true;
-    await assert.rejects(testRound(cfgOf(1), deps), /Đang có lượt đăng group chạy/);
-    assert.equal(opened, 0);
-    groupRun.busy = false;
-    assert.deepEqual(await testRound(cfgOf(1), deps), {ok: 1, fail: 0});
+    const busy = holdQueue();
+    const first = testRound(cfgOf(1), deps);
+    try {
+        await assert.rejects(testRound(cfgOf(1), deps), /Đang có lượt đăng thử group chạy/);
+        await flush();
+        assert.equal(opened, 0);
+    } finally {
+        busy.release();
+    }
+    await busy.done;
+    assert.deepEqual(await first, {ok: 1, fail: 0});
+    assert.equal(opened, 1);
     assert.equal(groupRun.testing, false);
 });
 
@@ -480,17 +492,19 @@ test('testRound: lượt thử trước lỗi/bỏ lượt → đăng thử lầ
     assert.equal(groupRun.testing, false);
 });
 
-test('testRound: luồng video đang bận, Dừng lúc chờ lượt → thoát, không đăng group nào, nhả cờ (TC-34)', async () => {
-    groupRun.busy = groupRun.testing = false;
+test('testRound: việc khác đang giữ hàng đợi, Dừng lúc chờ lượt → tới lượt thì thoát, không đăng group nào (TC-34)', async () => {
+    groupRun.testing = false;
     let opened = 0;
-    const t = Date.now();
-    const done = testRound(cfgOf(2), {openCtx: async () => { opened++; return fakeCtx(fakePage()); },
-        getPipeline: () => ({running: true, waiting: false})});
-    await new Promise(r => setTimeout(r, 50));
-    assert.equal(stopTestRound(), true);
+    const busy = holdQueue();
+    const done = testRound(cfgOf(2), {openCtx: async () => { opened++; return fakeCtx(fakePage()); }});
+    try {
+        await flush();
+        assert.equal(stopTestRound(), true);
+    } finally {
+        busy.release();
+    }
+    await busy.done;
     assert.equal(await done, null);
-    assert.ok(Date.now() - t < 1500, `${Date.now() - t}ms`);
     assert.equal(opened, 0);
-    assert.equal(groupRun.busy, false);
     assert.equal(groupRun.testing, false);
 });

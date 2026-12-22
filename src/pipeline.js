@@ -7,13 +7,14 @@ import {openChrome} from './chrome.js';
 import {uploadToTiktok} from './tiktok.js';
 import {uploadToFacebook} from './facebook.js';
 import {crawlerFor} from './crawlers/index.js';
-import {humanSession, pickHumanSession, parseMinutes} from './human.js';
+import {humanSession, parseMinutes} from './human.js';
 import {sendTelegram} from './telegram.js';
 import {transformVideo, tfEnabled, tfTag, randomOpts} from './transform.js';
 import {coverSub} from './subswap.js';
 import {commentReels} from './fbComment.js';
 import {loadLinks} from './affLinks.js';
-import {groupRun} from './fbGroupPost.js';
+import {runJob} from './jobQueue.js';
+import {getDayPlan, saveDayPlan, skipPast, dayPlanVersion} from './dayPlan.js';
 
 const DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
 const DAY_MS = 86_400_000;
@@ -135,39 +136,37 @@ export async function ensureMusic(env, dir, {download = downloadVideo, onChild, 
     return await download(env, MUSIC_URL, dir, MUSIC_FILE, {onChild, onLog});
 }
 
-// Vòng chờ của pipeline: như cũ, riêng lúc đang đăng group (groupRun.busy) thì chờ tiếp dù đã tới mốc (BR-8)
-export const keepWaiting = (p, end, now = Date.now()) => p.running && (groupRun.busy || (now < end && !p.replanned));
+// Vòng chờ của pipeline: tới mốc / Dừng / đổi lịch thì thôi chờ (lượt chạy do hàng đợi chung xếp — FEAT-029 BR-7)
+export const keepWaiting = (p, end, now = Date.now()) => p.running && now < end && !p.replanned;
 
 export class Pipeline {
     // thay được trong test
-    io = {transformVideo, ensureMusic, uploadToTiktok, uploadToFacebook, sendTelegram};
+    io = {openChrome, downloadVideo, transformVideo, ensureMusic, uploadToTiktok, uploadToFacebook, sendTelegram};
     running = false;
-    waiting = false; // đang ngủ trong #waitUntil → lượt đăng group được chạy
     stats = {found: 0, downloaded: 0, uploaded: 0, failed: 0};
     lastPostAt = 0;
     slotOpen = false; // đã tới giờ của khung hiện tại, đang crawl/đăng
-    humanSlot = null; // phiên lướt TikTok/FB kế tiếp (1 mục trong plan)
-    postSlot = null; // khung đăng đang chờ / đang crawl (1 mục trong plan)
-    commentSlot = null; // lượt comment link aff kế tiếp (1 mục trong plan)
+    humanSlot = null; // phiên lướt FB/XHS kế tiếp (1 mục của lịch ngày)
+    postSlot = null; // lượt đăng đang chờ / đang crawl (1 mục của lịch ngày)
+    commentSlot = null; // lượt comment link aff kế tiếp (1 mục của lịch ngày)
     dayEnd = nextMidnight(Date.now()); // 00:00 kế tiếp → #rollDay lên lịch ngày mới
-    plan = []; // lịch đã lên: {kind: 'post'|'human', start, end, at, site?, status: 'pending'|'done'|'skip'}
+    planVersion = dayPlanVersion(); // khác dayPlanVersion() → bảng tổng vừa đổi, #rollDay lên lại
+    plan = []; // mục của luồng này trong lịch ngày: {kind: 'post'|'human-fb'|'comment', start, end, at, site?, status}
 
     constructor(cfg, env) {
         this.cfg = cfg;
         this.env = env;
         this.delayMs = Math.max(0, Number(cfg.delayMinutes) || 0) * 60_000;
-        this.slots = cfg.scheduleEnabled ? parseSchedule(cfg.scheduleTimes) : []; // mỗi khung đã tick = 1 video
-        if (cfg.scheduleEnabled && !this.slots.length) throw new Error('Đã bật lịch đăng nhưng chưa tick khung giờ nào');
-        // Lịch lướt: như lịch đăng, mỗi khung đã tick 1 phiên vào phút ngẫu nhiên
-        this.humanSlots = cfg.humanEnabled ? parseSchedule(cfg.humanTimes) : [];
-        if (cfg.humanEnabled && !this.humanSlots.length) throw new Error('Đã bật human action nhưng chưa tick khung giờ lướt nào');
+        this.scheduled = !!cfg.scheduleEnabled; // giờ đăng lấy từ "Lịch tổng trong ngày" (FEAT-029 BR-1)
         this.humanMinutes = cfg.humanEnabled ? parseMinutes(cfg.humanMinutes) : null;
-        this.humanSites = [cfg.humanFacebook && 'facebook', cfg.humanXhs && 'xiaohongshu'].filter(Boolean); // TikTok: tab Đăng TikTok (BR-22)
+        this.humanSites = cfg.humanEnabled ? [cfg.humanFacebook && 'facebook', cfg.humanXhs && 'xiaohongshu'].filter(Boolean) : [];
         if (cfg.humanEnabled && !this.humanSites.length) throw new Error('Đã bật human action nhưng chưa tích Lướt Facebook / Xiaohongshu');
-        // Lịch comment link aff vào reels: mỗi khung đã tick 1 lượt vào phút ngẫu nhiên
-        this.commentSlots = cfg.fbCommentEnabled ? parseSchedule(cfg.fbCommentTimes) : [];
-        if (cfg.fbCommentEnabled && !this.commentSlots.length) throw new Error('Đã bật comment link aff nhưng chưa tick khung giờ nào');
+        this.commentOn = !!cfg.fbCommentEnabled;
         if (!cfg.tiktokEnabled && !cfg.fbEnabled) throw new Error('Chưa tích chọn nền tảng đăng (TikTok / Facebook)');
+    }
+
+    #kinds() {
+        return [this.scheduled && 'post', this.humanSites.length && 'human-fb', this.commentOn && 'comment'].filter(Boolean);
     }
 
     async start() {
@@ -175,25 +174,15 @@ export class Pipeline {
         this.ids = new IdStore(path.join(this.cfg.dataDir, 'crawled_ids.txt'));
         this.videoDir = path.join(this.cfg.dataDir, 'videos');
         this.subDir = path.join(this.cfg.dataDir, 'subswap');
-        this.#loadPlan();
         this.#emitStats();
         log('RUN', `▶️ Bắt đầu | đã có ${this.ids.size} id trong lịch sử`);
-        const hhmm = m => `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
-        if (this.slots.length) log('RUN', `🗓️ Lịch đăng: ${this.slots.map(s => `${hhmm(s.start)}-${hhmm(s.end)}`).join(', ')} (random phút trong mỗi khung)`);
-        if (this.humanSlots.length) {
-            log('RUN', `🧍 Lịch lướt: ${this.humanSlots.map(s => `${hhmm(s.start)}-${hhmm(s.end)}`).join(', ')} (${this.humanMinutes.join('–')} phút/phiên)`);
-            this.#planHuman();
-        }
-        if (this.commentSlots.length) {
-            log('RUN', `💬 Lịch comment link aff: ${this.commentSlots.map(s => `${hhmm(s.start)}-${hhmm(s.end)}`).join(', ')}`);
-            this.#planComment();
-        }
         try {
-            this.ctx = await openChrome(this.cfg);
+            this.ctx = await this.io.openChrome(this.cfg);
             this.ctx.on('close', () => {
                 if (this.running) logWarn('RUN', 'Chrome bị đóng — dừng');
                 this.running = false;
             });
+            skipPast(this.cfg, this.#kinds());
             await this.loop();
         } catch (err) {
             if (this.running) {
@@ -211,11 +200,13 @@ export class Pipeline {
     // Đổi cấu hình lịch lúc đang chạy: bỏ các mục chưa chạy rồi lên lịch mới ngay, không ngắt lượt crawl/đăng/lướt đang dở
     replan(cfg) {
         const next = new Pipeline(cfg, this.env); // kiểm tra cấu hình mới như lúc Bắt đầu
-        Object.assign(this, {cfg, delayMs: next.delayMs, slots: next.slots, humanSlots: next.humanSlots, humanMinutes: next.humanMinutes, humanSites: next.humanSites,
-            commentSlots: next.commentSlots});
-        const busy = e => (this.slotOpen && e === this.postSlot) || ((e === this.humanSlot || e === this.commentSlot) && Date.now() >= e.at);
-        this.plan = this.plan.filter(e => e.status !== 'pending' || busy(e));
-        this.planKey = this.#planKey();
+        const before = this.#kinds();
+        Object.assign(this, {cfg, delayMs: next.delayMs, scheduled: next.scheduled, humanMinutes: next.humanMinutes, humanSites: next.humanSites,
+            commentOn: next.commentOn});
+        // Loại vừa bật: không chạy bù giờ đã qua (BR-4). Loại đã bật từ trước mà trễ vì việc khác thì giữ (BR-7)
+        skipPast(cfg, this.#kinds().filter(k => !before.includes(k)));
+        const busy = e => (e === this.humanSlot || e === this.commentSlot) && Date.now() >= e.at;
+        this.#next('post');
         this.#savePlan();
         log('RUN', '🔄 Đã cập nhật lịch theo cấu hình mới');
         if (!this.humanSlot || !busy(this.humanSlot)) this.#planHuman();
@@ -239,68 +230,89 @@ export class Pipeline {
             ...(this.cfg.xhsEnabled ? list(this.cfg.xhsUrls) : []),
         ])];
         if (!urls.length) throw new Error('Chưa bật nguồn crawl nào (Pinterest / Xiaohongshu) hoặc danh sách URL trống');
+        this.#next('post');
+        this.#savePlan();
+        this.#planHuman();
+        this.#planComment();
 
         while (this.running) {
-            let posted = 0;
-            for (const url of shuffle(urls)) {
+            // Có lịch: tới giờ hẹn mới crawl; chưa đăng được thì vòng sau thử lại trong cùng lượt
+            if (this.scheduled && !this.slotOpen) {
+                await this.#waitSlot();
                 if (!this.running) break;
-                // Có lịch: tới giờ random trong khung mới crawl; chưa đăng được thì thử URL tiếp trong cùng khung
-                if (this.slots.length && !this.slotOpen) {
-                    await this.#waitSlot();
-                    if (!this.running) break;
-                    this.slotOpen = true;
-                }
-                await this.waitGroup();
-                if (!this.running) break;
-                try {
-                    const n = await this.#crawlUrl(url);
-                    posted += n;
-                    if (n && this.slotOpen) {
+                this.slotOpen = true;
+            }
+            const slot = this.slotOpen ? this.postSlot : null;
+            // FEAT-029 BR-7: có lịch → giữ lượt hàng đợi chung tới khi đăng được hoặc thử hết URL; không lịch → mỗi video 1 lượt,
+            // "Chờ (phút)" nằm ngoài lượt để comment/lướt và việc khác chạy được trong lúc chờ
+            const batches = slot ? [shuffle(urls)] : shuffle(urls).map(url => [url]);
+            const perBatch = slot ? 1 : Math.max(1, Number(this.cfg.videosPerUrl) || 1);
+            let posted = 0, expired = false;
+            for (const batch of batches) {
+                for (let i = 0; i < perBatch && this.running; i++) {
+                    const res = await runJob('Đăng video', () => this.#crawlBatch(batch), {deadline: slot ? nextMidnight(slot.start) : Infinity});
+                    if (res?.expired) { // BR-8
+                        expired = true;
+                        logWarn('RUN', `Bỏ lượt đăng hẹn ${fmtTime(slot.at)}: đã qua ngày`);
                         this.slotOpen = false;
-                        this.#mark(this.postSlot, 'done');
+                        this.#mark(slot, 'skip');
+                        break;
                     }
-                } catch (err) {
-                    if (!this.running) break;
-                    setStep(1, 'error', err.message);
-                    logError('B1', `${url}: ${err.message}`);
-                    await this.#notify(`❌ B1 lỗi crawl\n${url}\n${err.message}`);
+                    if (!res) break; // URL này hết video đăng được → URL khác
+                    posted += res;
+                    if (!slot && this.running) await this.#wait(); // có lịch thì giờ hẹn quyết định
                 }
             }
-            if (this.running && !posted) {
+            if (!this.running || expired) continue;
+            if (posted && slot) {
+                this.slotOpen = false;
+                this.#mark(slot, 'done');
+            } else if (!posted) {
                 logWarn('RUN', 'Vòng này không đăng được video nào');
                 await this.#wait();
             }
         }
     }
 
-    // B1–B3 do crawler theo nguồn của URL đảm nhận; mỗi video mới → B4 tải/xử lý → B5–B7 đăng
+    // Một lượt crawl/đăng trong hàng đợi chung: thử lần lượt các URL, dừng ở video đầu tiên đăng được → số video đã đăng (0/1)
+    async #crawlBatch(urls) {
+        for (const url of urls) {
+            if (!this.running) break;
+            try {
+                if (await this.#crawlUrl(url)) return 1;
+            } catch (err) {
+                if (!this.running) break;
+                setStep(1, 'error', err.message);
+                logError('B1', `${url}: ${err.message}`);
+                await this.#notify(`❌ B1 lỗi crawl\n${url}\n${err.message}`);
+            }
+        }
+        return 0;
+    }
+
+    // B1–B3 do crawler theo nguồn của URL đảm nhận; mỗi video mới → B4 tải/xử lý → B5–B7 đăng. Đăng được 1 video → true
     async #crawlUrl(url) {
-        const max = this.slots.length ? 1 : Math.max(1, Number(this.cfg.videosPerUrl) || 1); // mỗi khung 1 video
         const crawler = crawlerFor(url);
         const videos = crawler.crawl(this.ctx, url, {
             isRunning: () => this.running,
             isKnown: id => this.ids.has(id),
             maxScrolls: Math.max(1, Number(this.cfg.maxScrolls) || 20),
         });
-        let posted = 0;
         for await (const v of videos) {
             this.stats.found++;
             this.ids.add(v.id, crawler.name); // lưu ngay, kể cả khi tải/đăng lỗi
             this.#emitStats();
             const file = await this.transform(await this.#download(v), v);
-            if (!file || !await this.#upload(file, v)) continue; // lỗi → lấy video khác
-            posted++;
-            if (this.running && !this.slots.length) await this.#wait(); // có lịch thì khung giờ quyết định
-            if (posted >= max) break;
+            if (file && await this.#upload(file, v)) return true; // lỗi → lấy video khác
         }
-        return posted;
+        return false;
     }
 
     // B4: gọi downloader.py (yt-dlp + ffmpeg)
     async #download(v) {
         setStep(4, 'running', `video ${v.id}`);
         log('B4', `⬇️ Tải ${v.id}: ${v.url}`);
-        const file = await downloadVideo(this.env, v.url, this.videoDir, `${v.id}.mp4`, {
+        const file = await this.io.downloadVideo(this.env, v.url, this.videoDir, `${v.id}.mp4`, {
             onChild: p => this.child = p,
             onProgress: pct => setStep(4, 'running', `video ${v.id} — ${pct}`),
             onLog: line => log('B4', line),
@@ -429,34 +441,13 @@ ID video: ${v.id}`);
         }
     }
 
-    // Lịch lưu ở <dataDir>/plan.json → app tắt/bật lại (máy lỗi, khởi động lại) vẫn theo mốc cũ.
-    // Đổi khung giờ / nền tảng trong cấu hình thì lên lịch mới.
-    #loadPlan() {
-        this.planFile = path.join(this.cfg.dataDir, 'plan.json');
-        this.planKey = this.#planKey();
-        try {
-            const saved = JSON.parse(fs.readFileSync(this.planFile, 'utf8'));
-            if (saved.key === this.planKey) this.plan = saved.plan;
-        } catch {}
-        if (this.plan.length) log('RUN', `🗓️ Dùng lại lịch đã lưu (${this.plan.filter(e => e.status === 'pending').length} mục chưa chạy)`);
-        this.#savePlan();
-    }
-
-    #planKey() {
-        return JSON.stringify([this.slots, this.humanSlots, this.cfg.tiktokEnabled, this.cfg.fbEnabled, this.humanSites, this.commentSlots]);
-    }
-
+    // FEAT-029 D-3: lịch ở <dataDir>/dayplan.json dùng chung 3 bộ lịch (src/dayPlan.js); BR-6: chỉ có mục hôm nay
     #savePlan() {
-        const today = dayStart(Date.now());
-        this.plan = this.plan.filter(e => e.at >= today).sort((a, b) => a.at - b.at); // BR-6: chỉ giữ mục hôm nay
-        try {
-            fs.writeFileSync(this.planFile, JSON.stringify({key: this.planKey, plan: this.plan}));
-        } catch (err) {
-            logWarn('RUN', `Không lưu được lịch: ${err.message}`);
-        }
+        saveDayPlan();
         const platforms = [this.cfg.tiktokEnabled && 'TikTok', this.cfg.fbEnabled && 'Facebook'].filter(Boolean).join(', ');
-        const site = {tiktok: 'TikTok', facebook: 'Facebook', xiaohongshu: 'Xiaohongshu'};
-        bus.emit('plan', this.plan.map(e => ({at: e.at, status: e.status, text: e.kind === 'post' ? `Đăng ${platforms}` : e.kind === 'comment' ? 'Comment link aff' : `Lướt ${site[e.site]}`})));
+        const site = {facebook: 'Facebook', xiaohongshu: 'Xiaohongshu'};
+        const text = e => ({post: `Đăng ${platforms}`, comment: 'Comment link aff'}[e.kind] ?? `Lướt ${site[e.site] ?? 'FB/XHS'}`);
+        bus.emit('plan', this.plan.map(e => ({at: e.at, status: e.status, text: text(e)})));
     }
 
     #mark(e, status) {
@@ -465,47 +456,47 @@ ID video: ${v.id}`);
         this.#savePlan();
     }
 
-    // Mục chưa chạy kế tiếp; hết thì lên lịch thêm 24h
+    // T-29: mục chưa chạy kế tiếp của loại kind trong lịch ngày chung (null = hôm nay hết giờ)
     #next(kind) {
-        let e = this.plan.find(e => e.kind === kind && e.status === 'pending');
-        if (e) return e;
-        const slots = {post: this.slots, human: this.humanSlots, comment: this.commentSlots}[kind];
-        const after = Math.max(0, ...this.plan.filter(e => e.kind === kind).map(e => e.start));
-        const sites = this.humanSites;
-        this.plan.push(...planDay(slots, Date.now(), after).map(s => ({
-            kind, ...s, status: 'pending', ...kind === 'human' && {site: sites[Math.floor(Math.random() * sites.length)]},
-        })));
-        this.#savePlan();
-        return this.plan.find(e => e.kind === kind && e.status === 'pending');
+        const day = getDayPlan(this.cfg, Date.now());
+        const kinds = this.#kinds();
+        this.plan = day.filter(e => kinds.includes(e.kind));
+        return (kinds.includes(kind) && day.find(e => e.kind === kind && e.status === 'pending')) || null;
     }
 
     async #waitSlot() {
         do {
             this.replanned = false;
-            if (!this.slots.length) return; // vừa tắt lịch đăng → đăng luôn
-            // "Chờ (phút)" = khoảng cách tối thiểu với video trước; quá giờ kết thúc khung vẫn đăng (BR-7), qua ngày thì bỏ (BR-8)
+            if (!this.scheduled) return; // vừa tắt lịch đăng → đăng luôn
+            // "Chờ (phút)" = khoảng cách tối thiểu với video trước; quá giờ hẹn vẫn đăng (BR-7), qua ngày thì bỏ (BR-8, ở loop)
             const min = Math.max(Date.now(), this.lastPostAt + this.delayMs);
-            let slot;
-            while ((slot = this.#next('post')) && nextMidnight(slot.start) <= min) {
-                logWarn('RUN', `Bỏ lượt đăng hẹn ${fmtTime(slot.at)}: đã qua ngày`);
-                this.#mark(slot, 'skip');
-            }
-            if (!slot) { // BR-5: hết khung hôm nay → chờ 00:00 rồi lên lịch ngày mới
+            const slot = this.#next('post');
+            if (!slot) { // BR-5: hết giờ hôm nay → chờ 00:00 rồi lên lịch ngày mới
+                this.#savePlan();
                 log('RUN', '🌙 Hôm nay hết khung giờ đăng — chờ tới 00:00 để lên lịch ngày mới');
                 await this.#waitUntil(nextMidnight(Date.now()), 'chờ ngày mới');
                 this.replanned = true;
                 continue;
             }
+            const due = slot.at; // giờ hẹn gốc, để xếp thứ tự với lướt/comment đã trễ
             if (slot.at < min) slot.at = min; // lỡ mốc (app tắt / chờ giãn cách) → chạy ngay khi được
             this.postSlot = slot;
             this.#savePlan();
             log('RUN', `🗓️ Hẹn crawl & đăng lúc ${fmtTime(slot.at)}`);
             await this.#waitUntil(slot.at, `đăng lúc ${fmtTime(slot.at)}`);
+            await this.#runDue(due); // lướt/comment hẹn trước lượt đăng này mà chưa chạy → chạy trước (BR-7)
+            if (this.running && this.#next('post') !== slot) { // giờ này vừa đổi trên bảng tổng / đã sang ngày → hẹn lại
+                if (Date.now() >= nextMidnight(slot.start)) logWarn('RUN', `Bỏ lượt đăng hẹn ${fmtTime(slot.at)}: đã qua ngày`);
+                this.replanned = true;
+            }
         } while (this.running && this.replanned);
     }
 
     async #wait() {
-        if (!this.delayMs) return;
+        if (!this.delayMs) { // không chờ nhưng lướt/comment tới giờ vẫn phải có lượt
+            this.#rollDay();
+            return this.#runDue(Date.now());
+        }
         log('RUN', `⏳ Chờ ${this.delayMs / 60_000} phút...`);
         const end = Date.now() + this.delayMs;
         do {
@@ -514,88 +505,99 @@ ID video: ${v.id}`);
         } while (this.running && this.replanned); // cập nhật lịch chỉ cần tính lại phiên lướt, vẫn chờ đủ
     }
 
-    // BR-8: không lịch / chờ 0 thì không qua #waitSlot, #wait → trước khi crawl vẫn đứng chờ lượt group đang đăng
-    async waitGroup() {
-        await this.#waitUntil(0, '');
+    // Chạy lần lượt các phiên lướt / lượt comment đã tới giờ và hẹn không muộn hơn limit, theo giờ hẹn (BR-7)
+    async #runDue(limit) {
+        while (this.running) {
+            const [slot] = [this.humanSlot, this.commentSlot].filter(s => s && s.at <= Math.min(Date.now(), limit)).sort((a, b) => a.at - b.at);
+            if (!slot) return;
+            await (slot === this.humanSlot ? this.#human() : this.#comment());
+        }
     }
 
-    // waiting = đang ngủ chờ (đăng group FEAT-021 được chen vào); đang đăng group thì chờ tiếp, không lướt/comment
+    // Lúc chờ: tới giờ lướt / comment thì xin lượt hàng đợi chung (T-33: không còn cờ group riêng).
+    // Chỉ gọi khi không giữ lượt nào, nếu không sẽ tự chờ chính mình.
     async #waitUntil(end, label) {
         this.#rollDay();
         while (keepWaiting(this, end)) {
             this.#rollDay();
-            if (groupRun.busy) {
-                setStep(0, 'wait', '👥 Đang đăng group Facebook — chờ xong');
-            } else {
-                this.waiting = false;
-                if (this.humanSlot && Date.now() >= this.humanSlot.at) await this.#human(end);
-                if (this.running && this.commentSlot && Date.now() >= this.commentSlot.at) await this.#comment();
-                // Chỉ hiện mục sắp tới gần nhất: phiên lướt (nếu tới trước) hoặc lượt chờ hiện tại
-                const h = this.humanSlot;
-                const [at, text] = h && h.at > Date.now() && h.at < end ? [h.at, `🧍 lướt ${h.site} lúc ${fmtTime(h.at)}`] : [end, label];
-                setStep(0, 'wait', `${text} (còn ${Math.ceil((at - Date.now()) / 60_000)} phút)`);
-            }
-            this.waiting = true;
+            await this.#runDue(end);
+            if (!keepWaiting(this, end)) break;
+            // Chỉ hiện mục sắp tới gần nhất: phiên lướt (nếu tới trước) hoặc lượt chờ hiện tại
+            const h = this.humanSlot;
+            const [at, text] = h && h.at > Date.now() && h.at < end ? [h.at, `🧍 lướt ${h.site} lúc ${fmtTime(h.at)}`] : [end, label];
+            setStep(0, 'wait', `${text} (còn ${Math.ceil((at - Date.now()) / 60_000)} phút)`);
             await new Promise(r => setTimeout(r, 1000));
         }
-        this.waiting = false;
     }
 
-    // BR-5: qua 00:00 → bỏ mục hôm qua, lên lại lướt/comment đã hết khung hôm qua
+    // BR-5: qua 00:00 → bỏ mục hôm qua, lên lại lướt/comment đã hết khung hôm qua.
+    // AC-2: bảng tổng vừa đổi → thôi chờ lượt cũ (replanned), lấy lại lượt đăng/lướt/comment sớm nhất
     #rollDay() {
-        if (Date.now() < this.dayEnd) return;
+        const changed = dayPlanVersion() !== this.planVersion;
+        if (!changed && Date.now() < this.dayEnd) return;
+        if (changed) {
+            this.planVersion = dayPlanVersion();
+            this.replanned = true;
+        }
         this.dayEnd = nextMidnight(Date.now());
+        this.#next('post'); // lịch ngày mới (src/dayPlan.js tự dựng khi sang ngày / đổi bảng tổng)
         this.#savePlan();
-        if (!this.humanSlot) this.#planHuman();
-        if (!this.commentSlot) this.#planComment();
+        if (changed || !this.humanSlot) this.#planHuman();
+        if (changed || !this.commentSlot) this.#planComment();
     }
 
     #planHuman() {
-        this.humanSlot = (this.humanSlots.length && this.#next('human')) || null;
-        if (this.humanSlot) log('HUMAN', `🧍 Hẹn lướt lúc ${fmtTime(this.humanSlot.at)}`);
-        else if (this.humanSlots.length) log('HUMAN', '🌙 Hôm nay hết khung giờ lướt — lên lịch lại sau 00:00');
+        this.humanSlot = this.#next('human-fb');
+        if (this.humanSlot) {
+            const sites = this.humanSites;
+            this.humanSlot.site ??= sites[Math.floor(Math.random() * sites.length)]; // Facebook / Xiaohongshu ngẫu nhiên
+            this.#savePlan();
+            log('HUMAN', `🧍 Hẹn lướt lúc ${fmtTime(this.humanSlot.at)}`);
+        } else if (this.humanSites.length) log('HUMAN', '🌙 Hôm nay hết giờ lướt — lên lịch lại sau 00:00');
     }
 
-    // Lướt TikTok/Facebook trong lúc chờ. Tới giờ mà đang crawl/đăng → lướt ở lần chờ sau; hết khung thì bỏ, sang khung kế
-    async #human(end) {
-        if (Date.now() > this.humanSlot.end) {
-            logWarn('HUMAN', 'Hết khung lướt mà chưa có lúc rảnh — bỏ phiên này');
-            this.#mark(this.humanSlot, 'skip');
-            return this.#planHuman();
-        }
-        const until = pickHumanSession(Date.now(), end, this.humanMinutes);
-        if (!until) return; // lần chờ này quá ngắn
-        const {site} = this.humanSlot;
-        setStep(0, 'wait', `🧍 lướt ${site} tới ${fmtTime(until)}`);
-        await humanSession(this.ctx, site, until, () => this.running, Number(this.cfg.humanLikeRate) || 0);
+    // T-31: lướt FB/XHS qua hàng đợi chung; quá giờ hẹn vẫn lướt khi tới lượt (BR-7), qua ngày thì bỏ (BR-8).
+    // Dài theo "phút/phiên", không cắt theo giờ việc kế (Q-9)
+    async #human() {
+        const slot = this.humanSlot;
+        if (this.#next('human-fb') !== slot) return this.#planHuman(); // giờ này vừa đổi trên bảng tổng
+        const res = await runJob('Lướt FB/XHS', async () => {
+            if (!this.running) return;
+            const [lo, hi] = this.humanMinutes;
+            const until = Date.now() + (lo + Math.random() * (hi - lo)) * 60_000;
+            setStep(0, 'wait', `🧍 lướt ${slot.site} tới ${fmtTime(until)}`);
+            await humanSession(this.ctx, slot.site, until, () => this.running, Number(this.cfg.humanLikeRate) || 0);
+        }, {deadline: nextMidnight(slot.start)});
         if (!this.running) return;
-        this.#mark(this.humanSlot, 'done');
+        if (res?.expired) logWarn('HUMAN', `Bỏ phiên lướt hẹn ${fmtTime(slot.at)}: đã qua ngày`);
+        this.#mark(slot, res?.expired ? 'skip' : 'done');
         this.#planHuman();
     }
 
     #planComment() {
-        this.commentSlot = (this.commentSlots.length && this.#next('comment')) || null;
+        this.commentSlot = this.#next('comment');
         if (this.commentSlot) log('FBCMT', `💬 Hẹn comment link aff lúc ${fmtTime(this.commentSlot.at)}`);
-        else if (this.commentSlots.length) log('FBCMT', '🌙 Hôm nay hết khung giờ comment — lên lịch lại sau 00:00');
+        else if (this.commentOn) log('FBCMT', '🌙 Hôm nay hết giờ comment — lên lịch lại sau 00:00');
     }
 
-    // Comment link aff trong lúc chờ (1 lượt / khung). Hết khung mà chưa rảnh thì bỏ, sang khung kế
+    // T-32: comment link aff qua hàng đợi chung; quá giờ hẹn vẫn chạy khi tới lượt (BR-7), qua ngày thì bỏ (BR-8)
     async #comment() {
-        if (Date.now() > this.commentSlot.end) {
-            logWarn('FBCMT', 'Hết khung comment mà chưa có lúc rảnh — bỏ lượt này');
-            this.#mark(this.commentSlot, 'skip');
-            return this.#planComment();
-        }
-        setStep(0, 'wait', '💬 comment link aff');
-        try {
-            await commentReels(this.ctx, this.cfg, await loadLinks(this.cfg), {notify: t => this.#notify(t), isRunning: () => this.running});
-        } catch (err) {
+        const slot = this.commentSlot;
+        if (this.#next('comment') !== slot) return this.#planComment(); // giờ này vừa đổi trên bảng tổng
+        const res = await runJob('Comment link aff', async () => {
             if (!this.running) return;
-            logError('FBCMT', `Lượt comment link aff lỗi: ${err.message}`);
-            await this.#notify(`❌ Comment link aff lỗi\n${err.message}`);
-        }
+            setStep(0, 'wait', '💬 comment link aff');
+            try {
+                await commentReels(this.ctx, this.cfg, await loadLinks(this.cfg), {notify: t => this.#notify(t), isRunning: () => this.running});
+            } catch (err) {
+                if (!this.running) return;
+                logError('FBCMT', `Lượt comment link aff lỗi: ${err.message}`);
+                await this.#notify(`❌ Comment link aff lỗi\n${err.message}`);
+            }
+        }, {deadline: nextMidnight(slot.start)});
         if (!this.running) return;
-        this.#mark(this.commentSlot, 'done');
+        if (res?.expired) logWarn('FBCMT', `Bỏ lượt comment hẹn ${fmtTime(slot.at)}: đã qua ngày`);
+        this.#mark(slot, res?.expired ? 'skip' : 'done');
         this.#planComment();
     }
 

@@ -27,7 +27,12 @@ test('form cấu hình có ô link API admin, API key, loại nội dung, sàn �
 test('mọi khoá cấu hình mặc định đều được form đọc/lưu và có ô nhập cùng id', () => {
     const fields = formFields();
     const ids = htmlIds();
-    assert.deepEqual(defaultKeys().filter(k => !fields.includes(k)), []);
+    // FEAT-029 D-5: dayHours đọc/ghi qua bảng "Lịch tổng"; 6 khoá giờ cũ chỉ để chuyển đổi, form ghi rỗng
+    const renderer = readSrc('renderer.js');
+    const hourKeys = /const OLD_HOUR_KEYS = \[([\s\S]*?)\];/.exec(renderer)[1].match(/\w+/g);
+    assert.match(renderer, /cfg\.dayHours = formatDayHours\(dayHours\)/);
+    assert.ok(ids.has('dayOverview'));
+    assert.deepEqual(defaultKeys().filter(k => !fields.includes(k) && k !== 'dayHours' && !hourKeys.includes(k)), []);
     assert.deepEqual(fields.filter(f => !ids.has(f)), []);
 });
 
