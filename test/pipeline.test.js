@@ -203,47 +203,17 @@ test('FEAT-029 TC-15 Pipeline: lượt 23:00 bị "Chờ (phút)" đẩy tới 0
     }, p => { p.lastPostAt = day(18, 0, 0); });
 });
 
-test('FEAT-029 TC-1…TC-5 bảng tổng: 24 ô chọn việc, đổi là lưu ngay; giờ Trống ghi lướt ngẫu nhiên khi bật lướt', async () => {
-    const {DAY_JOBS, formatDayHours} = (await import('../src/dayOverview.cjs')).default;
-    const src = f => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
-    const r = src('renderer.js');
-    const code = r.slice(r.indexOf('function renderDayOverview'), r.indexOf('HUMAN_TOGGLES.forEach'));
-    const el = () => ({children: [], append(...c) { this.children.push(...c); }});
-    const toggles = {humanEnabled: {checked: false}, humanFacebook: {checked: true}, humanXhs: {checked: false}, douyinHumanEnabled: {checked: false}};
-    let rows = [];
-    const calls = [];
-    const hours = Array(24).fill('');
-    hours[8] = 'post';
-    const $ = id => (id === 'dayOverview' ? {replaceChildren: (...els) => { rows = els; }} : toggles[id]);
-    const render = new Function('$', 'document', 'pad', 'DAY_JOBS', 'dayHours', 'call', 'readForm', `${code}; return renderDayOverview;`)(
-        $, {createElement: el}, h => `${String(h).padStart(2, '0')}:00`, DAY_JOBS, hours,
-        (...args) => calls.push(args), () => ({dayHours: formatDayHours(hours)}));
-    render();
-    const select = h => rows[h].children[1];
-    assert.equal(rows.length, 24);
-    assert.equal(select(8).value, 'post'); // TC-1
-    assert.equal(rows[0].className, 'free'); // TC-3
-    assert.deepEqual(select(0).children.map(o => o.textContent), ['Trống', 'Đăng video', 'Đăng group', 'Đăng TikTok', 'Comment link aff']);
-    select(9).value = 'tiktok';
-    select(9).onchange(); // TC-4: không cần nút Lưu
-    assert.deepEqual(calls, [['save-config', {dayHours: '8=post,9=tiktok'}]]);
-    select(9).value = 'group';
-    select(9).onchange(); // TC-5
-    assert.deepEqual(calls.at(-1), ['save-config', {dayHours: '8=post,9=group'}]);
-    toggles.douyinHumanEnabled.checked = true;
-    render();
-    assert.equal(select(10).children[0].textContent, 'Trống — lướt ngẫu nhiên');
+test('FEAT-029 TC-4 lưu cấu hình ghi dayHours và xoá trắng 6 khoá giờ cũ', () => {
+    const r = fs.readFileSync(new URL('../src/renderer.js', import.meta.url), 'utf8');
     assert.match(r, /OLD_HOUR_KEYS\.forEach\(k => cfg\[k\] = ''\);\r?\n {4}cfg\.dayHours = formatDayHours\(dayHours\);/);
 });
 
-test('FEAT-029 TC-2 6 lưới giờ cũ đã gỡ khỏi các tab, bảng tổng nằm cạnh "Lịch đã lên"', () => {
+test('FEAT-029 TC-2 6 lưới giờ cũ đã gỡ khỏi các tab', () => {
     const html = fs.readFileSync(new URL('../src/index.html', import.meta.url), 'utf8');
     for (const id of ['hourGrid', 'humanHourGrid', 'commentHourGrid', 'groupHourGrid', 'tiktokHourGrid', 'tiktokHumanHourGrid',
         'scheduleTimes', 'humanTimes', 'fbCommentTimes', 'fbGroupTimes', 'douyinTimes', 'douyinHumanTimes']) {
         assert.ok(!html.includes(`id="${id}"`), id);
     }
-    const aside = html.split('<aside>')[1].split('</aside>')[0];
-    assert.ok(aside.indexOf('id="plan"') < aside.indexOf('id="dayOverview"'));
 });
 
 // FEAT-029 verify #24: đổi bảng tổng lúc bộ lịch đang ngủ → lên lại ngay, lượt mới chạy đúng giờ

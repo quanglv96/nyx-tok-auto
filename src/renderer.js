@@ -1,5 +1,5 @@
 const {ipcRenderer} = require('electron');
-const {DAY_JOBS, parseDayHours, formatDayHours} = require('./dayOverview.cjs');
+const {DAY_JOBS, parseDayHours, formatDayHours, dayCells} = require('./dayOverview.cjs');
 
 const $ = id => document.getElementById(id);
 
@@ -184,27 +184,52 @@ function syncPlatforms() {
 }
 for (const id of ['tiktokEnabled', 'fbEnabled']) $(id).onchange = () => { syncPlatforms(); call('save-config', readForm()); };
 
-// FEAT-029 BUG-01 (BR-1, BR-2, BR-10): "Lịch tổng trong ngày" — 24 dòng, mỗi dòng chọn 1 việc ưu tiên, đổi là lưu ngay.
-// Giờ Trống ghi "lướt ngẫu nhiên" khi có loại lướt đang bật.
+// FEAT-029 (BR-1, BR-2, BR-10, BR-11): tab "Lịch tổng trong ngày" — 4 cột buổi × 6 ô giờ, mỗi ô chọn 1 việc ưu tiên,
+// đổi là lưu ngay. Giờ Trống ghi "lướt ngẫu nhiên" khi có loại lướt đang bật.
 const pad = h => `${String(h % 24).padStart(2, '0')}:00`;
 const HUMAN_TOGGLES = ['humanEnabled', 'humanFacebook', 'humanXhs', 'douyinHumanEnabled'];
+const DAY_PARTS = ['🌙 Đêm 00–05', '🌅 Sáng 06–11', '☀️ Chiều 12–17', '🌆 Tối 18–23'];
+const STATUS_ICONS = {done: '✅', skip: '⏭️', pending: '⬜'};
+let calCells = []; // {box, status} của 24 ô, paintCalendar tô lại trên đúng phần tử này
 function renderDayOverview() {
     const browsing = ($('humanEnabled').checked && ($('humanFacebook').checked || $('humanXhs').checked)) || $('douyinHumanEnabled').checked;
-    $('dayOverview').replaceChildren(...dayHours.map((kind, h) => {
+    calCells = dayHours.map((kind, h) => {
         const select = document.createElement('select');
         select.append(...Object.entries({'': browsing ? 'Trống — lướt ngẫu nhiên' : 'Trống', ...DAY_JOBS})
             .map(([value, text]) => Object.assign(document.createElement('option'), {value, textContent: text})));
         select.value = kind;
         select.onchange = () => {
             dayHours[h] = select.value;
-            row.className = select.value ? '' : 'free';
+            paintCalendar();
             call('save-config', readForm());
         };
-        const row = Object.assign(document.createElement('div'), {className: kind ? '' : 'free'});
-        row.append(`${pad(h)} `, select);
-        return row;
+        const box = document.createElement('div');
+        const status = document.createElement('small');
+        box.append(Object.assign(document.createElement('b'), {textContent: pad(h)}), select, status);
+        return {box, status};
+    });
+    $('dayOverview').replaceChildren(...DAY_PARTS.map((name, i) => {
+        const col = document.createElement('div');
+        col.append(Object.assign(document.createElement('h3'), {textContent: name}), ...calCells.slice(i * 6, i * 6 + 6).map(c => c.box));
+        return col;
     }));
+    paintCalendar();
 }
+// T-44, T-46 (BR-11, BR-12): chỉ đổi lớp màu và chữ của ô có sẵn — dựng lại select sẽ đóng ô chọn PMO đang mở
+function paintCalendar() {
+    const cells = dayCells(dayHours, Object.values(plans).flat(), Date.now());
+    calCells.forEach(({box, status}, h) => {
+        const {kind, items, current, past} = cells[h];
+        box.className = `cal-cell job-${kind || 'free'}${current ? ' now' : ''}${past ? ' past' : ''}`;
+        status.textContent = items.map(e => `${STATUS_ICONS[e.status]} ${fmtHour(e.at)} ${e.text}`).join('\n');
+    });
+    $('calLegend').replaceChildren(...Object.entries({...DAY_JOBS, '': 'Trống'}).map(([kind, name]) =>
+        Object.assign(document.createElement('span'), {
+            className: `job-${kind || 'free'}`,
+            textContent: `${name} ${dayHours.filter(k => k === kind).length} giờ`,
+        })));
+}
+setInterval(paintCalendar, 60_000); // T-45: sang giờ mới thì đổi ô hiện tại
 HUMAN_TOGGLES.forEach(id => $(id).addEventListener('change', renderDayOverview));
 
 $('btnSave').onclick = $('btnSaveCommon').onclick = $('btnGroupSave').onclick = $('btnTiktokSave').onclick =
@@ -242,16 +267,18 @@ ipcRenderer.on('step', (_, d) => setStep(d));
 ipcRenderer.on('env', (_, d) => setEnv(d));
 ipcRenderer.on('stats', (_, s) => Object.entries(s).forEach(([k, v]) => $(`st-${k}`) && ($(`st-${k}`).textContent = v)));
 const fmtTime = ts => new Date(ts).toLocaleString('vi-VN', {hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit'});
+const fmtHour = ts => new Date(ts).toLocaleTimeString('vi-VN', {hour: '2-digit', minute: '2-digit'});
 // BUG-01 (BR-16, D-6): "Lịch đã lên" gộp lịch luồng video, lịch đăng group và lịch đăng TikTok, xếp theo giờ
 const plans = {plan: [], groupPlan: [], douyinPlan: []};
 const renderPlan = () => $('plan').replaceChildren(...Object.values(plans).flat().sort((a, b) => a.at - b.at)
     .map(e => Object.assign(document.createElement('div'), {
         className: e.status,
-        textContent: `${{done: '✅', skip: '⏭️', pending: '⬜'}[e.status]} ${fmtTime(e.at)} ${e.text}`,
+        textContent: `${STATUS_ICONS[e.status]} ${fmtTime(e.at)} ${e.text}`,
     })));
 for (const ch of Object.keys(plans)) ipcRenderer.on(ch, (_, list) => {
     plans[ch] = list;
     renderPlan();
+    paintCalendar();
 });
 ipcRenderer.on('state', (_, {running}) => {
     $('btnStart').disabled = running;

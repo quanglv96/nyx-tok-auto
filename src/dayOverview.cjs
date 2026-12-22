@@ -34,4 +34,17 @@ function parseDayHours(cfg) {
 // T-20: mảng 24 → "8=post,9=tiktok", bỏ giờ Trống
 const formatDayHours = hours => hours.map((kind, h) => (kind ? `${h}=${kind}` : '')).filter(Boolean).join(',');
 
-module.exports = {DAY_JOBS, LEGACY_KEYS, parseDayHours, formatDayHours};
+// T-40 (BR-12): nội dung 24 ô lịch. entries: mục {at, status, text} của "Lịch đã lên"; mục khác ngày với now bị bỏ
+function dayCells(hours, entries, now) {
+    const today = new Date(now).toDateString();
+    const hourNow = new Date(now).getHours();
+    const items = entries.filter(e => new Date(e.at).toDateString() === today).sort((a, b) => a.at - b.at);
+    return hours.map((kind, h) => ({
+        kind,
+        items: items.filter(e => new Date(e.at).getHours() === h),
+        current: h === hourNow,
+        past: h < hourNow,
+    }));
+}
+
+module.exports = {DAY_JOBS, LEGACY_KEYS, parseDayHours, formatDayHours, dayCells};

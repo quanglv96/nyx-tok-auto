@@ -66,13 +66,23 @@
         .plan div { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; font-size: 12px; font-variant-numeric: tabular-nums; }
         .plan .done { color: var(--ok); }
         .plan .skip { color: var(--muted); text-decoration: line-through; }
-        .plan .free { color: var(--muted); }
+        .cal { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 4px 4px 12px; }
+        .cal h3 { margin: 6px 0 8px; }
+        .cal-cell { background: color-mix(in srgb, var(--job) 16%, var(--bg)); border: 1px solid var(--line); border-left: 4px solid var(--job); border-radius: 8px; padding: 7px 9px; margin-bottom: 8px; min-height: 84px; }
+        .cal-cell b { display: block; font-size: 16px; font-variant-numeric: tabular-nums; margin-bottom: 4px; }
+        .cal-cell small { display: block; margin-top: 4px; font-size: 11px; white-space: pre-line; overflow-wrap: anywhere; }
+        .cal-cell.past:not(:focus-within) { opacity: .5; }
+        .cal-cell.now { box-shadow: 0 0 0 2px var(--text); }
+        .cal-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 10px 0; font-size: 12px; }
+        .cal-legend span { border-left: 12px solid var(--job); border-radius: 3px; padding-left: 6px; }
+        .job-post { --job: #fe2c55; }
+        .job-group { --job: #4aa3ff; }
+        .job-tiktok { --job: #2dd4bf; }
+        .job-comment { --job: #f5a623; }
+        .job-free { --job: #3a424e; }
+        @media (max-width: 1000px) { .cal { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
         label.check { color: var(--text); display: flex; align-items: center; gap: 6px; margin: 6px 0; }
         label.check input { width: auto; }
-        .hour-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); gap: 6px; margin: 6px 0; }
-        .hour-grid label.check { margin: 0; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); cursor: pointer; }
-        .hour-grid label.check:has(:checked) { background: rgba(254,44,85,.18); border-color: var(--accent); color: var(--text); font-weight: 600; }
-        .hour-picked { margin: 4px 0; } .hour-picked b { color: var(--accent); }
         .tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px 0 2px; }
         .tabs button.active { background: var(--accent); font-weight: 600; }
         .view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
@@ -109,6 +119,7 @@
     <button data-view="featVideo" class="active">🎬 Đăng video Facebook</button>
     <button data-view="featTiktok">🎵 Đăng TikTok</button>
     <button data-view="featGroup">👥 Đăng group Facebook</button>
+    <button data-view="featCalendar">🗓️ Lịch tổng trong ngày</button>
 </nav>
 <!-- Cấu hình chung cho mọi tab -->
 <dialog class="cfg" id="dlgCommon">
@@ -157,9 +168,6 @@
     <aside>
         <h2>Lịch đã lên</h2>
         <div id="plan" class="plan"><span class="hint">Chưa có lịch — bật Lịch đăng / Human action / Comment link aff rồi bấm Bắt đầu.</span></div>
-        <h2>Lịch tổng trong ngày</h2>
-        <div class="hint">Chọn việc ưu tiên cho từng giờ — tự lưu ngay. Giờ Trống: lướt ngẫu nhiên nếu có loại lướt đang bật.</div>
-        <div id="dayOverview" class="plan"></div>
     </aside>
     <section>
         <!-- ================= ĐĂNG VIDEO FACEBOOK (luồng crawl → đăng) ================= -->
@@ -235,7 +243,7 @@
 
             <div class="panel" id="cfgSchedule" hidden>
                 <label class="check"><input type="checkbox" id="scheduleEnabled"> Chỉ đăng vào các giờ "Đăng video" trên Lịch tổng trong ngày</label>
-                <div class="hint">Chọn giờ ở bảng <b>Lịch tổng trong ngày</b> (màn hình chính): mỗi giờ "Đăng video" = 1 video vào một phút ngẫu nhiên trong giờ đó; tới phút đó mới crawl + tải + đăng. Bật lịch thì "Chờ giữa 2 video" là khoảng cách tối thiểu.</div>
+                <div class="hint">Chọn giờ ở tab <b>🗓️ Lịch tổng trong ngày</b>: mỗi giờ "Đăng video" = 1 video vào một phút ngẫu nhiên trong giờ đó; tới phút đó mới crawl + tải + đăng. Bật lịch thì "Chờ giữa 2 video" là khoảng cách tối thiểu.</div>
             </div>
 
             <div class="panel" id="cfgTransform" hidden>
@@ -501,7 +509,7 @@
                 <span class="chip" id="groupChip">Đang dừng</span>
             </div>
             <div class="panel">
-                <div class="hint">Chrome profile riêng &lt;thư mục dữ liệu&gt;/fbgroup-profile — đăng nhập Facebook (tài khoản quản trị Page) 1 lần bằng "Mở Chrome đăng nhập". Không chạy cùng lúc luồng video: tới giờ mà luồng video đang crawl/đăng thì chờ nó rảnh. Page, group, bài, khung giờ: ⚙️ Cấu hình.</div>
+                <div class="hint">Chrome profile riêng &lt;thư mục dữ liệu&gt;/fbgroup-profile — đăng nhập Facebook (tài khoản quản trị Page) 1 lần bằng "Mở Chrome đăng nhập". Không chạy cùng lúc luồng video: tới giờ mà luồng video đang crawl/đăng thì chờ nó rảnh. Page, group, bài: ⚙️ Cấu hình. Giờ đăng: tab 🗓️ Lịch tổng trong ngày.</div>
             </div>
             <dialog class="cfg" id="dlgGroup">
                 <div class="dlg-head"><h2>⚙️ Cấu hình đăng group Facebook</h2><button data-close>✕ Đóng</button></div>
@@ -516,6 +524,14 @@
                 <div class="hint">Giờ đăng chọn ở Lịch tổng trong ngày: số giờ "Đăng group" = <b>số lượt / ngày</b>. Mỗi khung đăng 1 lượt vào một phút ngẫu nhiên trong giờ đó, lặp lại hằng ngày. Mỗi lượt đăng cùng 1 bài, báo Telegram số group thành công / lỗi.</div>
                 <div class="actions"><button id="btnGroupSave" class="primary">💾 Lưu cấu hình</button></div>
             </dialog>
+        </div>
+
+        <!-- ================= LỊCH TỔNG TRONG NGÀY (FEAT-029) ================= -->
+        <div class="view feat" id="featCalendar" hidden>
+            <h2>Lịch tổng trong ngày</h2>
+            <div class="hint">Chọn việc ưu tiên cho từng giờ — tự lưu ngay. Giờ Trống: lướt ngẫu nhiên nếu có loại lướt đang bật. Đổi giờ đã qua thì áp dụng từ ngày mai.</div>
+            <div id="calLegend" class="cal-legend"></div>
+            <div id="dayOverview" class="cal"></div>
         </div>
 
         <div class="logbar">

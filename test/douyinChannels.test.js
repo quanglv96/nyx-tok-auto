@@ -494,8 +494,9 @@ test('LOGIC-02 TC-26 "Lịch đã lên" gộp lịch video, group và TikTok, x�
     const code = r.slice(r.indexOf('const fmtTime = ts'), r.indexOf("ipcRenderer.on('state'"));
     const handlers = {};
     let rows = [];
-    new Function('$', 'document', 'ipcRenderer', code)(() => ({replaceChildren: (...els) => { rows = els; }}),
-        {createElement: () => ({})}, {on: (ch, h) => { handlers[ch] = h; }});
+    new Function('$', 'document', 'ipcRenderer', 'STATUS_ICONS', 'paintCalendar', code)(
+        () => ({replaceChildren: (...els) => { rows = els; }}), {createElement: () => ({})}, {on: (ch, h) => { handlers[ch] = h; }},
+        {done: '✅', skip: '⏭️', pending: '⬜'}, () => {}); // tab lịch (paintCalendar) có test riêng ở dayPlan.test.js
     handlers.plan(null, [{at: 300, status: 'pending', text: 'video'}]);
     handlers.groupPlan(null, [{at: 100, status: 'done', text: 'group'}]);
     handlers.douyinPlan(null, [{at: 200, status: 'skip', text: 'tiktok'}]);
