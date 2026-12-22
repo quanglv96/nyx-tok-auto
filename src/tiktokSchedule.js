@@ -392,7 +392,7 @@ export class TiktokScheduler {
             if (!info.video) info = Object.assign(aweme, await this.io.fetchDetail(ctx, {awemeId: id}, {dataDir: this.cfg.dataDir}));
             const headers = await this.io.douyinHeaders(ctx);
             res = await this.io.localizeOne(ctx, this.env, info, {quality: '720', headers, dataDir: this.cfg.dataDir, cfg: this.cfg,
-                allowNoSub: kind === 'vlog', followText: this.cfg.douyinFollowText,
+                allowNoSub: kind === 'vlog', style: kind === 'vlog' ? 'vlog' : 'product', followText: this.cfg.douyinFollowText,
                 isRunning: () => this.running, onChild: p => this.child = p});
             if (!res.output) throw new Error(res.error ?? 'Không render được video');
             if (!this.running) throw new Error('Đã dừng');

@@ -21,8 +21,10 @@ export async function coverSub(ffmpeg, input, workDir, opts = {}) {
 // → {output: <workDir>/<tên video>/output.mp4, hoặc null nếu video không có sub, cmd}
 // dub: cấu hình giọng lồng tiếng (dubSettings) → ghi đè mục dub của subswap/config.yaml
 // translate: cấu hình app → URL/khoá server dịch qua biến môi trường (không qua dòng lệnh để khoá không lộ)
-export async function vietSub(ffmpeg, input, workDir, {captions, dub, translate, ...opts} = {}) {
-    const args = ['--work-dir', workDir, ...dubArgs(dub), 'run', input, '--mode', 'auto', ...(captions ? ['--captions', captions] : [])];
+// style: 'vlog' | 'product' → nhịp đọc khi dịch; trống → subswap dùng vlog
+export async function vietSub(ffmpeg, input, workDir, {captions, dub, translate, style, ...opts} = {}) {
+    const args = ['--work-dir', workDir, ...dubArgs(dub), 'run', input, '--mode', 'auto',
+        ...(captions ? ['--captions', captions] : []), ...(style ? ['--style', style] : [])];
     const {code, cmd} = await runSubswap(ffmpeg, args, {...opts, env: translateEnv(translate), resident: true});
     return {output: code === NO_SUB ? null : path.join(workDir, path.parse(input).name, 'output.mp4'), cmd};
 }

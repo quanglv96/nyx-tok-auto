@@ -22,7 +22,7 @@ export async function withMusic(env, file, dataDir, {onLog, onChild, io = IO} = 
 
 // allowNoSub (vlog, BR-8): không ra bản Việt hoá thì chỉ chèn nhạc vào file gốc; sản phẩm (BR-7) trả lỗi "không có sub"
 // followText (FEAT-025 BR-6): câu kêu gọi follow subswap chèn vào quãng nghỉ của giọng lồng tiếng; trống → không chèn
-export async function localizeOne(ctx, env, aweme, {quality, headers, dataDir, cfg, allowNoSub = false, followText = '',
+export async function localizeOne(ctx, env, aweme, {quality, headers, dataDir, cfg, allowNoSub = false, followText = '', style,
     isRunning = () => true, onChild = () => {}, onProgress = () => {}, io = IO} = {}) {
     const stopped = () => { if (!isRunning()) throw new Error('Đã dừng'); };
     const onLog = line => log('DOUYIN', line);
@@ -39,7 +39,7 @@ export async function localizeOne(ctx, env, aweme, {quality, headers, dataDir, c
     const follow = String(followText ?? '').trim();
     const dub = follow ? {...dubSettings(cfg), follow_text: follow} : dubSettings(cfg);
     let {output} = await io.vietSub(env.ffmpeg, file, path.join(dataDir, 'subswap'),
-        {captions, dub, translate: cfg, onProgress, onLog: line => log('SUB', line), onChild})
+        {captions, dub, translate: cfg, style, onProgress, onLog: line => log('SUB', line), onChild})
         .finally(() => onChild(null));
     stopped();
     if (output) log('DOUYIN', `🎙️ Lồng tiếng xong: ${output}`);

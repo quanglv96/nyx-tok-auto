@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import socket
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -15,6 +16,14 @@ MAX_BATCH = 50  # server nhận tối đa 50 dòng/request (BR-5)
 DEFAULT_TIMEOUT = 600  # giây; Gemini có thể xử lý 1 batch vài phút, không dùng timeout mặc định (AC-12)
 KEY_ENV = "NTT_TRANSLATE_KEY"
 URL_ENV = "NTT_TRANSLATE_URL"
+
+# FEAT-031: dịch để lồng tiếng
+PACE = {"vlog": 3.8, "product": 4.6}  # âm tiết/giây theo loại video (BR-3)
+DEFAULT_STYLE = "vlog"
+PERSONAS = ("mình", "tôi", "tớ", "tui", "bọn mình")  # khớp danh sách trong prompt của server
+DEFAULT_PERSONA = "mình"
+PRONOUN = re.compile(r"\b(?:bọn mình|mình|tôi|tớ|tui|cậu)\b")
+NOT_PRONOUN = re.compile(r"\b(?:tự mình|một mình|tôi luyện)\b")
 
 
 class TranslationError(ValueError):
@@ -66,6 +75,32 @@ def _short(xs):
     return ", ".join(map(str, xs[:20])) + (" ..." if len(xs) > 20 else "")
 
 
+def _norm(text):
+    return unicodedata.normalize("NFC", str(text or "")).strip().lower()
+
+
+def max_syllables(seconds, style):
+    """Số âm tiết tối đa của câu dài `seconds` giây, ít nhất 1 (BR-3)."""
+    return max(int(round(seconds * PACE[style], 3)), 1)  # round: 4.9999999 do trừ số thực không bị tụt 1 âm tiết
+
+
+def source_line(seg, style):
+    """Đoạn sub → 1 dòng gửi API dịch."""
+    return {"index": seg["index"], "text": seg["text"], "maxSyllables": max_syllables(seg["end"] - seg["start"], style)}
+
+
+def wrong_pronoun(text, persona):
+    """Câu có đại từ khác xưng hô đã chọn cho video không (BR-1)."""
+    return any(p != persona for p in PRONOUN.findall(NOT_PRONOUN.sub(" ", _norm(text))))
+
+
+def lost_verb(item):
+    """Câu bị rút gọn mà động từ AI khai trống hoặc không có trong câu (BR-2). Server cũ không trả cờ → bình thường."""
+    verb = _norm(item.get("verb"))
+    return bool(item.get("trimmed")) and not (
+        verb and re.search(rf"(?<!\w){re.escape(verb)}(?!\w)", _norm(item["text"])))
+
+
 class FatalTranslationError(TranslationError):
     """Lỗi không nên thử lại (thiếu cấu hình, khoá sai, hết quota dịch…)."""
 
@@ -83,8 +118,13 @@ def _server_caller(server_url, key, target_lang, timeout=DEFAULT_TIMEOUT):
     url = server_url.rstrip("/") + API_PATH
     headers = {"Content-Type": "application/json; charset=utf-8", "X-Internal-Key": key}
 
-    def call(items):
-        body = json.dumps({"targetLang": target_lang, "items": items}, ensure_ascii=False).encode("utf-8")
+    def call(items, persona=None, context=None):
+        payload = {"targetLang": target_lang, "items": items}
+        if persona:
+            payload["persona"] = persona
+        if context:
+            payload["context"] = context
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -117,24 +157,61 @@ def _error_detail(e):
         return e.reason
 
 
+def rewrite(lines, persona, target_lang="tiếng Việt", server_url=None, timeout=DEFAULT_TIMEOUT):
+    """Viết lại các câu Việt `draft` theo xưng hô và maxSyllables → {index: dòng kết quả}.
+    Mỗi lượt ≤ 50 dòng gọi đúng một lần; lỗi → giữ câu cũ và ghi cảnh báo (D-7)."""
+    out = {ln["index"]: {"index": ln["index"], "text": ln["draft"]} for ln in lines}
+    for start in range(0, len(lines), MAX_BATCH):
+        batch = lines[start:start + MAX_BATCH]
+        try:
+            call = _server_caller(os.getenv(URL_ENV) or server_url, os.getenv(KEY_ENV), target_lang, timeout)
+            got = {it["index"]: it for it in call(batch, persona)["items"]}
+            validate({i: it["text"] for i, it in got.items()}, batch)
+            out.update(got)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:  # gồm TranslationError, JSON hỏng
+            log.warning("Viết lại %d câu lỗi → giữ câu cũ: %s", len(batch), e)
+    return out
+
+
+def _fix_lines(segments, result, persona, style, **server):
+    """BR-5: sửa một lượt các câu lệch xưng hô hoặc mất động từ; vẫn lỗi thì dùng luôn câu đó."""
+    def bad(s):
+        item = result[s["index"]]
+        return wrong_pronoun(item["text"], persona) or lost_verb(item)
+
+    todo = [s for s in segments if bad(s)]
+    if not todo:
+        return
+    log.info("Sửa %d câu lệch xưng hô hoặc mất động từ", len(todo))
+    result.update(rewrite([{**source_line(s, style), "draft": result[s["index"]]["text"]} for s in todo], persona, **server))
+    if still := [s["index"] for s in todo if bad(s)]:
+        log.warning("%d câu sửa rồi vẫn lệch xưng hô hoặc mất động từ, dùng luôn: %s", len(still), _short(still))
+
+
 def translate_auto(segments, target_lang="tiếng Việt", batch_size=50, retries=3, progress=None,
-                   server_url=None, timeout=DEFAULT_TIMEOUT):
-    """Dịch qua API dịch của server (ai-integration-service, Gemini), từng batch ≤ 50 dòng (BR-1)."""
+                   server_url=None, timeout=DEFAULT_TIMEOUT, style=DEFAULT_STYLE):
+    """Dịch qua API dịch của server (ai-integration-service, Gemini), từng batch ≤ 50 dòng (BR-1).
+    → ({index: bản dịch}, xưng hô của cả video; "" khi server cũ chưa hỗ trợ xưng hô)."""
     server_url = os.getenv(URL_ENV) or server_url
     call = _server_caller(server_url, os.getenv(KEY_ENV), target_lang, timeout)
     log.info("Dịch qua server: %s", server_url)
     batch_size = min(batch_size, MAX_BATCH)
 
-    result = {}
+    result, persona = {}, ""
     for start in range(0, len(segments), batch_size):
         batch = segments[start:start + batch_size]
         want = {s["index"] for s in batch}
-        items = [{"index": s["index"], "text": s["text"]} for s in batch]
+        items = [source_line(s, style) for s in batch]
+        context = [result[s["index"]]["text"] for s in segments[max(start - 2, 0):start]]
         for attempt in range(1, retries + 1):
             try:
-                got = {it["index"]: it["text"] for it in call(items)["items"]}
-                validate(got, batch)
+                reply = call(items, persona or "auto", context)
+                got = {it["index"]: it for it in reply["items"]}
+                validate({i: it["text"] for i, it in got.items()}, batch)
                 result.update(got)
+                if not persona and "persona" in reply:  # server cũ không trả persona → không sửa, không rút gọn thêm
+                    persona = _norm(reply["persona"])
+                    persona = persona if persona in PERSONAS else DEFAULT_PERSONA
                 break
             except FatalTranslationError:
                 raise
@@ -144,7 +221,9 @@ def translate_auto(segments, target_lang="tiếng Việt", batch_size=50, retrie
                     raise TranslationError(f"Dịch batch index {min(want)}-{max(want)} thất bại sau {retries} lần: {e}")
         if progress:
             progress.update(len(batch))
-    return result
+    if persona:
+        _fix_lines(segments, result, persona, style, target_lang=target_lang, server_url=server_url, timeout=timeout)
+    return {i: it["text"] for i, it in result.items()}, persona
 
 
 def write_pipe_file(translations, path):

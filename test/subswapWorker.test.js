@@ -66,6 +66,15 @@ test('TC-1: hai lượt Việt hoá liên tiếp dùng chung một worker, spawn
     assert.equal(h.workers[0].opts.env.FFMPEG, h.ffmpeg);
 });
 
+test('FEAT-031 AC-1: vietSub truyền --style khi có loại video, không có thì giữ lệnh cũ', async () => {
+    const h = harness();
+    await vietSub(h.ffmpeg, 'a.mp4', 'W', {io: h.io, style: 'product'});
+    await vietSub(h.ffmpeg, 'b.mp4', 'W', {io: h.io});
+    const [a, b] = h.workers[0].p.stdin.lines.map(r => r.argv);
+    assert.deepEqual(a.slice(-2), ['--style', 'product']);
+    assert.ok(!b.includes('--style'));
+});
+
 test('TC-3: worker trả mã 3 → vietSub/coverSub trả output null', async () => {
     const h = harness({onReq: (req, p) => reply(p, 3)});
     assert.equal((await vietSub(h.ffmpeg, 'a.mp4', 'W', {io: h.io})).output, null);

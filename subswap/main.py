@@ -5,7 +5,7 @@
   python main.py render video.mp4 [--no-cover]
   python main.py dub video.mp4            # lồng tiếng Việt (VieNeu-TTS, dự phòng edge-tts) vào output.mp4
   python main.py say "câu thử" --out a.wav  # nghe thử giọng đọc theo mục dub (ghi đè bằng --dub-json '{...}')
-  python main.py run video.mp4 [--captions c.json] [--no-dub]  # tất cả các bước, resume chỗ đã xong (không có sub: thoát mã 3)
+  python main.py run video.mp4 [--captions c.json] [--no-dub] [--style vlog|product]  # tất cả các bước, resume chỗ đã xong (không có sub: thoát mã 3)
   python main.py cover video.mp4          # chỉ che sub cũ, không chèn sub mới → nosub.mp4 (không có sub: thoát mã 3)
   python main.py watch D:\\crawl\\downloads
   python main.py debug video.mp4 [-n 6]   # ảnh preview ROI + bbox
@@ -220,12 +220,45 @@ def step_translate(job, mode=None):
         out.write_text("", encoding="utf-8")
     elif not out.exists():
         with tqdm(total=len(segs), desc="Dịch", unit="dòng") as bar:
-            res = tr.translate_auto(segs, tc["target_lang"], tc["batch_size"], tc["retries"], bar,
-                                    tc.get("server_url"), tc.get("timeout", tr.DEFAULT_TIMEOUT))
+            res, persona = tr.translate_auto(segs, tc["target_lang"], tc["batch_size"], tc["retries"], bar,
+                                             tc.get("server_url"), tc.get("timeout", tr.DEFAULT_TIMEOUT),
+                                             style=tc.get("style") or tr.DEFAULT_STYLE)
         tr.write_pipe_file(res, out)
+        job.state["persona"] = persona
+        job.state.pop("fit", None)  # bản dịch mới → được đọc thử và rút gọn lại một lần
     tr.validate(tr.parse_pipe_file(out), segs)
     job.mark("translate")
     log.info("[%s] bản dịch hợp lệ (%d dòng)", job.video.name, len(segs))
+
+
+MAX_RATIO = 1.25  # giọng dài quá mức này so với thời lượng câu → rút gọn thêm một lần (BR-6)
+
+
+def step_fit(job):
+    """Đọc thử trước khi in sub, rút gọn thêm một lần các câu đọc quá dài → sub trên hình trùng lời đọc (BR-9)."""
+    import dub as dubmod
+    segs, persona = job.segments(), job.state.get("persona")
+    if segs and persona:  # không có xưng hô = server cũ hoặc bản dịch cũ → giữ câu chữ
+        tc, path = job.cfg["translate"], job.dir / "translated.txt"
+        style = tc.get("style") or tr.DEFAULT_STYLE
+        trans = tr.parse_pipe_file(path)
+        with tqdm(total=0, desc="Đọc thử", unit="câu") as bar:
+            ratios = dubmod.measure(segs, trans, job.dir, job.cfg["dub"], bar)
+        lines = []
+        for s in segs:
+            if ratios.get(s["index"], 0) > MAX_RATIO:
+                line = tr.source_line(s, style)
+                lines.append({**line, "maxSyllables": max(line["maxSyllables"] * 4 // 5, 1), "draft": trans[s["index"]]})
+        if lines:
+            new = tr.rewrite(lines, persona, tc["target_lang"], tc.get("server_url"), tc.get("timeout", tr.DEFAULT_TIMEOUT))
+            for i, item in new.items():
+                longer = len(item["text"].split()) > len(trans[i].split())
+                if not longer and not tr.wrong_pronoun(item["text"], persona) and not tr.lost_verb(item):
+                    trans[i] = item["text"]
+            tr.write_pipe_file(trans, path)
+        log.info("[%s] đọc thử xong, %d câu quá dài đã gửi rút gọn", job.video.name, len(lines))
+    job.state["fit"] = True  # khoá riêng, không nằm trong "done" (D-4)
+    job.save()
 
 
 # ---------- Bước 5 ----------
@@ -317,10 +350,13 @@ def run_all(job, args=None):
         step_extract(job, a.get("roi"), a.get("fps"))
     if not job.done("translate"):
         step_translate(job, a.get("mode"))
+    dubbing = job.cfg["dub"]["enabled"] and not a.get("no_dub")
     if not job.done("render"):
+        if dubbing and not job.state.get("fit"):
+            step_fit(job)
         step_render(job, a.get("no_cover"))
     import dub as dubmod
-    if job.cfg["dub"]["enabled"] and not a.get("no_dub"):
+    if dubbing:
         # chưa lồng tiếng, hoặc đã đổi giọng / tốc độ / độ rõ chữ từ lần trước → lồng lại
         if not job.done("dub") or job.state.get("dub_sig") != dubmod.signature(job.cfg["dub"]):
             step_dub(job)
@@ -437,6 +473,7 @@ def main(argv=None):
             p.add_argument("--no-cover", action="store_true", help="không vẽ ô che sub cũ")
         if name == "run":
             p.add_argument("--no-dub", action="store_true", help="không lồng tiếng (bỏ qua dub.enabled)")
+            p.add_argument("--style", choices=list(tr.PACE), default=tr.DEFAULT_STYLE, help="loại video → nhịp đọc khi dịch")
         if name == "debug":
             p.add_argument("-n", type=int, default=6)
     p = sub.add_parser("watch")
@@ -447,6 +484,8 @@ def main(argv=None):
     cfg = load_config(args.config)
     if args.dub_json:
         cfg["dub"].update(json.loads(args.dub_json))
+    if getattr(args, "style", None):
+        cfg["translate"]["style"] = args.style
     if args.work_dir:
         cfg["work_dir"] = Path(args.work_dir).resolve()
         cfg["log_file"] = cfg["work_dir"] / "subswap.log"

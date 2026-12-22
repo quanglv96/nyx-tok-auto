@@ -46,7 +46,7 @@ def settings(dc):
 def signature(dc):
     """Chữ ký cấu hình lồng tiếng: đổi giọng/tốc độ/độ rõ… → phải lồng tiếng lại."""
     import json
-    return hashlib.sha1(json.dumps({**settings(dc), "algo": 2}, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha1(json.dumps({**settings(dc), "algo": 3}, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
 
 def prepare_text(text):
@@ -236,6 +236,28 @@ def say(text, out, dc):
     return used
 
 
+def _ratio(x, seg):
+    """Giọng đọc dài gấp mấy lần thời lượng hiện sub của câu (D-5)."""
+    return round(len(x) / SR / max(seg["end"] - seg["start"], 0.05), 3)
+
+
+def measure(segments, translations, workdir, dc, progress=None):
+    """Đọc thử → {index: tỉ lệ giọng / thời lượng câu}; clip lưu cùng chỗ để build_track dùng lại."""
+    st = settings(dc)
+    clips = Path(workdir) / "dub"
+    clips.mkdir(exist_ok=True)
+    segs = {s["index"]: s for s, _, _ in plan(segments, 0, st["skip_longer_than"])}
+    paths, _used, base = synthesize({i: translations[i] for i in segs}, clips, st, progress)
+    return {i: _ratio(trim_silence(decode(p, base)), segs[i]) for i, p in paths.items()}
+
+
+def pace(ratio, cap):
+    """Tốc độ đọc của câu theo tỉ lệ giọng / thời lượng câu, không quá trần (BR-7)."""
+    if ratio <= 1.08:
+        return 1.0
+    return min(1.08 if ratio <= 1.2 else ratio, cap)
+
+
 def build_track(segments, translations, duration, workdir, dc, progress=None):
     """→ (mảng float32 giọng Việt dài bằng video, số câu phải tràn sang câu sau, engine:giọng)."""
     st = settings(dc)
@@ -250,29 +272,28 @@ def build_track(segments, translations, duration, workdir, dc, progress=None):
         return np.zeros(n, dtype=np.float32), 0, used
     # chỗ cho phần tràn quá cuối video (câu đọc trễ) → không cắt cụt, nén lại sau
     track = np.zeros(n + sum(len(x) for x in raw.values()) + SR, dtype=np.float32)
-    cap = max(st["max_speed"], base)  # tempo tổng không vượt trần
-    # 1 tốc độ chung cho cả video (nghe đều, rõ hơn câu nhanh câu chậm): đủ để tổng giọng vừa tổng thời gian có sub
-    total = sum(len(x) for x in raw.values()) / SR
-    window = max(items[-1][2] - items[0][1], 0.1)
-    common = min(max(total / window, 1.0), cap / base)
+    cap = max(st["max_speed"], base) / base  # tempo tổng không vượt trần
 
-    cursor, late = 0.0, 0
+    cursor, late, spoken = 0.0, 0, 0
     for s, start, deadline in items:
-        x = raw[s["index"]] if common == 1.0 else trim_silence(decode(paths[s["index"]], base * common))
+        x = raw[s["index"]]
         # câu trước đọc xong sớm → được vào sớm tối đa LEAD giây; còn đang đọc → lùi lại, không đọc chồng
         t0 = max(start - LEAD, cursor, 0.0)
-        slot = max(deadline - t0, 0.05)
-        if len(x) / SR > slot and base * common < cap:  # vẫn tràn → riêng câu này đọc nhanh thêm, trong trần
-            x = trim_silence(decode(paths[s["index"]], min(base * common * len(x) / SR / slot, cap)))
-        if t0 - start > LATE:
+        speed = pace(_ratio(x, s), cap)
+        if t0 - start > LATE:  # đang trễ → đọc nhanh thêm để kịp câu sau, trong trần (BR-10)
             late += 1
+            speed = max(speed, min(len(x) / SR / max(deadline - t0, 0.05), cap))
+        if speed > 1.0:
+            x = trim_silence(decode(paths[s["index"]], base * speed))
+        spoken += len(x)
         a = int(t0 * SR)
         x = x[:max(len(track) - a, 0)]
         track[a:a + len(x)] += x * st["voice_volume"]
         cursor = t0 + len(x) / SR
     track = np.clip(track[:max(int(cursor * SR), n)], -1, 1)
     f = max(len(track) / max(n, 1), 1.0)  # hệ số fit_length tăng tốc cả track → tốc độ thực tế của giọng (BR-7)
-    return insert_follow(fit_length(track, duration, clips), st, base * common * f, clips), late, used
+    mean = sum(len(x) for x in raw.values()) / max(spoken, 1)  # tốc độ trung bình các câu → câu follow nghe đều với giọng
+    return insert_follow(fit_length(track, duration, clips), st, base * mean * f, clips), late, used
 
 
 def fit_length(track, duration, workdir):

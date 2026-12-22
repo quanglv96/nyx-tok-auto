@@ -47,6 +47,20 @@ test('TC-1, LOGIC-02 TC-22 khoá Douyin có trong defaults, FIELDS và ô nhập
     }
 });
 
+// ---------- FEAT-031 AC-1 loại video ----------
+test('FEAT-031 AC-1 postDouyin báo vlog/product và localizeOne chuyển tiếp xuống vietSub', async () => {
+    const styles = [];
+    const io = {fetchVideo: async (ctx, aweme) => ({file: 'v.mp4', aweme}), verifyDownload: async () => {},
+        findCaptions: async () => null, vietSub: async (ff, input, dir, opts) => { styles.push(opts.style); return {output: null}; }};
+    const dataDir = tmp();
+    const me = {cfg: {dataDir}, env: {ffmpeg: 'ff'}, running: true, store: {add() {}}, ids: {add() {}},
+        io: {douyinHeaders: async () => ({}), localizeOne: (ctx, env, aweme, opts) => localizeOne(ctx, env, aweme, {...opts, allowNoSub: false, io})}};
+    for (const kind of ['vlog', 'product']) {
+        assert.equal(await TiktokScheduler.prototype.postDouyin.call(me, {}, {secUid: 's', aweme: aw('1', 1)}, kind), false);
+    }
+    assert.deepEqual(styles, ['vlog', 'product']);
+});
+
 // ---------- TC-2 parseInput link kênh ----------
 test('TC-2 link kênh trả secUid (bỏ query), /user/ rỗng báo lỗi, link video giữ nguyên', () => {
     assert.deepEqual(parseInput('https://www.douyin.com/user/MS4wLjABAAAAx-y_z?from=x'), {secUid: 'MS4wLjABAAAAx-y_z'});
