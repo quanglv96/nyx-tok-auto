@@ -1,77 +1,93 @@
-# Logic Dịch Thuật, Rút Gọn & Kiểm Soát Ngôn Ngữ (Translation & TTS Logic)
+# Quy Chuẩn Dịch Thuật, Biên Soạn Văn Nói & TTS (Translation & TTS Logic)
 
-Tài liệu này mô tả logic xử lý ngôn ngữ ở bước **Translate & Summarize (trước khi gọi TTS)** nhằm đảm bảo bản dịch tiếng Việt **mượt tai, khớp thời lượng đọc, giữ đúng cấu trúc Chủ – Vị và nhất quán đại từ xưng hô**.
-
----
-
-## 1. Bộ quy tắc xử lý ngôn ngữ
-
-* **Khóa danh sách xưng hô (Persona Lock):**
-  * Truyền `persona_pronouns` cố định cho toàn bộ video (ví dụ: `mình` cho vlog trưởng thành/sau giờ làm, hoặc `tôi` / `mình – các bạn`).
-  * Tuyệt đối không nhảy đại từ giữa chừng (ví dụ: đầu câu *mình*, giữa câu *tôi*, cuối câu *bạn*).
-* **Bảo toàn khung Chủ – Vị tối thiểu:**
-  * Khi rút gọn câu để khớp slot thời gian, ưu tiên cắt: **trạng ngữ lặp -> thán từ đệm -> tính từ bổ sung**.
-  * **Không được cắt mất Chủ ngữ hoặc Vị ngữ chính** làm câu biến thành cụm danh từ cụt ngủn.
-* **Cắt theo cụm nghĩa (Clause Compression):**
-  * Không cắt giữa từ hoặc dịch word-by-word. Viết lại thành vế ngắn tự nhiên.
-  * *Ví dụ:* `"Cái này thực sự rất hữu ích cho những ai đang ở nhà thuê"` -> `"Món này rất hợp ở nhà thuê"`.
-* **Ngân sách âm tiết (Syllable Budget):**
-  * Quy đổi `slot_seconds` sang số âm tiết tiếng Việt an toàn:
-    * Vlog chill / trưởng thành: `3.5 – 4.2` âm tiết / giây.
-    * Review gia dụng nhanh: tối đa `4.8` âm tiết / giây.
-* **Tách dòng theo nhịp thở (Sub Chunking):**
-  * Chia câu dài theo dấu phẩy/mệnh đề để vừa khớp ngắt nghỉ của TTS, vừa dễ đọc trên màn hình dọc.
+Tài liệu này chuẩn hóa quy trình xử lý ngôn ngữ ở bước **Translate & Rewrite (trước khi gọi TTS)**. Mục tiêu cốt lõi là dịch **từng câu đánh số (1, 2, 3, 4...) khớp trực tiếp với sub gốc của video**, đảm bảo **sát nghĩa, thuần thục văn nói thường ngày, liền mạch và không bị ngắt nghỉ cứng nhắc**.
 
 ---
 
-## 2. Pseudocode tích hợp Pipeline
+## 1. Nguyên tắc cốt lõi (Standard Rules)
+
+* **Dịch theo khối đánh số (Segmented & Context-Aware):** Tuyệt đối không dịch rời rạc từng câu riêng lẻ. Luôn gửi kèm các câu trước và sau (sliding window) để AI nắm được mạch câu gốc, đảm bảo các câu `1 -> 2 -> 3 -> 4` nối nhau mượt mà như một đoạn hội thoại liền mạch.
+* **Sát nghĩa nhưng phải thuần văn nói:** Bám sát ý nghĩa của sub gốc để khớp hình ảnh trên video (nói đến đâu hình hiện đến đó), nhưng diễn đạt lại theo cách nói tự nhiên của người Việt — bỏ cấu trúc dịch word-by-word khô cứng.
+* **Chống ngắt nghỉ vụn vặt (Anti-Choppy Pacing):** Hạn chế tối đa dấu phẩy (`,`) hoặc dấu chấm (`.`) không cần thiết ở giữa câu ngắn. Việc lạm dụng dấu câu khiến giọng đọc AI (TTS) bị khựng, ngắt nghỉ cứng nhắc và mất nhịp tự nhiên.
+* **Giữ khung Chủ – Vị & nhất quán xưng hô (Persona Lock):** Cố định một ngôi xưng hô cho toàn bộ video (ví dụ: `mình`). Không cắt cụt câu thành cụm danh từ rời rạc.
+
+---
+
+## 2. Quy chuẩn xử lý mạch câu `1 -> 2 -> 3 -> 4`
+
+Khi video gốc tách một ý dài thành nhiều dòng sub liên tiếp (`[1]`, `[2]`, `[3]`, `[4]`):
+
+1. **Bảo toàn số lượng và thứ tự ID:** Đầu ra phải giữ đúng chỉ số `1, 2, 3, 4` để khớp với timestamp/sub gốc khi render.
+2. **Xử lý câu vắt dòng (Cross-Segment Flow):**
+   * Nếu câu gốc ở dòng `[1]` chưa hết ý và nối sang dòng `[2]`, **không được tự ý đặt dấu chấm (`.`) kết thúc ở cuối dòng `[1]`**.
+   * Dùng từ nối nhẹ (*thì, mà, rồi, là, nên...*) ở đầu dòng sau hoặc để mở tự nhiên để TTS đọc liền hơi/chuyển nhịp mượt mà.
+3. **Quy tắc dùng dấu câu cho TTS:**
+   * *Lỗi cứng nhắc:* `"Hôm nay, sau khi tan làm, mình về nhà, và tự nấu một bát mì."` (quá nhiều dấu phẩy làm AI đọc khựng từng cụm).
+   * *Chuẩn văn nói liền mạch:* `"Hôm nay tan làm về thì mình tự nấu một bát mì nóng."`
+
+---
+
+## 3. Phân tầng xử lý theo loại nội dung
+
+| Tiêu chí | `vlog_story` (Vlog / Sau giờ làm / Chill) | `product_review` (Đồ gia dụng / Review) |
+| :--- | :--- | :--- |
+| **Độ bám nghĩa** | **Sát nghĩa & giữ trọn cảm xúc gốc.** | **Sát công dụng & thông tin chính** (chuyển văn viết sang văn nói). |
+| **Dấu câu / Ngắt nghỉ** | Hạn chế dấu phẩy vụn; ưu tiên câu trôi chảy, êm tai. | Dứt khoát giữa các ý chính, nhưng mượt trong từng câu. |
+| **Chính sách cắt từ** | Không nén câu mặc định; chỉ bỏ từ lặp/lỗi OCR. | Gộp từ quảng cáo sáo rỗng, giữ đủ Chủ – Vị. |
+| **Xử lý khi vượt slot** | 1\. Giãn nhẹ cảnh tĩnh (`SLOW_VIDEO` `0.85x – 0.90x`).<br>2. Cắt khoảng lặng thừa. | 1\. Diễn đạt lại ngắn gọn hơn nhưng vẫn đủ ý.<br>2. Tăng tốc TTS nhẹ (tối đa `1.10x`). |
+
+---
+
+## 4. Pseudocode tích hợp Pipeline (Dịch theo Batch có ngữ cảnh)
 
 ```text
-function prepare_tts_segments(segments, persona="mình", style="chill_adult"):
-  target_cps = 3.8 if style == "chill_adult" else 4.6
-  results = []
+function translate_and_prepare_segments(all_segments, content_type, persona="mình"):
+  # Gom theo batch (ví dụ 8-12 câu/lần) để AI hiểu toàn bộ mạch 1, 2, 3, 4...
+  batches = chunk_segments(all_segments, size=10, overlap=2)
+  translated_map = {}
 
-  for seg in segments:
-    max_syllables = floor(seg.duration_sec * target_cps)
-
-    # Lần 1: Dịch + rút gọn theo ngữ cảnh
-    draft = llm_translate_and_compress(
-      text_cn=seg.text_cn,
-      prev_context_vn=last_n_lines(results, 2),
+  for batch in batches:
+    # Gửi cả mảng [{id, text_cn, duration_sec}, ...] cho LLM
+    draft_list = llm_translate_batch_spoken(
+      items=batch,
+      content_type=content_type,
       pronoun=persona,
-      max_syllables=max_syllables,
       rules=[
-        "keep_subject_verb",
-        "single_pronoun_only",
-        "drop_fillers_first",
-        "natural_spoken_vietnamese"
+        "keep_exact_ids",
+        "faithful_meaning_natural_spoken_vn",
+        "minimal_commas_no_stiff_pauses",
+        "smooth_transition_between_numbered_lines"
       ]
     )
+    for item in draft_list:
+      translated_map[item.id] = clean_excess_punctuation(item.text_vn)
 
-    if not validate_grammar_and_pronoun(draft, persona):
-      draft = llm_repair_grammar(draft, persona)
+  results = []
+  for seg in all_segments:
+    text_vn = translated_map[seg.id]
+    audio = synthesize_tts(text_vn)
+    ratio = audio.duration_sec / seg.duration_sec
 
-    tts_audio = synthesize_tts(draft.text_vn)
-    ratio = tts_audio.duration_sec / seg.duration_sec
-
-    # Lần 2: Ép gọn mạnh hơn nếu vẫn tràn thời gian
-    if ratio > 1.25:
-      tighter_max = floor(max_syllables * 0.8)
-      draft = llm_compress_strict(draft.text_vn, persona, tighter_max)
-      tts_audio = synthesize_tts(draft.text_vn)
-      ratio = tts_audio.duration_sec / seg.duration_sec
-
-    # Quyết định nhịp cuối: ưu tiên tự nhiên hơn ép tốc độ đọc
-    action = "KEEP"
-    if ratio > 1.20:
-      action = "SLOW_VIDEO_OR_TRIM_SILENCE" # ví dụ slow xuống 0.85x - 0.90x nếu cảnh tĩnh
-    elif ratio > 1.08:
-      action = "TTS_RATE_1_08"
+    if content_type == "vlog_story":
+      if ratio <= 1.15:
+        action = "KEEP"
+      elif ratio <= 1.35:
+        action = "SLOW_VIDEO_OR_TRIM_SILENCE"
+      else:
+        text_vn = llm_polish_slightly_shorter(text_vn, persona, seg.duration_sec)
+        audio = synthesize_tts(text_vn)
+        action = "TTS_RATE_1_08"
+    else: # product_review
+      if ratio > 1.25:
+        text_vn = llm_rephrase_natural_concise(text_vn, persona, seg.duration_sec)
+        audio = synthesize_tts(text_vn)
+        ratio = audio.duration_sec / seg.duration_sec
+      action = "TTS_RATE_1_10" if ratio > 1.12 else "KEEP"
 
     results.append({
       "id": seg.id,
-      "text_vn": draft.text_vn,
-      "audio": tts_audio,
+      "text_vn": text_vn,
+      "audio": audio,
       "action": action
     })
 
@@ -80,23 +96,28 @@ function prepare_tts_segments(segments, persona="mình", style="chill_adult"):
 
 ---
 
-## 3. System Prompt mẫu cho API dịch & rút gọn
+## 5. System Prompt mẫu (Dịch Batch `1, 2, 3, 4...`)
 
 ```text
-Bạn là biên tập viên lời thoại tiếng Việt cho video ngắn (ưu tiên tự nhiên, mượt tai).
-Nhiệm vụ: Dịch đoạn thoại tiếng Trung sang tiếng Việt để lồng tiếng TTS, có thể rút gọn nếu cần nhưng PHẢI giữ cấu trúc Chủ - Vị rõ ràng.
+Bạn là biên tập viên lời thoại tiếng Việt chuyên dịch video ngắn (dạng {content_type}).
+Đầu vào là danh sách các câu phụ đề tiếng Trung được đánh số theo thứ tự 1, 2, 3, 4...
 
-Ràng buộc bắt buộc:
-1. Đại từ xưng hô cố định: chỉ dùng "{pronoun}" (nếu câu gốc không có đại từ, giữ câu gọn tự nhiên, không tự đổi sang tôi/tớ/bạn).
-2. Thứ tự ưu tiên khi cắt từ: bỏ từ đệm/lặp -> gộp mệnh đề phụ -> giữ đủ Chủ ngữ + Động từ chính + Tân ngữ cốt lõi.
-3. Không tạo câu cụt thiếu vị ngữ hoặc dịch word-by-word gây cấn tai.
-4. Độ dài mục tiêu: tối đa khoảng {max_syllables} âm tiết tiếng Việt.
-5. Trả về JSON thuần: {"text_vn": "...", "trimmed": true/false}.
+Nhiệm vụ: Dịch sang tiếng Việt SÁT NGHĨA từng câu để khớp hình ảnh video gốc, đồng thời chuyển thành VĂN NÓI TỰ NHIÊN, trôi chảy và liền mạch giữa các câu.
+
+Quy tắc bắt buộc:
+1. Giữ đúng thứ tự và số lượng câu theo ID gốc. Không gộp mất dòng, không tự thêm dòng.
+2. Dịch sát ý nghĩa gốc nhưng thuần văn nói người Việt, tuyệt đối không dịch cứng word-by-word.
+3. Kết nối mượt mà giữa câu trước và câu sau: nếu câu gốc bị tách dòng ở giữa ý, không tự ý đặt dấu chấm ngắt cụt giữa dòng.
+4. HẠN CHẾ DẤU PHẨY (,) và dấu ngắt nghỉ vụn vặt để giọng đọc AI (TTS) không bị khựng, cứng nhắc. Chỉ đặt dấu câu khi thực sự cần ngắt ý lớn.
+5. Đại từ xưng hô cố định: chỉ dùng "{pronoun}" xuyên suốt video. Giữ rõ cấu trúc Chủ - Vị, không viết cụt ngủn.
+6. Trả về JSON mảng thuần: [{"id": 1, "text_vn": "..."}, {"id": 2, "text_vn": "..."}].
 ```
 
 ---
 
-## 4. Guardrails kiểm tra nhanh trước khi xuất TTS
+## 6. Guardrails kiểm tra chất lượng trước khi xuất TTS
 
-* **Kiểm tra đại từ bằng Regex:** Quét các đại từ lệch khỏi `persona` (ví dụ đang khóa `mình` mà lọt `tôi`, `cậu`, `bọn mình`) để ép sửa ngay.
-* **Kiểm tra động từ cốt lõi:** Nếu `trimmed == true` mà câu bị rút mất hẳn động từ hành động (ví dụ chỉ còn cụm danh từ *"Nồi chiên không dầu"*) -> gắn cờ `needs_rewrite` để gọi LLM sửa lại thay vì đẩy thẳng sang TTS.
+* **Check khớp ID & số lượng:** Đảm bảo mảng đầu ra từ LLM có đủ đúng `1, 2, 3, 4...` như đầu vào.
+* **Check thừa dấu phẩy (`clean_excess_punctuation`):** Cảnh báo hoặc tự động lược bỏ dấu phẩy thừa nếu một câu dưới 10 từ mà chứa `≥ 2` dấu phẩy.
+* **Check lệch ngôi (Regex Pronoun Check):** Quét xem có đại từ nào khác với `persona` đã khóa hay không -> nếu có, tự động gọi sửa.
+* **Check câu cụt (Choppy Sentence Check):** Đánh dấu lỗi `needs_rewrite` nếu một câu đứng độc lập (không phải câu vắt dòng) bị nén thiếu động từ/vị ngữ chính.
