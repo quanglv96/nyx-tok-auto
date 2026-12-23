@@ -46,16 +46,17 @@ def settings(dc):
 def signature(dc):
     """Chữ ký cấu hình lồng tiếng: đổi giọng/tốc độ/độ rõ… → phải lồng tiếng lại."""
     import json
-    return hashlib.sha1(json.dumps({**settings(dc), "algo": 3}, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha1(json.dumps({**settings(dc), "algo": 4}, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
 
-def prepare_text(text):
-    """Câu dịch → câu đọc: gộp xuống dòng thành dấu phẩy, bỏ ký tự trang trí, chốt dấu câu để TTS ngắt giọng tròn câu."""
+def prepare_text(text, close=True):
+    """Câu dịch → câu đọc: gộp xuống dòng thành dấu phẩy, bỏ ký tự trang trí.
+    close: chốt dấu câu để TTS ngắt giọng tròn câu; False = giữ dấu của bản dịch (câu có thể vắt sang dòng sau)."""
     import re
     t = re.sub(r"\s*\n\s*", ", ", text.strip())
     t = re.sub(r"[#*_~^|<>\[\]{}【】「」『』]+", " ", t)
     t = re.sub(r"\s+", " ", t).strip(" ,")
-    if t and t[-1] not in ".!?…":
+    if close and t and t[-1] not in ".!?…":
         t += "."
     return t
 
@@ -211,7 +212,9 @@ def synthesize(texts, clips, st, progress=None):
         voice, extra, tempo = st["vieneu_voice"], f"{st['vieneu_model']}|{sorted(st['sampling'].items())}", st["speed"]
     else:  # edge-tts tự đọc nhanh/chậm theo rate → không cần atempo nền
         voice, extra, tempo = st["voice"], f"{round((st['speed'] - 1) * 100):+d}%", 1.0
-    texts = {i: prepare_text(t) for i, t in texts.items() if prepare_text(t)}
+    texts = {i: p for i, t in texts.items() if (p := prepare_text(t, close=False))}
+    if texts:  # chỉ câu cuối được chốt dấu chấm (FEAT-032 BR-2)
+        texts[max(texts)] = prepare_text(texts[max(texts)])
     paths = {i: clips / clip_name(i, t, engine, voice, extra) for i, t in texts.items()}
     todo = [(texts[i], p) for i, p in paths.items() if not p.exists()]
     if progress:
@@ -251,14 +254,16 @@ def measure(segments, translations, workdir, dc, progress=None):
     return {i: _ratio(trim_silence(decode(p, base)), segs[i]) for i, p in paths.items()}
 
 
-def pace(ratio, cap):
-    """Tốc độ đọc của câu theo tỉ lệ giọng / thời lượng câu, không quá trần (BR-7)."""
-    if ratio <= 1.08:
-        return 1.0
-    return min(1.08 if ratio <= 1.2 else ratio, cap)
+PACE = {"vlog": (1.15, 1.08), "product": (1.12, 1.10)}  # loại video → (tỉ lệ còn đọc thường, tốc độ khi quá)
 
 
-def build_track(segments, translations, duration, workdir, dc, progress=None):
+def pace(ratio, cap, style):
+    """Tốc độ đọc của câu theo tỉ lệ giọng / thời lượng câu, không quá trần (FEAT-032 BR-9 đến BR-11)."""
+    limit, fast = PACE[style]
+    return min(fast, cap) if ratio > limit else 1.0
+
+
+def build_track(segments, translations, duration, workdir, dc, progress=None, style="vlog"):
     """→ (mảng float32 giọng Việt dài bằng video, số câu phải tràn sang câu sau, engine:giọng)."""
     st = settings(dc)
     clips = Path(workdir) / "dub"
@@ -275,14 +280,13 @@ def build_track(segments, translations, duration, workdir, dc, progress=None):
     cap = max(st["max_speed"], base) / base  # tempo tổng không vượt trần
 
     cursor, late, spoken = 0.0, 0, 0
-    for s, start, deadline in items:
+    for s, start, _ in items:
         x = raw[s["index"]]
         # câu trước đọc xong sớm → được vào sớm tối đa LEAD giây; còn đang đọc → lùi lại, không đọc chồng
         t0 = max(start - LEAD, cursor, 0.0)
-        speed = pace(_ratio(x, s), cap)
-        if t0 - start > LATE:  # đang trễ → đọc nhanh thêm để kịp câu sau, trong trần (BR-10)
+        speed = pace(_ratio(x, s), cap, style)
+        if t0 - start > LATE:  # trễ thì chỉ đếm, không đọc nhanh thêm (FEAT-032 BR-12)
             late += 1
-            speed = max(speed, min(len(x) / SR / max(deadline - t0, 0.05), cap))
         if speed > 1.0:
             x = trim_silence(decode(paths[s["index"]], base * speed))
         spoken += len(x)

@@ -98,7 +98,7 @@ class TranslateViaServerTest(unittest.TestCase):
     def test_120_lines_are_sent_in_3_batches_with_key_and_target_lang_and_key_never_logged(self):
         s = self.server()
         with self.assertLogs("translate", level="DEBUG") as logs:
-            res, _ = tr.translate_auto(segs(120), "tiếng Việt", 50, 3, server_url=s.url)
+            res, *_ = tr.translate_auto(segs(120), "tiếng Việt", 50, 3, server_url=s.url)
         self.assertEqual([len(r["body"]["items"]) for r in s.requests], [50, 50, 20])
         self.assertEqual(sorted(res), list(range(1, 121)))
         self.assertEqual(res[7], "VI 你好7")
@@ -123,7 +123,7 @@ class TranslateViaServerTest(unittest.TestCase):
     def test_translates_without_claude_cli_in_path(self):
         s = self.server()
         with mock.patch.dict(os.environ, {"PATH": "", "CLAUDE_BIN": ""}):
-            res, _ = tr.translate_auto(segs(3), server_url=s.url)
+            res, *_ = tr.translate_auto(segs(3), server_url=s.url)
         self.assertEqual(len(res), 3)
 
     # TC-6
@@ -151,7 +151,7 @@ class TranslateViaServerTest(unittest.TestCase):
             return real(*a, **kw)
 
         with mock.patch("translate.urllib.request.urlopen", side_effect=flaky):
-            res, _ = tr.translate_auto(segs(2), retries=3, server_url=s.url)
+            res, *_ = tr.translate_auto(segs(2), retries=3, server_url=s.url)
         self.assertEqual(len(calls), 2)
         self.assertEqual(sorted(res), [1, 2])
 
@@ -200,7 +200,7 @@ class TranslateViaServerTest(unittest.TestCase):
 
     def test_502_bad_gemini_result_is_retried_then_succeeds(self):
         s = self.server((502, "Gemini result mismatch: missing=[2]"), ("ok",))
-        res, _ = tr.translate_auto(segs(2), retries=3, server_url=s.url)
+        res, *_ = tr.translate_auto(segs(2), retries=3, server_url=s.url)
         self.assertEqual(len(s.requests), 2)
         self.assertEqual(sorted(res), [1, 2])
 
@@ -215,7 +215,7 @@ class TranslateViaServerTest(unittest.TestCase):
     # TC-18 (thu nhỏ: chờ 0,5 s với timeout 3 s)
     def test_slow_response_within_timeout_is_received(self):
         s = self.server(("sleep", 0.5))
-        res, _ = tr.translate_auto(segs(2), retries=1, server_url=s.url, timeout=3)
+        res, *_ = tr.translate_auto(segs(2), retries=1, server_url=s.url, timeout=3)
         self.assertEqual(sorted(res), [1, 2])
 
     # TC-19 (thu nhỏ: chờ 1,5 s với timeout 0,3 s)
@@ -277,7 +277,8 @@ class StepTranslateTest(unittest.TestCase):
             if existing is not None:
                 (job.dir / "translated.txt").write_text(existing, encoding="utf-8")
             with mock.patch.object(mainmod.tr, "translate_auto",
-                                   side_effect=lambda s, *a, **k: ({x["index"]: "VI" for x in s}, "mình")) as auto:
+                                   side_effect=lambda s, *a, **k: (
+                                       {x["index"]: "VI" for x in s}, "mình", {"relation": "", "consistent": None})) as auto:
                 mainmod.step_translate(job, mode)
             return job, auto, (job.dir / "translated.txt").read_text(encoding="utf-8")
 

@@ -27,9 +27,10 @@ class FakeApi:
     def __init__(self, *replies):
         self.replies, self.calls = replies, []
 
-    def __call__(self, *_a, **_k):
-        def call(items, persona=None, context=None):
-            self.calls.append({"items": items, "persona": persona, "context": context})
+    def __call__(self, _url, _key, _lang, _timeout, style=None, fallback=None):
+        def call(items, persona=None, context=None, video_context=None):
+            self.calls.append({"items": items, "persona": persona, "context": context, "style": style,
+                               "fallback": fallback, "video_context": video_context})
             return self.replies[min(len(self.calls), len(self.replies)) - 1](items, persona)
         return call
 
@@ -37,6 +38,11 @@ class FakeApi:
 def reply(text, persona="mình", **flags):
     return lambda items, _p: {"persona": persona, "items": [
         {"index": it["index"], "text": text(it) if callable(text) else text, **flags} for it in items]}
+
+
+def audited(relation=None, consistent=None, text="Mình đi."):
+    """Reply của server mới, kèm quan hệ nhận ra và cờ nhất quán."""
+    return lambda items, p: {**reply(text)(items, p), "detectedRelation": relation, "pronounConsistent": consistent}
 
 
 def fail(*_a):
@@ -58,14 +64,31 @@ class RulesTest(unittest.TestCase):
         for text in ("Tôi tự mình làm", "Tôi ở một mình"):
             self.assertFalse(tr.wrong_pronoun(text, "tôi"), text)
         self.assertTrue(tr.wrong_pronoun("Tôi thấy mình vui", "tôi"))
+        self.assertFalse(tr.wrong_pronoun("Tụi mình đi chợ", "tụi mình"))
+        self.assertTrue(tr.wrong_pronoun("Tôi đi chợ", "mẹ"))
 
     def test_ac3_tc9_tc10_lost_verb(self):
-        self.assertTrue(tr.lost_verb({"text": "Nồi chiên không dầu", "trimmed": True, "verb": ""}))
-        self.assertTrue(tr.lost_verb({"text": "Nồi chiên không dầu", "trimmed": True, "verb": "mua"}))
-        self.assertTrue(tr.lost_verb({"text": "Việc làm", "trimmed": True, "verb": "là"}))
-        self.assertFalse(tr.lost_verb({"text": "Mình mua nồi", "trimmed": True, "verb": "Mua"}))
-        self.assertFalse(tr.lost_verb({"text": "Nồi chiên không dầu", "trimmed": False, "verb": ""}))
-        self.assertFalse(tr.lost_verb({"text": "Nồi chiên không dầu"}))
+        self.assertTrue(tr.lost_verb({"text": "Nồi chiên không dầu.", "trimmed": True, "verb": ""}))
+        self.assertTrue(tr.lost_verb({"text": "\"Nồi chiên không dầu.\"", "trimmed": True, "verb": "mua"}))
+        self.assertTrue(tr.lost_verb({"text": "Việc làm!", "trimmed": True, "verb": "là"}))
+        self.assertFalse(tr.lost_verb({"text": "Mình mua nồi.", "trimmed": True, "verb": "Mua"}))
+        self.assertFalse(tr.lost_verb({"text": "Nồi chiên không dầu.", "trimmed": False, "verb": ""}))
+        self.assertFalse(tr.lost_verb({"text": "Nồi chiên không dầu."}))
+
+    def test_feat032_tc9_run_on_line_is_not_a_cut_sentence(self):
+        self.assertFalse(tr.lost_verb({"text": "Nồi chiên không dầu", "trimmed": True, "verb": ""}))
+
+    def test_feat032_tc5_tc6_excess_commas(self):
+        self.assertTrue(tr.excess_commas("Hôm nay, mình về, nấu một bát mì."))  # 8 từ
+        self.assertTrue(tr.excess_commas("Một, hai, ba bốn năm sáu bảy tám chín."))  # 9 từ
+        self.assertFalse(tr.excess_commas("Một, hai, ba bốn năm sáu bảy tám chín mười."))  # 10 từ
+        self.assertFalse(tr.excess_commas("Một, hai ba bốn năm sáu bảy tám chín."))
+        self.assertFalse(tr.excess_commas("Nặng 1,5 kg, dài 2,5 m"))
+
+    def test_feat032_tc19_tc24_valid_persona(self):
+        for value, want in (("Mẹ", "mẹ"), ("bọn mình", "bọn mình"), ("trẫm", "trẫm"), ("", ""), (None, ""), ("auto", ""),
+                            ("vợ/chồng", ""), ("mình là người kể", ""), ("a" * 21, "")):
+            self.assertEqual(tr.valid_persona(value), want, value)
 
 
 class TranslateTest(unittest.TestCase):
@@ -73,39 +96,98 @@ class TranslateTest(unittest.TestCase):
         with mock.patch.object(tr, "_server_caller", api):
             return tr.translate_auto(segments, server_url="http://x", **kw)
 
-    def test_ac1_request_carries_max_syllables_of_style(self):
-        for style, want in (("vlog", 7), ("product", 9)):
+    def test_feat032_tc13_style_is_sent_and_only_product_limits_length(self):
+        for style, want in (("vlog", None), ("product", 9)):
             api = FakeApi(reply("Chào"))
-            self.translate(api, [seg(1)], style=style)
-            self.assertEqual(api.calls[0]["items"][0]["maxSyllables"], want)
+            self.translate(api, [seg(1, 0.123, 2.123)], style=style)
+            self.assertEqual(api.calls[0]["style"], style)
+            item = api.calls[0]["items"][0]
+            self.assertEqual((item.get("maxSyllables"), item["start"], item["end"]), (want, 0.12, 2.12))
+
+    def test_feat032_tc5_tc7_excess_commas_are_rewritten_once_then_kept_with_warning(self):
+        text = "Hôm nay, mình về, nấu mì."
+        for second in (reply(text), fail):
+            api = FakeApi(reply(text), second)
+            with self.assertLogs("translate", "WARNING") as logs:
+                self.assertEqual(self.translate(api, [seg(1)])[0], {1: text})
+            self.assertEqual((len(api.calls), api.calls[1]["style"]), (2, "vlog"))
+            self.assertIn("thừa dấu phẩy", logs.output[-1])
+
+    def test_feat032_tc20_tc22_tc23_dialogue_keeps_role_pronoun(self):
+        lines = {1: ("Mình về nhà.", False), 2: ("Tôi yêu mẹ.", True), 3: ("Mình nấu cơm.", False)}
+
+        def translated(items, _p):
+            return {"persona": "mình", "items": [
+                {"index": i["index"], "text": lines[i["index"]][0], "dialogue": lines[i["index"]][1]} for i in items]}
+
+        api = FakeApi(translated)
+        self.translate(api, [seg(1), seg(2), seg(3)])
+        self.assertEqual(len(api.calls), 1)
+        for flags in ({"dialogue": False}, {}):  # câu kể, hoặc server cũ không báo → kiểm như cũ
+            api = FakeApi(reply("Tôi yêu mẹ.", **flags), reply("Mình yêu mẹ.", **flags))
+            self.assertEqual(self.translate(api, [seg(1)])[0], {1: "Mình yêu mẹ."})
+
+    def test_feat032_tc19_tc25_tc26_fallback_pronoun(self):
+        for fallback, chosen, sent, want in (("Tớ", "", "tớ", "tớ"), ("tớ", "em", "tớ", "em"), ("", "vợ/chồng", "", "mình"),
+                                             (None, "mẹ", "", "mẹ"), ("x" * 21, "", "", "mình")):
+            api = FakeApi(reply("Chào", persona=chosen))
+            self.assertEqual(self.translate(api, [seg(1)], fallback=fallback)[1], want)
+            self.assertEqual(api.calls[0]["fallback"], sent)
+
+    def test_feat032_tc18_tc30_relation_and_persona_carry_over_batches_and_rewrite(self):
+        many = [seg(i, i * 2.0, i * 2.0 + 2) for i in range(1, 121)]
+        api = FakeApi(audited("couple: em gọi\nanh", True), audited("", True), audited(None, True, text="Tôi đi."), reply("Mình đi."))
+        _res, _persona, audit = self.translate(api, many)
+        self.assertEqual([c["persona"] for c in api.calls], ["auto", "mình", "mình", "mình"])
+        self.assertEqual([c["video_context"] for c in api.calls], [""] + ["couple: em gọi anh"] * 3)
+        self.assertEqual(audit, {"relation": "couple: em gọi anh", "consistent": True})
+
+    def test_feat032_tc27_tc28_audit_flag_merges_all_batches(self):
+        many = [seg(i, i * 2.0, i * 2.0 + 2) for i in range(1, 121)]
+        with self.assertLogs("translate", "WARNING") as logs:
+            audit = self.translate(FakeApi(audited("x", True), audited("x", False), audited("x", True)), many)[2]
+        self.assertIs(audit["consistent"], False)
+        self.assertIn("chưa nhất quán", logs.output[-1])
+        with mock.patch.object(tr.log, "warning") as warning:
+            self.assertEqual(self.translate(FakeApi(reply("Chào")), many)[2], {"relation": "", "consistent": None})
+        warning.assert_not_called()
+
+    def test_feat032_tc29_long_relation_is_cut_and_empty_hints_are_not_sent(self):
+        server = tt.FakeServer()
+        self.addCleanup(server.close)
+        tr._server_caller(server.url, "k", "tiếng Việt", 5, "vlog", "mình")([{"index": 1, "text": "好"}], "em", [], "a" * 400)
+        tr._server_caller(server.url, "k", "tiếng Việt", 5)([{"index": 1, "text": "好"}])
+        full, bare = (r["body"] for r in server.requests)
+        self.assertEqual((full["videoContext"], full["channelFallbackPronoun"], full["style"]), ("a" * 300, "mình", "vlog"))
+        self.assertEqual(set(bare), {"targetLang", "items"})
 
     def test_ac7_second_batch_keeps_persona_and_last_two_lines(self):
         api = FakeApi(reply(lambda it: f"Câu {it['index']}", persona="tôi"))
-        _res, persona = self.translate(api, [seg(i, i * 2.0, i * 2.0 + 2) for i in range(1, 61)])
+        _res, persona, _audit = self.translate(api, [seg(i, i * 2.0, i * 2.0 + 2) for i in range(1, 61)])
         self.assertEqual(persona, "tôi")
         self.assertEqual([(c["persona"], c["context"]) for c in api.calls],
                          [("auto", []), ("tôi", ["Câu 49", "Câu 50"])])
 
-    def test_tc11_blank_or_unknown_persona_becomes_minh(self):
-        for value in ("", None, "trẫm"):
+    def test_tc11_blank_or_invalid_persona_becomes_minh(self):
+        for value in ("", None, "vợ/chồng"):
             self.assertEqual(self.translate(FakeApi(reply("Chào", persona=value)), [seg(1)])[1], "mình")
 
     def test_ac2_wrong_pronoun_is_rewritten_once(self):
         api = FakeApi(reply(lambda it: "Tôi đi" if it["index"] == 1 else "Mình về"), reply("Mình đi"))
-        res, _ = self.translate(api, [seg(1), seg(2)])
+        res, *_ = self.translate(api, [seg(1), seg(2)])
         self.assertEqual(res, {1: "Mình đi", 2: "Mình về"})
         self.assertEqual(len(api.calls), 2)
         self.assertEqual(api.calls[1]["persona"], "mình")
-        self.assertEqual(api.calls[1]["items"], [{"index": 1, "text": "你好", "maxSyllables": 7, "draft": "Tôi đi"}])
+        self.assertEqual(api.calls[1]["items"], [{"index": 1, "text": "你好", "start": 0.0, "end": 2.0, "draft": "Tôi đi"}])
 
     def test_ac3_line_without_verb_is_rewritten(self):
-        api = FakeApi(reply("Nồi chiên không dầu", trimmed=True, verb=""), reply("Mình mua nồi", trimmed=True, verb="mua"))
+        api = FakeApi(reply("Nồi chiên không dầu.", trimmed=True, verb=""), reply("Mình mua nồi", trimmed=True, verb="mua"))
         self.assertEqual(self.translate(api, [seg(1)])[0], {1: "Mình mua nồi"})
 
     def test_tc4_still_wrong_after_rewrite_warns_and_is_used(self):
         api = FakeApi(reply("Tôi đi"), reply("Tôi đi rồi"))
         with self.assertLogs("translate", "WARNING") as logs:
-            res, _ = self.translate(api, [seg(1)])
+            res, *_ = self.translate(api, [seg(1)])
         self.assertEqual((res, len(api.calls)), ({1: "Tôi đi rồi"}, 2))
         self.assertIn("vẫn lệch", logs.output[0])
 
@@ -124,19 +206,20 @@ class TranslateTest(unittest.TestCase):
         server = tt.FakeServer(("items", [{"index": 1, "text": "Tôi đi"}]))
         self.addCleanup(server.close)
         with mock.patch.dict(os.environ, {tr.KEY_ENV: "k", tr.URL_ENV: server.url}):
-            self.assertEqual(tr.translate_auto([seg(1)]), ({1: "Tôi đi"}, ""))
+            self.assertEqual(tr.translate_auto([seg(1)]), ({1: "Tôi đi"}, "", {"relation": "", "consistent": None}))
         self.assertEqual(len(server.requests), 1)
         self.assertEqual(server.requests[0]["body"]["persona"], "auto")
         self.assertNotIn("context", server.requests[0]["body"])
 
 
 class PaceTest(unittest.TestCase):
-    def test_ac5_ac8_tc6_tc16_pace_by_ratio(self):
-        for ratio, cap, want in ((1.0, 1.35, 1), (1.08, 1.35, 1), (1.15, 1.35, 1.08), (1.2, 1.35, 1.08),
-                                 (1.3, 1.35, 1.3), (1.6, 1.35, 1.35), (1.6, 1.3, 1.3)):
-            self.assertEqual(dub.pace(ratio, cap), want, ratio)
+    def test_feat032_tc11_tc14_pace_by_ratio_and_style(self):
+        for style, ratio, cap, want in (("vlog", 1.1, 1.35, 1), ("vlog", 1.15, 1.35, 1), ("vlog", 1.16, 1.35, 1.08),
+                                        ("vlog", 1.6, 1.35, 1.08), ("product", 1.12, 1.35, 1), ("product", 1.2, 1.35, 1.1),
+                                        ("product", 1.6, 1.35, 1.1), ("product", 1.6, 1.05, 1.05)):
+            self.assertEqual(dub.pace(ratio, cap, style), want, (style, ratio))
 
-    def tempos(self, ratios, seconds=2.0, **dc):
+    def tempos(self, ratios, seconds=2.0, style="vlog", **dc):
         """Ghép các câu liền nhau có tỉ lệ cho trước → tốc độ đã đọc từng câu."""
         segs = [seg(i, i * seconds, (i + 1) * seconds) for i in range(len(ratios))]
         used = {i: 1.0 for i in range(len(ratios))}
@@ -150,20 +233,43 @@ class PaceTest(unittest.TestCase):
             return {i: Path(f"{i}.wav") for i in texts}, "vieneu:Mai Anh", 1.0
 
         with mock.patch.object(dub, "synthesize", synth), mock.patch.object(dub, "decode", decode):
-            dub.build_track(segs, {i: "a" for i in used}, len(ratios) * seconds + 5, tempfile.mkdtemp(), {**DC, **dc})
+            self.track, self.late, _ = dub.build_track(segs, {i: "a" for i in used}, len(ratios) * seconds + 5,
+                                                       tempfile.mkdtemp(), {**DC, **dc}, style=style)
         return list(used.values())
 
     def test_ac5_ac8_tc16_track_uses_pace_of_each_line(self):
-        self.assertEqual(self.tempos([1.15]), [1.08])
-        self.assertEqual(self.tempos([1.0, 1.3]), [1.0, 1.3])
-        self.assertEqual(self.tempos([1.6]), [1.35])
-        self.assertEqual(self.tempos([1.6], clarity="very_clear"), [1.3])
+        self.assertEqual(self.tempos([1.15]), [1.0])
+        self.assertEqual(self.tempos([1.0, 1.3]), [1.0, 1.08])
+        self.assertEqual(self.tempos([1.12, 1.2], style="product"), [1.0, 1.1])
+        self.assertEqual(self.tempos([1.6], max_speed=1.05), [1.05])
 
-    def test_tc17_late_voice_reads_faster_than_108_within_cap(self):
-        got = self.tempos([1.15] * 12)
-        self.assertEqual(got[0], 1.08)
-        self.assertGreater(max(got), 1.08)
-        self.assertLessEqual(max(got), 1.35)
+    def test_feat032_tc16_late_lines_keep_style_pace_and_do_not_overlap(self):
+        for style, want in (("vlog", 1.08), ("product", 1.1)):
+            self.assertEqual(self.tempos([1.3] * 6, style=style), [want] * 6)
+            self.assertGreater(self.late, 0)
+            # đọc chồng thì cộng thành 1.0; cho phép lệch 1 mẫu mỗi chỗ nối do làm tròn
+            self.assertLess(np.count_nonzero(self.track > 0.6), 6)
+
+    def test_feat032_tc17_voice_longer_than_video_is_sped_up_as_a_whole(self):
+        decode = mock.Mock(side_effect=lambda _p, f: np.full(int(12 * dub.SR / f), 0.5, dtype=np.float32))
+        with mock.patch.object(dub, "decode", decode):
+            out = dub.fit_length(np.full(12 * dub.SR, 0.5, dtype=np.float32), 10, tempfile.mkdtemp())
+        self.assertAlmostEqual(decode.call_args.args[1], 1.2)
+        self.assertEqual(len(out), 10 * dub.SR)
+        self.assertGreater(out[-10], 0)  # câu cuối còn nguyên
+
+    def spoken(self, texts):
+        """Câu thật sự gửi TTS theo thứ tự."""
+        with mock.patch.object(dub, "load_vieneu"), mock.patch.object(dub, "_vieneu_all") as tts:
+            dub.synthesize(texts, Path(tempfile.mkdtemp()), dub.settings(DC))
+        return [text for text, _path in tts.call_args.args[1]]
+
+    def test_feat032_tc2_tc3_tc4_only_last_line_gets_closing_period(self):
+        self.assertEqual(self.spoken({1: "Hôm nay tan làm về", 2: "thì mình nấu mì!", 3: "Ngon lắm"}),
+                         ["Hôm nay tan làm về", "thì mình nấu mì!", "Ngon lắm."])
+        self.assertEqual(self.spoken({0: "Câu nghe thử"}), ["Câu nghe thử."])
+        self.assertEqual(self.spoken({dub.FOLLOW_INDEX: "Follow nhé"}), ["Follow nhé."])
+        self.assertEqual(self.spoken({1: "Xong chưa?"}), ["Xong chưa?"])
 
     def test_measure_returns_ratio_and_skips_long_titles(self):
         synth = mock.Mock(side_effect=lambda texts, *_a: ({i: Path(f"{i}.wav") for i in texts}, "x", 1.0))
@@ -189,7 +295,7 @@ class FitTest(unittest.TestCase):
         self.job.state["done"] = ["extract", "translate"]
         self.rendered, self.render_error = [], None
 
-    def run_all(self, api, ratio=1.3, **args):
+    def run_all(self, api, ratio=1.4, **args):
         def render(job, *_a):
             if self.render_error:
                 raise self.render_error
@@ -206,21 +312,30 @@ class FitTest(unittest.TestCase):
         api = FakeApi(reply("Mình thích nồi này", trimmed=True, verb="thích"))
         self.run_all(api)
         self.assertEqual(len(api.calls), 1)
-        self.assertEqual(api.calls[0]["items"][0]["maxSyllables"], 8)
+        self.assertEqual(api.calls[0]["items"][0]["maxSyllables"], 10)  # vlog: cả mức 3,8 âm tiết/giây (D-7)
         self.assertEqual(api.calls[0]["items"][0]["draft"], self.DRAFT)
+        self.assertEqual(api.calls[0]["style"], "vlog")
         self.assertEqual(self.rendered, ["Mình thích nồi này"])
         self.dub_step.assert_called_once()
 
-    def test_tc5_ac5_ratio_at_limit_is_not_shortened(self):
-        for ratio in (1.25, 1.15):
+    def test_feat032_tc10_tc11_only_ratio_above_style_limit_is_shortened(self):
+        for style, ratio, want in (("vlog", 1.35, []), ("vlog", 1.36, [10]), ("product", 1.25, []), ("product", 1.26, [9])):
             self.job.state.pop("fit", None)
             self.job.state["done"] = ["extract", "translate"]
-            api = FakeApi(fail)
+            self.job.cfg["translate"]["style"] = style
+            api = FakeApi(reply(self.DRAFT))
             self.run_all(api, ratio)
-            self.assertEqual(api.calls, [])
+            self.assertEqual([c["items"][0]["maxSyllables"] for c in api.calls], want, (style, ratio))
+
+    def test_feat032_tc21_tc32_short_dialogue_with_role_pronoun_is_accepted_and_relation_is_sent(self):
+        self.job.state["detected_relation"] = "couple: vợ xưng em gọi anh"
+        api = FakeApi(reply("Tôi thích nồi này.", dialogue=True))
+        self.run_all(api)
+        self.assertEqual(self.rendered, ["Tôi thích nồi này."])
+        self.assertEqual(api.calls[0]["video_context"], "couple: vợ xưng em gọi anh")
 
     def test_tc7_tc12_error_longer_wrong_pronoun_or_lost_verb_keeps_old_line(self):
-        for bad in (fail, reply(self.DRAFT + " nhé"), reply("Tôi thích nồi"), reply("Nồi này", trimmed=True, verb="")):
+        for bad in (fail, reply(self.DRAFT + " nhé"), reply("Tôi thích nồi"), reply("Nồi này.", trimmed=True, verb="")):
             self.job.state.pop("fit", None)
             self.job.state["done"] = ["extract", "translate"]
             self.run_all(FakeApi(bad))
@@ -259,11 +374,13 @@ class FitTest(unittest.TestCase):
     def test_new_translation_saves_persona_and_clears_fit(self):
         self.path.unlink()
         self.job.state["fit"] = True
-        self.job.cfg["translate"].update(batch_size=50, retries=1)
-        with mock.patch.object(tr, "_server_caller", FakeApi(reply("Tớ đi", persona="tớ"))):
+        self.job.cfg["translate"].update(batch_size=50, retries=1, fallback_pronoun="tớ")
+        api = FakeApi(lambda items, p: {**audited("mẹ con", False, text="Tớ đi")(items, p), "persona": ""})
+        with mock.patch.object(tr, "_server_caller", api):
             main.step_translate(self.job)
         state = main.json.loads(self.job.state_path.read_text(encoding="utf-8"))
-        self.assertEqual(state["persona"], "tớ")
+        self.assertEqual(api.calls[0]["fallback"], "tớ")
+        self.assertEqual((state["persona"], state["detected_relation"], state["pronoun_consistent"]), ("tớ", "mẹ con", False))
         self.assertNotIn("fit", state)
 
 

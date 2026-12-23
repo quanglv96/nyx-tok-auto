@@ -26,6 +26,7 @@ translate:                # dịch qua API ai-integration-service (Gemini) trong
   target_lang: tiếng Việt
   server_url: ""          # vd http://<IP WireGuard server>:2060; biến môi trường NTT_TRANSLATE_URL ghi đè
   timeout: 600            # giây chờ 1 batch; khoá đặt ở biến môi trường NTT_TRANSLATE_KEY (subswap/.env)
+  fallback_pronoun: mình  # xưng hô lời kể khi video không đủ manh mối (1–2 tiếng, chỉ gồm chữ); "" = để AI tự chọn
 
 render:
   cover: true             # ô che sub cũ, hiện/tắt cùng lúc với từng câu sub

@@ -220,18 +220,22 @@ def step_translate(job, mode=None):
         out.write_text("", encoding="utf-8")
     elif not out.exists():
         with tqdm(total=len(segs), desc="Dịch", unit="dòng") as bar:
-            res, persona = tr.translate_auto(segs, tc["target_lang"], tc["batch_size"], tc["retries"], bar,
-                                             tc.get("server_url"), tc.get("timeout", tr.DEFAULT_TIMEOUT),
-                                             style=tc.get("style") or tr.DEFAULT_STYLE)
+            res, persona, audit = tr.translate_auto(segs, tc["target_lang"], tc["batch_size"], tc["retries"], bar,
+                                                    tc.get("server_url"), tc.get("timeout", tr.DEFAULT_TIMEOUT),
+                                                    style=tc.get("style") or tr.DEFAULT_STYLE,
+                                                    fallback=tc.get("fallback_pronoun"))
         tr.write_pipe_file(res, out)
         job.state["persona"] = persona
+        job.state["detected_relation"] = audit["relation"]
+        job.state["pronoun_consistent"] = audit["consistent"]
         job.state.pop("fit", None)  # bản dịch mới → được đọc thử và rút gọn lại một lần
     tr.validate(tr.parse_pipe_file(out), segs)
     job.mark("translate")
     log.info("[%s] bản dịch hợp lệ (%d dòng)", job.video.name, len(segs))
 
 
-MAX_RATIO = 1.25  # giọng dài quá mức này so với thời lượng câu → rút gọn thêm một lần (BR-6)
+# giọng dài quá mức này so với thời lượng câu → rút gọn thêm một lần (FEAT-032 BR-9, BR-10)
+MAX_RATIO = {"vlog": 1.35, "product": 1.25}
 
 
 def step_fit(job):
@@ -246,14 +250,18 @@ def step_fit(job):
             ratios = dubmod.measure(segs, trans, job.dir, job.cfg["dub"], bar)
         lines = []
         for s in segs:
-            if ratios.get(s["index"], 0) > MAX_RATIO:
-                line = tr.source_line(s, style)
-                lines.append({**line, "maxSyllables": max(line["maxSyllables"] * 4 // 5, 1), "draft": trans[s["index"]]})
+            if ratios.get(s["index"], 0) > MAX_RATIO[style]:
+                target = tr.max_syllables(s["end"] - s["start"], style)
+                if style == "product":  # vlog chỉ rút gọn nhẹ: dùng cả mức (D-7)
+                    target = max(target * 4 // 5, 1)
+                lines.append({**tr.source_line(s, style), "maxSyllables": target, "draft": trans[s["index"]]})
         if lines:
-            new = tr.rewrite(lines, persona, tc["target_lang"], tc.get("server_url"), tc.get("timeout", tr.DEFAULT_TIMEOUT))
+            new = tr.rewrite(lines, persona, tc["target_lang"], tc.get("server_url"), tc.get("timeout", tr.DEFAULT_TIMEOUT),
+                             style=style, video_context=job.state.get("detected_relation"))
             for i, item in new.items():
                 longer = len(item["text"].split()) > len(trans[i].split())
-                if not longer and not tr.wrong_pronoun(item["text"], persona) and not tr.lost_verb(item):
+                off_persona = not item.get("dialogue") and tr.wrong_pronoun(item["text"], persona)
+                if not longer and not off_persona and not tr.lost_verb(item):
                     trans[i] = item["text"]
             tr.write_pipe_file(trans, path)
         log.info("[%s] đọc thử xong, %d câu quá dài đã gửi rút gọn", job.video.name, len(lines))
@@ -290,7 +298,8 @@ def step_dub(job):
     src = original_audio(job, out)
     meta = vid.probe(src) if src.suffix == ".mp4" else dict(vid.probe(out), audio=True)
     with tqdm(total=0, desc="Lồng tiếng", unit="câu") as bar:
-        track, overflow, used = dubmod.build_track(segs, trans, meta["duration"], job.dir, dc, bar)
+        track, overflow, used = dubmod.build_track(segs, trans, meta["duration"], job.dir, dc, bar,
+                                                   style=job.cfg["translate"].get("style") or tr.DEFAULT_STYLE)
     wav = job.dir / "dub.wav"
     dubmod.write_wav(track, wav)
     st = dubmod.settings(dc)
@@ -298,8 +307,8 @@ def step_dub(job):
     tmp.replace(out)
     job.mark("dub", dub_sig=dubmod.signature(dc))
     if overflow:
-        log.info("[%s] %d câu bắt đầu trễ hơn sub >%ss (câu dịch dài, đã tăng tốc tới trần ×%s) — muốn khớp hơn: tăng tốc độ hoặc chọn độ rõ thấp hơn",
-                 job.video.name, overflow, dubmod.LATE, st["max_speed"])
+        log.info("[%s] %d câu bắt đầu trễ hơn sub >%ss (câu trước đọc dài, giữ tốc độ tự nhiên) — muốn khớp hơn: tăng tốc độ đọc",
+                 job.video.name, overflow, dubmod.LATE)
     log.info("[%s] lồng tiếng xong (%s, %s) → %s", job.video.name, used, dc.get("clarity"), out)
 
 
