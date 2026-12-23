@@ -1,58 +1,85 @@
 # Quy Tắc Xác Minh Video & Lọc Nội Dung (Video Verification Rules)
 
-Tài liệu này định nghĩa bộ quy tắc lọc đầu vào (Pre-processing & Content Filtering) cho pipeline crawl video Douyin, giúp loại bỏ các video không đạt chuẩn chất lượng và hạn chế tối đa lỗi **che nhầm chữ trên bao bì sản phẩm** hoặc **tốc độ thoại quá nhanh**.
+Tài liệu này định nghĩa bộ quy tắc lọc đầu vào (Pre-processing & Content Filtering) cho pipeline crawl video Douyin, giúp phân luồng theo loại nội dung (`vlog_story` và `product_review`), loại bỏ video không đạt chuẩn và hạn chế tối đa lỗi **che nhầm chữ trên bao bì sản phẩm** hoặc **lồng tiếng/sub vượt nhịp**.
 
 ---
 
-## 1. Quy tắc chống che nhầm chữ trên sản phẩm (Smart Masking / ROI Filter)
+## 0. Phân Loại Đầu Vào (`content_type`)
 
-Thay vì cứ phát hiện chữ tiếng Trung (OCR) là vẽ box che hết, hệ thống cần phân biệt rõ đâu là **phụ đề (subtitle)** và đâu là **chữ in trên vật thể/bao bì**.
+Trước khi chấm điểm và chạy OCR/ASR, mỗi video cần được gắn nhãn `content_type` (từ từ khóa tìm kiếm, metadata hoặc bước phân loại ban đầu):
+
+* **`vlog_story`**: Vlog đời sống, sau giờ làm, sống chậm/chill, trải nghiệm người trưởng thành.
+* **`product_review`**: Review đồ gia dụng, giải quyết bài toán thực tế, giới thiệu công dụng sản phẩm.
+
+---
+
+## 1. Quy Tắc Chống Che Nhầm Chữ Trên Sản Phẩm (Smart Masking / ROI Filter)
+
+Thay vì vẽ mask che toàn bộ kết quả OCR tiếng Trung, hệ thống phải phân biệt giữa **phụ đề (subtitle)** và **chữ in trên vật thể/bao bì**.
 
 * **Giới hạn vùng quét (ROI - Region of Interest):**
-  * Chỉ cho phép tạo mask che sub ở dải cố định: **65% – 92%** tính từ đỉnh khung hình xuống (đối với video dọc `9:16`).
-  * Vùng giữa màn hình (**20% – 65%**) nơi sản phẩm thường xuất hiện: **tuyệt đối không che tự động**.
-* **Độ ổn định theo tọa độ (Position Stability):**
-  * Phụ đề gốc luôn có tọa độ `y` (trục dọc) gần như cố định và căn giữa (`x` đối xứng qua tâm khung hình).
-  * Chữ trên bao bì sản phẩm thường di chuyển, xoay nghiêng hoặc thay đổi kích thước theo chuyển động camera/tay cầm.
-  * **Quy tắc:** Nếu bounding box có góc nghiêng (`angle`) `> 5°` hoặc tọa độ `y` thay đổi liên tục giữa các frame liên tiếp -> **Bỏ qua (không che)**.
-* **Tỷ lệ khung hình & Kích thước chữ:**
-  * Sub gốc thường nằm trên 1–2 dòng ngang, chiều cao chữ đồng đều, độ tương phản cao (thường có viền đen/trắng).
-  * **Quy tắc:** Bỏ qua các box có chiều cao ký tự `< 2.5%` chiều cao video (thường là tem nhãn nhỏ, chữ in rải rác).
+  * Chỉ cho phép tạo mask che sub cố định trong dải **65% – 92%** tính từ đỉnh khung hình xuống (video dọc `9:16`).
+  * Vùng giữa màn hình (**20% – 65%**) nơi sản phẩm/chủ thể thường xuất hiện: **tuyệt đối không tự động che**.
+* **Độ ổn định theo tọa độ & góc nghiêng:**
+  * Phụ đề gốc thường nằm ngang, căn giữa và giữ độ cao tương đối ổn định.
+  * Chữ trên bao bì sản phẩm thường xoay nghiêng hoặc dịch chuyển theo tay cầm/camera.
+  * **Quy tắc bỏ qua mask (không che box đó):**
+    * Góc nghiêng (`angle`) `> 5°`.
+    * Độ lệch trục dọc `Δy > 3%` chiều cao video qua `≥ 3` frame liên tiếp.
+    * Chiều cao ký tự `< 2.5%` chiều cao video (tem nhãn nhỏ, chữ rời rạc).
+* **Ngưỡng phân luồng nhiễu chữ vùng giữa (`20% – 65%`):**
+  * Nếu `> 40%` số frame mẫu có text box lớn nằm ở vùng `20% – 65%` -> gắn cờ **`FLAG` (Review tay)**.
+  * Nếu có text hiệu ứng/meme dày đặc che phủ toàn khung hình liên tục -> **`SKIP`**.
 
 ---
 
-## 2. Quy tắc kiểm soát tốc độ thoại gốc (Pacing Filter)
+## 2. Quy Tắc Kiểm Soát Nhịp Thoại & Chuyển Cảnh (Pacing Filter)
 
-Lồng tiếng AI tiếng Việt thường dài hơn tiếng Trung khoảng **20% – 35%** về mặt âm tiết. Lọc tốc độ gốc ngay từ đầu giúp tránh tình trạng lồng tiếng bị tua nhanh.
+Tiếng Việt thường dài hơn tiếng Trung khoảng **20% – 35%** về âm tiết. Cần kiểm tra nhịp ngay từ đầu vào để đồng bộ với bước dịch thuật và TTS.
 
-* **Giới hạn mật độ chữ gốc (CPS - Characters Per Second):**
-  * Vlog đời sống / chữa lành / sau giờ làm: tối đa **`≤ 4 – 5` ký tự tiếng Trung / giây**.
-  * Video review đồ gia dụng nhanh: tối đa **`≤ 6 – 7` ký tự tiếng Trung / giây**.
-  * Vượt ngưỡng này -> **Loại bỏ** hoặc đánh dấu cần rút gọn mạnh ở bước dịch.
+* **Mật độ chữ gốc (CPS - Characters Per Second):**
+  * `vlog_story`: tối đa **`≤ 4 – 5` ký tự tiếng Trung / giây**.
+  * `product_review`: tối đa **`≤ 6 – 7` ký tự tiếng Trung / giây**.
 * **Tỷ lệ khoảng lặng (Silence Ratio):**
-  * Video gu "người trưởng thành / thư giãn" nên có ít nhất **20% – 30% tổng thời lượng là khoảng lặng** (nhạc nền/ASMR).
-  * Nếu audio gốc dày đặc thoại liên tục từ đầu đến cuối -> **Loại**.
+  * `vlog_story`: ưu tiên **`≥ 20% – 30%`** tổng thời lượng là khoảng lặng (nhạc nền/ASMR).
+  * `product_review`: **không áp dụng cứng** ngưỡng khoảng lặng tối thiểu để tránh loại nhầm video review ngắn gọn, súc tích.
+* **Tốc độ chuyển cảnh (Scene Change):**
+  * Dùng `ffmpeg` kiểm tra scene change (ví dụ `select='gt(scene,0.35)'`). Nếu trong 10 giây đổi cảnh `> 6 – 7` lần -> cảnh báo nhịp quá nhanh (dễ `FLAG` hoặc `SKIP` tùy tổng điểm).
+* **Đồng bộ với bước dịch & TTS:**
+  * Không ép rút gọn cứng cho `vlog_story` chỉ vì lệch slot nhẹ; ưu tiên xử lý ở tầng nhịp/dựng (`SLOW_VIDEO` nhẹ trên cảnh tĩnh hoặc cắt khoảng lặng thừa) theo `translation_tts_logic.md`.
 
 ---
 
-## 3. Bảng tiêu chí chấm điểm video đầu vào (Crawler Scoring)
+## 3. Lọc Metadata Cứng (Hard Gate)
 
-Chấm điểm từng video ngay lúc crawl (khuyến nghị đạt từ **7/10 điểm** trở lên mới đưa vào hàng đợi render):
+Fail bất kỳ tiêu chí nào dưới đây -> **`SKIP` ngay**, không chấm điểm tiếp:
 
-| Tiêu chí | Ngưỡng đạt (Pass) | Lý do / Hành động |
-| :--- | :--- | :--- |
-| **Thời lượng video** | `15s – 90s` | Dưới 15s quá ngắn để gắn mạch cảm xúc; trên 90s tốn tài nguyên render và giảm tỷ lệ xem hết. |
-| **Tỷ lệ khung hình** | `9:16` (Dọc) | Loại video ngang/vuông để không phải crop mất chủ thể. |
-| **Độ phân giải** | `≥ 720x1280` | Video mờ làm OCR nhận diện sai chữ trên sản phẩm nhiều hơn. |
-| **Số lượng vùng chữ** | Tối đa `2` dòng sub / frame | Nếu frame có quá nhiều chữ bay khắp màn hình (effect, meme, nhãn dán) -> **Loại**. |
-| **Tỷ lệ chuyển cảnh** | Ít chuyển cảnh giật cục | Dùng `ffmpeg` check scene change: nếu 10s đổi cảnh `> 6–7` lần -> Khó lồng tiếng mượt. |
+* **Thời lượng:** ngoài khoảng `15s – 90s`.
+* **Tỷ lệ khung hình:** không phải dọc `9:16`.
+* **Độ phân giải:** `< 720x1280`.
 
 ---
 
-## 4. Luồng kiểm tra tự động (Pre-check Pipeline)
+## 4. Bảng Trọng Số Chấm Điểm (Thang 10)
 
-1. **Crawl Metadata Filter:** Lọc thời lượng, tỷ lệ `9:16`, độ phân giải, tương tác.
-2. **Sample OCR/ASR Scan:** Lấy mẫu mỗi `0.5s/frame`:
-   * Tính mật độ chữ/giây -> Vượt ngưỡng -> **Skip**.
-   * Kiểm tra số lượng text box nằm trong vùng sản phẩm (`20% – 65%`) -> Nếu quá dày -> **Gắn cờ Review tay / Skip**.
-3. **Pass Queue:** Chỉ đẩy các video đạt chuẩn sang bước **Dịch thuật & Rút gọn**.
+| Tiêu chí | Trọng số tối đa | Điều kiện đạt tối đa |
+| :--- | :---: | :--- |
+| **Metadata & độ nét** | `2.0` | Đạt hard gate, hình ảnh rõ nét, ít nhiễu nén |
+| **ROI & độ sạch chữ** | `3.0` | Tối đa `2` dòng sub/frame, ít text bay/meme, vùng `20% – 65%` sạch |
+| **Tốc độ thoại (CPS & Silence)** | `3.0` | Đúng ngưỡng CPS theo `content_type` (và đạt silence ratio nếu là `vlog_story`) |
+| **Nhịp chuyển cảnh** | `2.0` | Ít chuyển cảnh giật cục (`≤ 6–7` lần / 10s) |
+
+### Quy tắc quyết định cuối cùng
+
+* **`PASS` (Tổng điểm `≥ 7.0` và không vi phạm hard gate):** Đưa thẳng vào hàng đợi dịch thuật & auto-masking vùng ROI.
+* **`FLAG` (Tổng điểm `5.0 – 6.9` hoặc dính ngưỡng nhiễu vùng giữa `20% – 65%`):** Chờ kiểm tra thủ công trước khi render.
+* **`SKIP` (Tổng điểm `< 5.0` hoặc fail hard gate):** Loại bỏ.
+
+---
+
+## 5. Luồng Kiểm Tra Tự Động (Pre-check Pipeline)
+
+1. **Hard Gate Metadata:** Lọc thời lượng, `9:16`, độ phân giải.
+2. **Sample OCR/ASR & Scene Scan:** Lấy mẫu mỗi `0.5s/frame` + chạy `ffmpeg` scene detect.
+3. **ROI Stability Tagging:** Đánh dấu các box hợp lệ để mask (`65% – 92%`, ổn định `Δy`, `angle <= 5°`).
+4. **Score & Route:** Tính điểm theo `content_type` -> xuất trạng thái `PASS` / `FLAG` / `SKIP`.
