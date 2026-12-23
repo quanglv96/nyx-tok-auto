@@ -6,6 +6,7 @@
   python main.py dub video.mp4            # lồng tiếng Việt (VieNeu-TTS, dự phòng edge-tts) vào output.mp4
   python main.py say "câu thử" --out a.wav  # nghe thử giọng đọc theo mục dub (ghi đè bằng --dub-json '{...}')
   python main.py run video.mp4 [--captions c.json] [--no-dub] [--style vlog|product]  # tất cả các bước, resume chỗ đã xong (không có sub: thoát mã 3)
+  python main.py run video.mp4 --precheck # chấm điểm trước khi dịch, chỉ che dải phụ đề (FLAG: thoát mã 4, SKIP: mã 5)
   python main.py cover video.mp4          # chỉ che sub cũ, không chèn sub mới → nosub.mp4 (không có sub: thoát mã 3)
   python main.py watch D:\\crawl\\downloads
   python main.py debug video.mp4 [-n 6]   # ảnh preview ROI + bbox
@@ -13,6 +14,7 @@
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -23,6 +25,7 @@ import yaml
 from tqdm import tqdm
 
 import ocr as ocrmod
+import precheck as pre
 import render as rendermod
 import translate as tr
 import video as vid
@@ -32,6 +35,8 @@ log = logging.getLogger("subswap")
 
 
 NO_SUB = 3  # mã thoát của `cover` khi video không có sub
+PRECHECK_EXIT = {"FLAG": 4, "SKIP": 5}  # mã thoát của `run --precheck` khi video không đạt
+PRECHECK_TEXT = {"PASS": "đạt", "FLAG": "cần người xem lại", "SKIP": "loại"}
 
 
 class Waiting(Exception):
@@ -94,7 +99,8 @@ class Job:
 
 # ---------- Bước 0–3 ----------
 
-def step_extract(job, roi_arg=None, fps=None):
+def step_extract(job, roi_arg=None, fps=None, smart_mask=False):
+    """smart_mask: chỉ tìm phụ đề ở dải phía dưới và lọc ô chữ (FEAT-033 BR-3, BR-4), bỏ qua roi_arg."""
     ec, oc = job.cfg["extract"], job.cfg["ocr"]
     meta = vid.probe(job.video)
     log.info("[%s] %dx%d, %.1fs, softsub=%s", job.video.name, meta["width"], meta["height"], meta["duration"], meta["softsub"])
@@ -104,10 +110,13 @@ def step_extract(job, roi_arg=None, fps=None):
         roi = None
     else:
         fps = fps or ec["fps"]
-        roi = resolve_roi(job, meta, roi_arg if roi_arg is not None else ec["roi"])
+        if smart_mask:
+            roi = [mask_roi(meta, job.cfg["precheck"])]
+        else:
+            roi = resolve_roi(job, meta, roi_arg if roi_arg is not None else ec["roi"])
         segs = []
         for i, r in enumerate(roi):  # mỗi dải (tiêu đề, sub thoại...) là 1 track sub riêng, chạy song song theo thời gian
-            segs += ocr_video(job, meta, r, fps, ec, oc, f"_{i}" if len(roi) > 1 else "")
+            segs += ocr_video(job, meta, r, fps, ec, oc, f"_{i}" if len(roi) > 1 else "", smart_mask)
         segs.sort(key=lambda s: (s["start"], s["bbox"][1] if s["bbox"] else 0))
         for i, s in enumerate(segs, 1):
             s["index"] = i
@@ -121,6 +130,14 @@ def step_extract(job, roi_arg=None, fps=None):
     tr.write_to_translate(segs, job.dir / "to_translate.txt")
     job.mark("extract", meta=meta, roi=roi)
     log.info("[%s] %d đoạn sub → %s", job.video.name, len(segs), job.dir / "to_translate.txt")
+
+
+def mask_roi(meta, pc):
+    """→ ROI [x,y,w,h] số chẵn: dải phụ đề nới thêm roi_pad mỗi phía."""
+    W, H = meta["width"], meta["height"]
+    y = int((pc["mask_top"] - pc["roi_pad"]) * H) // 2 * 2
+    h = int((pc["mask_bottom"] + pc["roi_pad"]) * H) - y
+    return [0, y, W - W % 2, h - h % 2]
 
 
 _OCR = None
@@ -183,28 +200,89 @@ def auto_roi(job, meta):
     return roi
 
 
-def ocr_video(job, meta, roi, fps, ec, oc, tag=""):
+def ocr_video(job, meta, roi, fps, ec, oc, tag="", smart_mask=False):
     import cv2
     import numpy as np
     with tqdm(total=round(meta["duration"], 1), desc="Cắt frame", unit="s") as bar:
         files = vid.extract_frames(job.video, job.dir / f"frames{tag}", fps, roi, meta["duration"], bar)
     ocr = get_ocr(job.cfg)
-    frames, prev_small, prev_lines, skipped = [], None, [], 0
-    for i, f in enumerate(tqdm(files, desc="OCR", unit="frame")):
+    read = ocr.read_angled if smart_mask else ocr.read
+    frame_lines, prev_small, prev_lines, skipped = [], None, [], 0
+    for f in tqdm(files, desc="OCR", unit="frame"):
         img = cv2.imread(str(f))
         small = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (160, max(int(160 * img.shape[0] / img.shape[1]), 8))).astype(np.int16)
         if prev_small is not None and np.abs(small - prev_small).mean() < ec["dedup_diff"]:
             lines = prev_lines
             skipped += 1
         else:
-            lines = ocrmod.keep_han(ocr.read(ocrmod.preprocess(img, ec["preprocess"])), oc["min_confidence"])
+            lines = ocrmod.keep_han(read(ocrmod.preprocess(img, ec["preprocess"])), oc["min_confidence"])
             # tọa độ crop → tọa độ khung gốc
-            lines = [(t, c, [b[0] + roi[0], b[1] + roi[1], b[2], b[3]]) for t, c, b in lines]
+            lines = [(t, c, [b[0] + roi[0], b[1] + roi[1], b[2], b[3]], *angle) for t, c, b, *angle in lines]
         prev_small, prev_lines = small, lines
-        frames.append(ocrmod.frame_entry(i / fps, lines))
+        frame_lines.append(lines)
+    if smart_mask:
+        pc, H = job.cfg["precheck"], meta["height"]
+        # xét trôi dọc trước: ô bị lọc khỏi dải ở vài frame sẽ làm đứt chuỗi theo dõi
+        frame_lines = [pre.in_mask_band(f, H, pc) for f in pre.drop_drifting(frame_lines, H, pc, oc["similarity"])]
+    frames = [ocrmod.frame_entry(i / fps, lines) for i, lines in enumerate(frame_lines)]
     log.info("OCR %d frame vùng %s, bỏ qua %d frame trùng", len(files), roi, skipped)
     (job.dir / f"ocr_frames{tag}.json").write_text(json.dumps(frames, ensure_ascii=False), encoding="utf-8")
     return ocrmod.build_segments(frames, fps, oc["similarity"], oc["max_gap_frames"], oc["min_duration"], oc["min_height_ratio"])
+
+
+# ---------- Chấm điểm video (FEAT-033) ----------
+
+def sample_text(job, meta):
+    """→ [[ô chữ Hán] mỗi frame mẫu toàn khung], toạ độ khung gốc."""
+    import cv2
+    ocr = get_ocr(job.cfg)
+    W, H = meta["width"], meta["height"]
+    size = sample_size(W, H)
+    sx, sy = (W / size[0], H / size[1]) if size else (1, 1)
+    n = math.ceil(meta["duration"] / job.cfg["precheck"]["sample_seconds"])
+    files = vid.sample_full_frames(job.video, job.dir / "precheck_samples", n, meta["duration"], size)
+    return [[[b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy]
+             for _, _, b in ocrmod.keep_han(ocr.read(cv2.imread(str(f))), job.cfg["ocr"]["min_confidence"])]
+            for f in tqdm(files, desc="Kiểm chữ", unit="frame")]
+
+
+def step_precheck(job, fps=None):
+    """Kiểm video, trích phụ đề, chấm điểm → "PASS" | "FLAG" | "SKIP"; lưu state.json mục precheck."""
+    pc = job.cfg["precheck"]
+    meta = vid.probe(job.video)
+    reasons = pre.hard_gate(meta, pc)
+    if reasons:
+        return save_precheck(job, "SKIP", reasons)
+    W, H = meta["width"], meta["height"]
+    boxes = sample_text(job, meta)
+    dense = pre.dense_text_share(boxes, W, H, pc)
+    if dense >= pc["dense_frames"] - pre.EPS:
+        return save_precheck(job, "SKIP", [f"chữ phủ dày đặc ở {dense:.0%} frame"])
+
+    step_extract(job, fps=fps, smart_mask=True)
+    mid = pre.mid_text_share(boxes, H, pc)
+    cps, silence = pre.speech_stats(job.segments(), meta["duration"])
+    scenes = vid.scene_times(job.video, pc["scene_threshold"])
+    log.info("[%s] chữ ở giữa khung %.0f%% frame, %.1f chữ/giây, khoảng lặng %.0f%%, nhiều nhất %d cảnh/%d giây",
+             job.video.name, mid * 100, cps, silence * 100, pre.scene_peak(scenes, pc), pc["scene_window"])
+    scores = {
+        "metadata": 2.0,  # đã qua hard_gate (BR-7)
+        "chữ": pre.score_text(boxes, H, mid, pc),
+        "thoại": pre.score_speech(cps, silence, job.cfg["translate"].get("style") or tr.DEFAULT_STYLE, pc),
+        "cảnh": pre.score_scenes(scenes, pc),
+    }
+    result, total, reasons = pre.decide(scores, mid, pc)
+    return save_precheck(job, result, reasons, total, scores)
+
+
+def save_precheck(job, result, reasons, score=None, scores=None):
+    job.state["precheck"] = {"result": result, "score": score, "scores": scores, "reasons": reasons}
+    job.save()
+    detail = f", {score:.1f}/10 điểm ({', '.join(f'{k} {v:.1f}' for k, v in scores.items())})" if scores else ""
+    log.info("[%s] Kiểm video: %s – %s%s", job.video.name, result, PRECHECK_TEXT[result], detail)
+    for i, reason in enumerate(reasons, 1):  # mỗi lý do một dòng cho dễ đọc
+        log.info("[%s] Lý do %d/%d: %s", job.video.name, i, len(reasons), reason)
+    return result
 
 
 # ---------- Bước 4 ----------
@@ -345,8 +423,16 @@ def run_cmd(job, args):
     if getattr(args, "captions", None):
         job.state["captions"] = str(Path(args.captions).resolve())
         job.save()
+    precheck = getattr(args, "precheck", False)
+    if precheck and (job.state.get("precheck") or {}).get("result") != "PASS":
+        # dữ liệu từ bản chưa chấm điểm: phụ đề sẽ trích lại nên bản dịch cũ lệch số câu
+        job.reset_from("extract")
+        (job.dir / "translated.txt").unlink(missing_ok=True)
+        result = step_precheck(job, args.fps)
+        if result != "PASS":
+            return PRECHECK_EXIT[result]
     if not job.done("extract"):
-        step_extract(job, args.roi, args.fps)
+        step_extract(job, args.roi, args.fps, smart_mask=precheck)
     if not job.segments():
         log.info("[%s] video không có sub → bỏ qua", job.video.name)
         return NO_SUB
@@ -483,6 +569,7 @@ def main(argv=None):
         if name == "run":
             p.add_argument("--no-dub", action="store_true", help="không lồng tiếng (bỏ qua dub.enabled)")
             p.add_argument("--style", choices=list(tr.PACE), default=tr.DEFAULT_STYLE, help="loại video → nhịp đọc khi dịch")
+            p.add_argument("--precheck", action="store_true", help="chấm điểm video trước khi dịch, chỉ che dải phụ đề (FEAT-033)")
         if name == "debug":
             p.add_argument("-n", type=int, default=6)
     p = sub.add_parser("watch")

@@ -439,7 +439,7 @@ const TESTS = {
         && testDouyinChannel('douyin-test-flow', $('tDyKind').value),
     'douyin-new': () => testDouyinChannel('douyin-test-new', $('tDyChannel').value),
     'douyin-backfill': () => testDouyinChannel('douyin-test-backfill', $('tDyChannel').value),
-    'douyin-dub': () => testDouyinChannel('douyin-test-dub', $('tDouyinQuality').value),
+    'douyin-dub': () => testDouyinChannel('douyin-test-dub', $('tDouyinQuality').value, $('tDyVideo').value),
     'tiktok-follow': async () => {
         if (!confirm('Follow THẬT người dùng TikTok bằng tài khoản tab này?')) return;
         $('tDyResult').textContent = '';
@@ -451,12 +451,12 @@ const TESTS = {
 
 // FEAT-024 T-12: nút test Douyin (theo kênh, 1 luồng) → mã, mô tả, giờ đăng (giờ VN) hoặc file lồng tiếng
 // Lỗi phiên (SESSION_EXPIRED) → banner + nút đăng nhập lại (TC-15)
-async function testDouyinChannel(channel, arg) {
+async function testDouyinChannel(channel, ...args) {
     $('tDyResult').textContent = '';
     $('douyinWarn').hidden = true;
     let r;
     try {
-        r = await ipcRenderer.invoke(channel, arg);
+        r = await ipcRenderer.invoke(channel, ...args);
     } catch (err) {
         const msg = err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
         $('douyinWarn').hidden = !msg.startsWith('SESSION_EXPIRED ');

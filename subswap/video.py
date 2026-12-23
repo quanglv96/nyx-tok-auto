@@ -123,6 +123,13 @@ def sample_full_frames(video, out_dir, n, duration, size=None):
     return sorted(out_dir.glob("*.jpg"))
 
 
+def scene_times(video, threshold):
+    """→ [giây có chuyển cảnh] theo điểm scene của ffmpeg."""
+    out = run([FFMPEG, "-v", "error", "-i", video, "-an",
+               "-vf", f"select='gt(scene,{threshold})',metadata=print:file=-", "-f", "null", "-"])
+    return [float(t) for t in re.findall(r"pts_time:([\d.]+)", out)]
+
+
 def detect_roi(frame_boxes, width, height, pad_ratio=0.02, min_share=0.3):
     """frame_boxes: [[bbox chữ Hán] mỗi frame mẫu]. → list ROI (dải ngang full chiều rộng), mỗi dải là nơi chữ
     xuất hiện ở ≥ min_share số frame mẫu (vd. tiêu đề cố định phía trên + sub thoại phía dưới)."""

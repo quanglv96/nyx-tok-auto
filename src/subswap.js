@@ -1,8 +1,10 @@
 // Che sub tiếng Trung in cứng bằng subswap/ (PaddleOCR → ô che kính mờ theo thời gian từng câu)
+import fs from 'fs';
 import path from 'path';
 import {spawn} from 'child_process';
 
 const NO_SUB = 3; // mã thoát của `main.py cover` khi video không có sub
+const REJECTED = [4, 5]; // `run --precheck`: video bị FLAG, SKIP (FEAT-033)
 
 let envPromise = null;
 // import lười: ensureEnv.js cần electron → pipeline.js vẫn test được bằng node thuần
@@ -22,11 +24,17 @@ export async function coverSub(ffmpeg, input, workDir, opts = {}) {
 // dub: cấu hình giọng lồng tiếng (dubSettings) → ghi đè mục dub của subswap/config.yaml
 // translate: cấu hình app → URL/khoá server dịch qua biến môi trường (không qua dòng lệnh để khoá không lộ)
 // style: 'vlog' | 'product' → nhịp đọc khi dịch; trống → subswap dùng vlog
-export async function vietSub(ffmpeg, input, workDir, {captions, dub, translate, style, ...opts} = {}) {
+// precheck: chấm điểm video trước khi dịch; không đạt → {output: null, verdict: {result: 'FLAG' | 'SKIP', score, reasons}, cmd}
+export async function vietSub(ffmpeg, input, workDir, {captions, dub, translate, style, precheck, ...opts} = {}) {
     const args = ['--work-dir', workDir, ...dubArgs(dub), 'run', input, '--mode', 'auto',
-        ...(captions ? ['--captions', captions] : []), ...(style ? ['--style', style] : [])];
+        ...(captions ? ['--captions', captions] : []), ...(style ? ['--style', style] : []),
+        ...(precheck ? ['--precheck'] : [])];
     const {code, cmd} = await runSubswap(ffmpeg, args, {...opts, env: translateEnv(translate), resident: true});
-    return {output: code === NO_SUB ? null : path.join(workDir, path.parse(input).name, 'output.mp4'), cmd};
+    const dir = path.join(workDir, path.parse(input).name);
+    if (REJECTED.includes(code)) {
+        return {output: null, verdict: JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).precheck, cmd};
+    }
+    return {output: code === NO_SUB ? null : path.join(dir, 'output.mp4'), cmd};
 }
 
 // Nghe thử 1 câu với cấu hình giọng → out (.wav)
@@ -131,7 +139,7 @@ async function runSubswap(ffmpeg, subArgs, {onChild, onProgress, onLog, startMsg
         : 'Đọc video + khởi tạo OCR (~10–30s, lần đầu tải thêm model ~100 MB)…'));
     const code = await new Promise((resolve, reject) => {
         let tail = '';
-        const finish = code => code === 0 || code === NO_SUB ? resolve(code) : reject(new Error(failMsg(code, tail)));
+        const finish = code => [0, NO_SUB, ...REJECTED].includes(code) ? resolve(code) : reject(new Error(failMsg(code, tail)));
         const onData = d => {
             tail = (tail + d).slice(-3000);
             // tqdm ghi đè dòng bằng \r: "OCR:  45%|..." → thanh trạng thái; còn lại → log
@@ -142,7 +150,7 @@ async function runSubswap(ffmpeg, subArgs, {onChild, onProgress, onLog, startMsg
             }
         };
         if (w) {
-            // worker thoát giữa lượt luôn là lỗi, kể cả mã 0/3
+            // worker thoát giữa lượt luôn là lỗi, kể cả mã 0/3/4/5
             w.turn = {onData, done: finish, fail: reason => reject(reason instanceof Error ? reason : new Error(failMsg(reason, tail)))};
             onChild?.(w.p); // huỷ = kill worker (BR-6)
             // env lượt này (khoá dịch) chỉ đi qua stdin, không vào cmd/log (BR-5)

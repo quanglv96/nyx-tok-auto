@@ -38,10 +38,18 @@ export async function localizeOne(ctx, env, aweme, {quality, headers, dataDir, c
     stopped();
     const follow = String(followText ?? '').trim();
     const dub = follow ? {...dubSettings(cfg), follow_text: follow} : dubSettings(cfg);
-    let {output} = await io.vietSub(env.ffmpeg, file, path.join(dataDir, 'subswap'),
-        {captions, dub, translate: cfg, style, onProgress, onLog: line => log('SUB', line), onChild})
+    let {output, verdict} = await io.vietSub(env.ffmpeg, file, path.join(dataDir, 'subswap'),
+        {captions, dub, translate: cfg, style, precheck: true, onProgress, onLog: line => log('SUB', line), onChild})
         .finally(() => onChild(null));
     stopped();
+    const result = {awemeId: aweme.aweme_id, desc: info.desc ?? aweme.desc ?? '', file, reused};
+    if (verdict) { // FEAT-033 BR-14: bị FLAG/SKIP → không chèn nhạc, kể cả vlog
+        const score = verdict.score == null ? '' : ` (${verdict.score.toFixed(1)} điểm)`;
+        const error = `${verdict.result}${score}: ${verdict.reasons.join('; ')}`;
+        // lý do đã có từng dòng ở log SUB ngay phía trên
+        logWarn('DOUYIN', `Bỏ video ${aweme.aweme_id} (${verdict.result}): không dịch, không lồng tiếng, không đăng`);
+        return {...result, output: null, verdict, error};
+    }
     if (output) log('DOUYIN', `🎙️ Lồng tiếng xong: ${output}`);
     let base = output;
     if (!output && allowNoSub) {
@@ -55,6 +63,5 @@ export async function localizeOne(ctx, env, aweme, {quality, headers, dataDir, c
     stopped();
     if (output) logOk('DOUYIN', `${aweme.aweme_id} → ${output}`);
     else logWarn('DOUYIN', `${aweme.aweme_id}: video không có sub — không render (file gốc: ${file})`);
-    return {awemeId: aweme.aweme_id, desc: info.desc ?? aweme.desc ?? '', file, reused, output,
-        error: output ? null : 'Video không có sub'};
+    return {...result, output, error: output ? null : 'Video không có sub'};
 }

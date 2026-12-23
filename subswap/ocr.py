@@ -1,5 +1,6 @@
 """Bước 1b–2: tiền xử lý ảnh, OCR PaddleOCR, gom frame thành đoạn sub."""
 import logging
+import math
 import re
 from collections import Counter
 from difflib import SequenceMatcher
@@ -27,14 +28,20 @@ class Ocr:
 
     def read(self, img):
         """→ [(text, conf, [x,y,w,h])] cho ảnh numpy BGR/gray."""
+        return [line[:3] for line in self.read_angled(img)]
+
+    def read_angled(self, img):
+        """→ [(text, conf, [x,y,w,h], góc nghiêng 0–90 độ)]."""
         import numpy as np
         if img.ndim == 2:
             img = np.stack([img] * 3, axis=-1)
         out = []
         for res in self.engine.predict(img):
-            for text, conf, box in zip(res["rec_texts"], res["rec_scores"], res["rec_boxes"]):
+            for text, conf, box, poly in zip(res["rec_texts"], res["rec_scores"], res["rec_boxes"], res["rec_polys"]):
                 x1, y1, x2, y2 = map(int, box)
-                out.append((text, float(conf), [x1, y1, x2 - x1, y2 - y1]))
+                # cạnh trên của đa giác: góc trên trái → góc trên phải
+                dx, dy = float(poly[1][0]) - float(poly[0][0]), float(poly[1][1]) - float(poly[0][1])
+                out.append((text, float(conf), [x1, y1, x2 - x1, y2 - y1], math.degrees(math.atan2(abs(dy), abs(dx)))))
         return out
 
 

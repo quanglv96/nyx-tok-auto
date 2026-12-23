@@ -19,6 +19,34 @@ ocr:
   min_duration: 0.3       # giây; đoạn ngắn hơn bị gộp vào đoạn bên cạnh hoặc bỏ
   min_height_ratio: 0.6   # bỏ đoạn có chữ thấp hơn 60% cỡ sub trung vị (watermark/ID); 0 = tắt
 
+precheck:                 # chấm điểm video trước khi dịch (`run --precheck`, lịch đăng TikTok)
+  min_duration: 15        # giây; ngắn hơn → SKIP
+  min_short_side: 720     # cạnh ngắn của khung (dọc, ngang, vuông); nhỏ hơn → SKIP
+  mask_top: 0.65          # dải phụ đề được che, tính từ đỉnh khung hình
+  mask_bottom: 0.92
+  roi_pad: 0.03           # nới vùng OCR mỗi phía để nhận ra ô vượt mép dải
+  max_angle: 5            # độ; nghiêng hơn → không che
+  min_char_height: 0.025  # so với chiều cao khung; thấp hơn → không che, không tính là chữ lớn
+  max_drift: 0.03         # lệch dọc so với vị trí đầu...
+  drift_frames: 3         # ...ở từng này frame liên tiếp → không che
+  sample_seconds: 0.5     # giãn cách frame mẫu toàn khung
+  mid_top: 0.20           # vùng giữa: từ đây tới mask_top
+  mid_clean: 0.10         # tỷ lệ frame có chữ lớn ở vùng giữa: tới mức này được 2 điểm
+  mid_flag: 0.40          # tới mức này được 1 điểm; hơn nữa → FLAG
+  dense_area: 0.25        # chữ phủ từ tỷ lệ diện tích này...
+  dense_frames: 0.80      # ...ở từ tỷ lệ frame này → SKIP
+  max_lines: 2            # số dòng tối đa ở dải phụ đề...
+  tidy_frames: 0.90       # ...ở từ tỷ lệ frame này được 1 điểm
+  cps:                    # chữ Hán/giây: [mức tốt, mức giữa]
+    product: [7, 8.4]
+    vlog: [5, 6]
+  min_silence: 0.20       # vlog: khoảng lặng từ mức này được thêm 1 điểm
+  scene_threshold: 0.35   # ngưỡng chuyển cảnh của ffmpeg
+  scene_window: 10        # giây
+  scene_limits: [7, 10]   # số chuyển cảnh trong cửa sổ: [được 2 điểm, được 1 điểm]
+  pass_score: 7.0
+  flag_score: 5.0         # dưới mức này → SKIP
+
 translate:                # dịch qua API ai-integration-service (Gemini) trong VPN WireGuard
   mode: auto              # giữ cho lệnh cũ; mọi mode đều dịch qua server
   batch_size: 50          # dòng/request, tối đa 50

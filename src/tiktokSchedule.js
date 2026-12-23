@@ -19,6 +19,7 @@ const TAG = 'DOUYIN';
 const DAY_MS = 86_400_000;
 const CHANNEL_CHECK_MS = 60 * 60_000; // BR-16: kiểm kênh mỗi giờ
 const TRIES = 3;                      // mỗi khung thử tối đa 3 video cùng loại
+const MAX_SEEN = 10;                  // FEAT-033 BR-15: mỗi khung xem tối đa 10 video, gồm cả FLAG/SKIP
 const PRODUCT_SEARCH_MAX = 20;
 const PLAN_TEXT = 'Đăng TikTok (Douyin)';
 const HUMAN_TEXT = 'Lướt TikTok';
@@ -63,6 +64,7 @@ export class TiktokScheduler {
     plan = []; // {at, status, text} cho "Lịch đã lên"
     lastError = null; // lỗi gần nhất trong khung đang chạy → lý do bỏ khung
     lastCause = null; // lỗi gốc của lastError → runOnce ném lại, giữ được DouyinSessionError
+    lastVerdict = null; // {result, score, reasons} nếu video vừa thử bị FLAG/SKIP (FEAT-033)
     humanSlot = null; // phiên lướt TikTok hoặc lượt follow kế tiếp (1 mục trong plan)
     #lock = Promise.resolve(); // kiểm kênh và lượt đăng dùng chung Chrome Douyin → chạy tuần tự
     #wake = null;
@@ -212,12 +214,21 @@ export class TiktokScheduler {
 
     // Thử tối đa 3 video cùng loại (D-15) → video đã đăng, hoặc null. Lịch và nút Test 1 luồng dùng chung
     // FEAT-025 BR-2, BR-3: key (từ khoá/kênh) lỗi bị loại tới hết lượt này, lượt sau dùng lại
+    // FEAT-033 BR-15: FLAG/SKIP không tính lần thử, không loại key; xem đủ MAX_SEEN video thì thôi
     async tryPost(ctx, kind) {
         const excluded = new Set();
-        for (let i = 0; i < TRIES && this.running; i++) {
+        let failed = 0;
+        for (let seen = 0; failed < TRIES && this.running; seen++) {
+            if (seen === MAX_SEEN) {
+                this.lastError = `đã xem ${MAX_SEEN} video, không có video đạt`;
+                this.lastCause = new Error(this.lastError);
+                return null;
+            }
             const pick = kind === 'vlog' ? await this.nextVlog(ctx, excluded) : await this.nextProduct(ctx, excluded);
             if (!pick) return null;
             if (await this.postDouyin(ctx, pick, kind)) return pick.aweme;
+            if (this.lastVerdict) continue;
+            failed++;
             excluded.add(pick.key);
         }
         return null;
@@ -387,6 +398,7 @@ export class TiktokScheduler {
         this.store.add(secUid, aweme, 'processing');
         this.ids.add(id, 'Douyin');
         let info = aweme, res = null, ok = false;
+        this.lastVerdict = null;
         try {
             // điền luôn vào aweme: video từ hàng chờ chỉ có mã + giờ, nút Test 1 luồng cần cả mô tả
             if (!info.video) info = Object.assign(aweme, await this.io.fetchDetail(ctx, {awemeId: id}, {dataDir: this.cfg.dataDir}));
@@ -394,10 +406,13 @@ export class TiktokScheduler {
             res = await this.io.localizeOne(ctx, this.env, info, {quality: '720', headers, dataDir: this.cfg.dataDir, cfg: this.cfg,
                 allowNoSub: kind === 'vlog', style: kind === 'vlog' ? 'vlog' : 'product', followText: this.cfg.douyinFollowText,
                 isRunning: () => this.running, onChild: p => this.child = p});
-            if (!res.output) throw new Error(res.error ?? 'Không render được video');
-            if (!this.running) throw new Error('Đã dừng');
-            await this.io.uploadToTiktok(ctx, res.output, this.cfg.douyinCaption || this.cfg.caption || '');
-            ok = true;
+            this.lastVerdict = res.verdict ?? null;
+            if (!this.lastVerdict) {
+                if (!res.output) throw new Error(res.error ?? 'Không render được video');
+                if (!this.running) throw new Error('Đã dừng');
+                await this.io.uploadToTiktok(ctx, res.output, this.cfg.douyinCaption || this.cfg.caption || '');
+                ok = true;
+            }
         } catch (err) {
             if (this.running) {
                 this.lastError = `${id}: ${err.message}`;
@@ -413,6 +428,8 @@ export class TiktokScheduler {
         if (ok) {
             logOk(TAG, `✅ Đã đăng TikTok ${id}`);
             await this.#notify(`✅ Đăng TikTok thành công (${KIND_TEXT[kind]})\nID video: ${id}`);
+        } else if (this.lastVerdict?.result === 'FLAG') { // BR-14: SKIP chỉ ghi log (localizeOne)
+            await this.#notify(`🚩 Video cần xem lại, không đăng (${KIND_TEXT[kind]})\nhttps://www.douyin.com/video/${id}\nLý do: ${res.error}`);
         }
         return ok;
     }

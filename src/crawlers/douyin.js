@@ -59,6 +59,16 @@ export function parseInput(input) {
     throw new Error('Chưa hỗ trợ link này — nhập link search/video Douyin hoặc từ khóa');
 }
 
+// FEAT-033: ô "Link video Douyin" → {awemeId} | {shortUrl}. Nhận cả đoạn chia sẻ có chữ quanh link và link kênh/tìm kiếm có modal_id
+export function parseVideo(input) {
+    const url = String(input ?? '').match(/https?:\/\/[\w.~:/?#@!$&*+=%-]+/i)?.[0];
+    const {hostname = ''} = url && URL.canParse(url) ? new URL(url) : {};
+    if (/(^|\.)v\.douyin\.com$/i.test(hostname)) return {shortUrl: url};
+    const awemeId = /(^|\.)douyin\.com$/i.test(hostname) ? idFromUrl(url) : null;
+    if (!/^\d+$/.test(awemeId ?? '')) throw new Error('Nhập link video Douyin (https://www.douyin.com/video/<mã video> hoặc https://v.douyin.com/...)');
+    return {awemeId};
+}
+
 // Vị trí ngay sau "}" đóng khối JSON bắt đầu ở `start`; -1 nếu khối bị cắt dở
 function jsonEnd(text, start) {
     let depth = 0, inStr = false;

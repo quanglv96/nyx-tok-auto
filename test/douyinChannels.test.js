@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import {parseInput, fetchUserPosts, DouyinSessionError} from '../src/crawlers/douyin.js';
+import {parseInput, parseVideo, fetchUserPosts, DouyinSessionError} from '../src/crawlers/douyin.js';
 import {ChannelStore, pickNew, pickBackfill, parseChannel, loadQueue, saveQueue, enqueueNew, claimBackfill, sessionError}
     from '../src/douyin-channels.js';
 import {localizeOne} from '../src/douyin-localize.js';
@@ -313,6 +313,164 @@ test('TC-11 sản phẩm lỗi/không sub → thử video kế trong cùng khung
     assert.deepEqual(p.calls.localize.map(c => c.id), ['1001', '1002']);
     assert.equal(p.calls.localize[0].allowNoSub, false);
     assert.deepEqual(p.calls.captions, ['#rieng']);
+});
+
+// ================= FEAT-033: chấm điểm video, FLAG/SKIP =================
+// results: {mã video: 'FLAG' | 'SKIP' | 'ERR'}; mã khác → đạt. onSeen(số video đã xem) chạy trước mỗi video
+function judgedScheduler(results, {onSeen, ...opts} = {}, cfg = {}) {
+    const p = makeScheduler(cfg, {rand: () => 0.2, ...opts});
+    const pass = p.io.localizeOne;
+    p.seen = [];
+    p.io.localizeOne = async (ctx, env, aweme, o) => {
+        const id = aweme.aweme_id;
+        p.seen.push(id);
+        onSeen?.(p);
+        if (results[id] === 'ERR') throw new Error('tải lỗi');
+        if (!results[id]) return pass(ctx, env, aweme, o);
+        const verdict = {result: results[id], score: 5, reasons: ['nhiều chữ']};
+        return {file: path.join(p.cfg.dataDir, `${id}.mp4`), output: null, verdict, error: `${results[id]} (5.0 điểm): nhiều chữ`};
+    };
+    return p;
+}
+const many = n => Array.from({length: n}, (_, i) => aw(String(2001 + i), 500 - i));
+const allAs = (list, result) => Object.fromEntries(list.map(v => [v.aweme_id, result]));
+
+test('FEAT-033 AC-13/TC-14 localizeOne: vlog bị FLAG → không chèn nhạc, trả verdict và lý do', async () => {
+    const {io, calls} = localizeIo(null);
+    let sent;
+    io.vietSub = async (ff, file, dir, o) => (sent = o.precheck, {output: null, verdict: {result: 'FLAG', score: 5.5, reasons: ['a', 'b']}});
+    const r = await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, allowNoSub: true, io});
+    assert.equal(sent, true);
+    assert.equal(r.output, null);
+    assert.equal(r.file, '/v/a.mp4');
+    assert.equal(r.verdict.result, 'FLAG');
+    assert.equal(r.error, 'FLAG (5.5 điểm): a; b');
+    assert.equal(calls.music.length, 0);
+    io.vietSub = async () => ({output: null, verdict: {result: 'SKIP', score: null, reasons: ['dài 14.0 giây']}});
+    assert.equal((await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, io})).error, 'SKIP: dài 14.0 giây');
+});
+
+// PMO trả về #24: video bị SKIP mà log vẫn ghi "✅ Xong", lý do lặp lại hai lần
+test('FEAT-033 log: SKIP → nói rõ bỏ video và không có file, không ghi "Xong"; có file → "Xong"', async () => {
+    const lines = [];
+    const onLog = e => lines.push(e.msg.replace(/^\[[^\]]+\] /, ''));
+    bus.on('log', onLog);
+    try {
+        const {io} = localizeIo(null);
+        io.vietSub = async () => ({output: null, verdict: {result: 'SKIP', score: null, reasons: ['dài 166.8 giây', 'khung ngang']}});
+        await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, io});
+    } finally {
+        bus.off('log', onLog);
+    }
+    assert.equal(lines.at(-1), '[DOUYIN] ⚠️ Bỏ video 1001 (SKIP): không dịch, không lồng tiếng, không đăng');
+
+    // chạy runTest thật cắt từ main.js với logger giả
+    const code = between(src('main.js'), 'async function runTest(', '// Crawl tới video đầu tiên');
+    const out = [];
+    const put = kind => (tag, msg) => out.push(`${kind} ${msg}`);
+    const runTest = new Function('log', 'logOk', 'logWarn', 'toolChrome', `let testRunning = false;\n${code}\nreturn runTest;`)(
+        put('log'), put('ok'), put('warn'), async () => null);
+    await runTest('A', async () => ({output: null, error: 'SKIP: dài 166.8 giây; khung ngang'}));
+    await runTest('B', async () => ({output: 'b.mp4', error: null}));
+    await runTest('C', async () => undefined);
+    assert.deepEqual(out, ['log ▶️ A', 'warn Không có file lồng tiếng: A → SKIP: dài 166.8 giây; khung ngang',
+        'log ▶️ B', 'ok Xong: B', 'log ▶️ C', 'ok Xong: C']);
+});
+
+test('FEAT-033 AC-10/TC-15/TC-16 FLAG → 1 Telegram có link, lý do; SKIP không gửi; Telegram lỗi vẫn lấy video khác', async () => {
+    for (const broken of [false, true]) {
+        const p = judgedScheduler({1001: 'FLAG', 1002: 'SKIP'}, {search: [V.v1, V.v2, V.v3]});
+        const sent = [];
+        p.io.sendTelegram = async (c, text) => { sent.push(text); if (broken) throw new Error('mất mạng'); };
+        assert.equal(await p.runSlot(slotAt(17, 8), 1), true);
+        assert.deepEqual(p.seen, ['1001', '1002', '1003']); // cùng từ khoá k1 (TC-19)
+        assert.equal(p.calls.tiktok.length, 1);
+        assert.equal(sent.length, 2); // FLAG + đăng thành công
+        assert.match(sent[0], /https:\/\/www\.douyin\.com\/video\/1001\n[\s\S]*FLAG[\s\S]*nhiều chữ/);
+        assert.equal(p.store.items.get('1001').status, 'failed'); // D-6: không lấy lại
+    }
+});
+
+// PMO trả về #12: cần ô dán link video Douyin để test, không phải crawl từ kênh trước
+test('FEAT-033 parseVideo: link video, modal_id, link rút gọn trong đoạn chia sẻ → video; link khác → lỗi', () => {
+    const id = '7312345678901234567';
+    for (const s of [`https://www.douyin.com/video/${id}?a=1`, ` https://www.douyin.com/video/${id} `,
+        `https://www.douyin.com/user/MS4wLjABAAAAx?modal_id=${id}`, `https://www.douyin.com/search/abc?modal_id=${id}`]) {
+        assert.deepEqual(parseVideo(s), {awemeId: id}, s);
+    }
+    assert.deepEqual(parseVideo('7.43 复制打开抖音，看看 https://v.douyin.com/iAb-C_1/ 复制此链接'), {shortUrl: 'https://v.douyin.com/iAb-C_1/'});
+    for (const bad of ['', undefined, 'cây lau nhà', 'https://', 'https://www.douyin.com/user/MS4wLjABAAAAx', 'https://www.douyin.com/video/abc',
+        'https://www.douyin.com/search/a?modal_id=../x', `https://evil.com/video/${id}`, `https://evildouyin.com/video/${id}`]) {
+        assert.throws(() => parseVideo(bad), /Nhập link video Douyin/, String(bad));
+    }
+});
+
+test('FEAT-033 nút lồng tiếng: có link → chạy trên link đó; trống → video vừa tìm; link sai → báo trước khi mở Chrome', async () => {
+    const tab = between(src('index.html'), 'id="featTiktok"', 'id="dlgTiktok"');
+    assert.ok(tab.includes('id="tDyVideo"'));
+    assert.match(src('renderer.js'), /testDouyinChannel\('douyin-test-dub', \$\('tDouyinQuality'\)\.value, \$\('tDyVideo'\)\.value\)/);
+    assert.match(src('renderer.js'), /ipcRenderer\.invoke\(channel, \.\.\.args\)/);
+
+    // chạy handler thật cắt từ main.js với phụ thuộc giả
+    const code = between(src('main.js'), "ipcMain.handle('douyin-test-dub'", '// BUG-01: Test 1 luồng');
+    const make = last => {
+        const seen = {targets: [], runs: 0};
+        let handler;
+        const deps = {
+            ipcMain: {handle: (ch, h) => { handler = h; }}, lastDouyinTest: last, parseVideo,
+            runTest: async (name, fn) => (seen.runs++, fn('ctx')), loadConfig: () => ({dataDir: 'd'}), checkEnv: async () => ({}),
+            fetchDetail: async (ctx, target) => (seen.targets.push(target), {aweme_id: target.awemeId ?? '555'}),
+            localizeOne: async (ctx, env, aweme) => ({file: `${aweme.aweme_id}.mp4`, reused: false, output: null, error: 'SKIP'}),
+            douyinHeaders: async () => ({}), send() {}, sessionError: e => e, DouyinSessionError, douyinChrome() {}, testRunning: true, testChild: null,
+        };
+        new Function(...Object.keys(deps), code)(...Object.values(deps));
+        return {seen, run: async link => handler(null, '720', link)};
+    };
+    const found = make({secUid: 'S', aweme: V.v1});
+    assert.equal((await found.run('https://www.douyin.com/video/999')).awemeId, '999');
+    assert.equal((await found.run('https://v.douyin.com/abc/')).awemeId, '555');
+    assert.equal((await found.run('  ')).awemeId, '1001');
+    assert.deepEqual(found.seen.targets, [{awemeId: '999'}, {shortUrl: 'https://v.douyin.com/abc/'}, {awemeId: '1001'}]);
+
+    const empty = make(null);
+    assert.equal((await empty.run('https://www.douyin.com/video/999')).file, '999.mp4');
+    await assert.rejects(empty.run(''), /Chưa có video/);
+    await assert.rejects(empty.run('https://evil.com/video/1'), /Nhập link video Douyin/);
+    assert.equal(empty.seen.runs, 1); // hai ca lỗi không mở Chrome
+});
+
+test('FEAT-033 AC-11 4 video SKIP rồi video thứ 5 đạt → đăng video thứ 5', async () => {
+    const list = many(5);
+    const p = judgedScheduler(allAs(list.slice(0, 4), 'SKIP'), {search: list});
+    assert.equal(await p.runSlot(slotAt(17, 8), 1), true);
+    assert.equal(p.seen.length, 5);
+    assert.match(p.calls.tiktok[0], /2005\.mp4$/);
+});
+
+test('FEAT-033 TC-17 3 video lỗi xen 2 video SKIP → dừng sau lỗi thứ 3', async () => {
+    const [a, b, c, d, e, f] = many(6);
+    const p = judgedScheduler({...allAs([a, c, e], 'ERR'), ...allAs([b, d], 'SKIP')},
+        {search: {k1: [a, f], k2: [b, c, f], k3: [d, e, f], k4: [f]}, rand: () => 0.99}, {douyinKeywords: 'k1\nk2\nk3\nk4'});
+    assert.equal(await p.tryPost('dctx', 'product'), null);
+    assert.deepEqual(p.seen, [a, b, c, d, e].map(v => v.aweme_id));
+    assert.match(p.lastError, /tải lỗi/);
+});
+
+test('FEAT-033 AC-12 10 video SKIP liên tiếp → bỏ khung, Telegram nêu đã xem 10 video, không xem video thứ 11', async () => {
+    const list = many(11);
+    const p = judgedScheduler(allAs(list, 'SKIP'), {search: list});
+    assert.equal(await p.runSlot(slotAt(17, 8), 1), false);
+    assert.equal(p.seen.length, 10);
+    assert.equal(p.calls.telegram.length, 1);
+    assert.match(p.calls.telegram[0], /Bỏ khung[\s\S]*đã xem 10 video/);
+});
+
+test('FEAT-033 TC-18 bấm Dừng khi đang xem video thứ 4 → dừng, không báo bỏ khung', async () => {
+    const list = many(11);
+    const p = judgedScheduler(allAs(list, 'SKIP'), {search: list, onSeen: s => { if (s.seen.length === 4) s.running = false; }});
+    assert.equal(await p.runSlot(slotAt(17, 8), 1), false);
+    assert.equal(p.seen.length, 4);
+    assert.equal(p.calls.telegram.length, 0);
 });
 
 // ================= FEAT-025: key ngẫu nhiên, loại key lỗi trong lượt, câu follow =================

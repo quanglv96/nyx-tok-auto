@@ -8,7 +8,7 @@ import {bus, log, logError, logOk, logWarn, setLogDir} from './logger.js';
 import {loadConfig, saveConfig, autoRunTabs} from './config.js';
 import {ensureEnv} from './ensureEnv.js';
 import {coverSub, dubSettings, sayPreview, vietSub} from './subswap.js';
-import {fetchDetail, fetchUserPosts, findCaptions, DouyinSessionError} from './crawlers/douyin.js';
+import {fetchDetail, fetchUserPosts, findCaptions, parseVideo, DouyinSessionError} from './crawlers/douyin.js';
 import {localizeOne} from './douyin-localize.js';
 import {douyinHeaders, fetchVideo, verifyDownload} from './douyinFetch.js';
 import crypto from 'crypto';
@@ -253,7 +253,9 @@ async function runTest(name, fn, getCtx = toolChrome) {
     log('TEST', `▶️ ${name}`);
     try {
         const res = await fn(await getCtx());
-        logOk('TEST', `Xong: ${name}`);
+        // FEAT-033: video bị FLAG/SKIP hoặc không có sub → không có file ra, không báo "Xong"
+        if (res?.output === null) logWarn('TEST', `Không có file lồng tiếng: ${name} → ${res.error}`);
+        else logOk('TEST', `Xong: ${name}`);
         return res;
     } finally {
         testRunning = false;
@@ -442,14 +444,17 @@ ipcMain.handle('douyin-test-backfill', (_, input) => {
 });
 
 // BR-7, D-4: lấy link mới (link API có hạn) rồi lồng tiếng; chỉ lưu file, không đăng TikTok
-ipcMain.handle('douyin-test-dub', (_, quality) => {
-    if (!lastDouyinTest) throw new Error('Chưa có video: bấm Crawl video mới hoặc Lấy video cũ hơn trước');
-    const {aweme_id: awemeId} = lastDouyinTest.aweme;
-    return runTest(`Lồng tiếng video Douyin ${awemeId}`, async ctx => {
+// FEAT-033: có link video thì chạy trên link đó, trống thì dùng video vừa tìm ở nút 1/2
+ipcMain.handle('douyin-test-dub', (_, quality, link) => {
+    const hasLink = Boolean(link?.trim());
+    if (!hasLink && !lastDouyinTest) throw new Error('Chưa có video: bấm Crawl video mới hoặc Lấy video cũ hơn trước, hoặc dán link video');
+    const target = hasLink ? parseVideo(link) : {awemeId: String(lastDouyinTest.aweme.aweme_id)};
+    return runTest(`Lồng tiếng video Douyin ${target.awemeId ?? target.shortUrl}`, async ctx => {
         const {dataDir} = loadConfig();
         const env = await checkEnv();
         try {
-            const aweme = await fetchDetail(ctx, {awemeId: String(awemeId)}, {dataDir});
+            const aweme = await fetchDetail(ctx, target, {dataDir});
+            const awemeId = aweme.aweme_id;
             const res = await localizeOne(ctx, env, aweme, {quality, headers: await douyinHeaders(ctx), dataDir, cfg: loadConfig(),
                 isRunning: () => testRunning, onChild: p => testChild = p,
                 onProgress: text => send('test-progress', `[${awemeId}] ${text}`)});

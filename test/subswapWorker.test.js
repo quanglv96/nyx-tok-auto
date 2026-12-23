@@ -1,6 +1,8 @@
 // FEAT-027: tiến trình subswap thường trú (worker giả tiêm qua io.spawn)
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {EventEmitter} from 'node:events';
 import {vietSub, coverSub, sayPreview} from '../src/subswap.js';
@@ -80,6 +82,34 @@ test('TC-3: worker trả mã 3 → vietSub/coverSub trả output null', async ()
     assert.equal((await vietSub(h.ffmpeg, 'a.mp4', 'W', {io: h.io})).output, null);
     assert.equal((await coverSub(h.ffmpeg, 'a.mp4', 'W', {io: h.io})).output, null);
     assert.equal(h.workers.length, 1);
+});
+
+test('FEAT-033 AC-10: mã 4, 5 → vietSub trả verdict từ state.json, cả worker lẫn tiến trình riêng', async () => {
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'subswap-'));
+    const verdict = {result: 'FLAG', score: 5, reasons: ['tổng 5.0 điểm, dưới 7.0']};
+    fs.mkdirSync(path.join(work, 'a'));
+    fs.writeFileSync(path.join(work, 'a', 'state.json'), JSON.stringify({done: [], precheck: verdict}));
+    let hold = false;
+    const h = harness({onReq: (req, p) => { if (!hold) reply(p, 4); }, onSolo: (args, p) => setImmediate(() => p.emit('close', 5))});
+    const viaWorker = await vietSub(h.ffmpeg, 'a.mp4', work, {io: h.io, precheck: true});
+    assert.equal(viaWorker.output, null);
+    assert.deepEqual(viaWorker.verdict, verdict);
+    assert.equal(h.workers[0].p.stdin.lines[0].argv.at(-1), '--precheck');
+
+    hold = true;
+    const busy = coverSub(h.ffmpeg, 'b.mp4', work, {io: h.io});
+    await until(() => h.workers[0].p.stdin.lines.length === 2);
+    assert.deepEqual((await vietSub(h.ffmpeg, 'a.mp4', work, {io: h.io, precheck: true})).verdict, verdict);
+    assert.equal(h.solos.length, 1);
+    reply(h.workers[0].p, 0);
+    await busy;
+});
+
+test('FEAT-033 AC-14: coverSub và vietSub không bật precheck → không gửi --precheck', async () => {
+    const h = harness();
+    await coverSub(h.ffmpeg, 'a.mp4', 'W', {io: h.io});
+    await vietSub(h.ffmpeg, 'a.mp4', 'W', {io: h.io});
+    assert.ok(h.workers[0].p.stdin.lines.every(r => !r.argv.includes('--precheck')));
 });
 
 test('TC-4: worker trả mã 1 → reject kèm 6 dòng log cuối, không lẫn dấu DONE', async () => {
