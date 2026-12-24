@@ -172,6 +172,72 @@ test('TC-36 skipPast: chỉ bỏ lượt chưa chạy của giờ đã hết, đ
     assert.equal(saved.entries[1].status, 'skip');
 });
 
+// ---------- BUG-007: đổi việc của giờ hiện tại sau khi giờ đó đã chạy một việc ----------
+const inHour = (plan, h) => plan.filter(e => new Date(e.start).getHours() === h);
+const states = (plan, h) => inHour(plan, h).map(e => [e.kind, e.status]);
+// Lịch dựng lúc 14:00 với giờ 14 = kind (trống = lướt), mục giờ 14 đã chạy xong với trạng thái status
+function ranAt14(kind, status, extra = {}) {
+    const cfg = {dataDir: tmp(), dayHours: kind && `14=${kind}`, humanEnabled: true, humanFacebook: true, ...extra};
+    inHour(getDayPlan(cfg, at(14), () => 0), 14)[0].status = status;
+    saveDayPlan();
+    return cfg;
+}
+
+test('BUG-007 TC-1, TC-2, AC-1 14:10 đổi giờ 14 sang việc khác → việc mới được hẹn trong 14:10–14:59, việc đã chạy giữ nguyên', () => {
+    for (const [ran, status, next] of [['', 'done', 'group'], ['post', 'skip', 'tiktok']]) {
+        const plan = getDayPlan({...ranAt14(ran, status), dayHours: `14=${next}`}, at(14, 10));
+        assert.deepEqual(states(plan, 14), [[ran || 'human-fb', status], [next, 'pending']]);
+        const added = inHour(plan, 14)[1];
+        assert.ok(added.at >= at(14, 10) && added.at <= at(14, 59));
+    }
+});
+
+test('BUG-007 TC-3, TC-4 việc vừa đổi cách việc trước 30 phút nếu còn chỗ, không thì muộn nhất 14:59', () => {
+    const done = m => [{kind: 'post', start: at(14), end: at(15), at: at(14, m), status: 'done'}];
+    for (const r of [0, 0.5, 0.9999]) {
+        const late = planToday(hoursOf({14: 'group'}), [], at(14, 50), () => r, done(45))[1];
+        assert.ok(late.at >= at(14, 50) && late.at <= at(14, 59), String(r));
+        const spaced = planToday(hoursOf({14: 'group'}), [], at(14, 10), () => r, done(5))[1];
+        assert.ok(spaced.at >= at(14, 35) && spaced.at <= at(14, 59), String(r));
+    }
+});
+
+test('BUG-007 TC-5, AC-2 video đã đăng → TikTok → Đăng video: không hẹn đăng video lần hai', () => {
+    const cfg = ranAt14('post', 'done');
+    assert.deepEqual(states(getDayPlan({...cfg, dayHours: '14=tiktok'}, at(14, 10)), 14), [['post', 'done'], ['tiktok', 'pending']]);
+    assert.deepEqual(states(getDayPlan(cfg, at(14, 11)), 14), [['post', 'done']]);
+});
+
+test('BUG-007 TC-6 video đã đăng → Trống khi đang bật lướt: không thêm phiên lướt trong giờ', () => {
+    assert.deepEqual(states(getDayPlan({...ranAt14('post', 'done'), dayHours: ''}, at(14, 10)), 14), [['post', 'done']]);
+});
+
+test('BUG-007 TC-7 lưu lại không đổi lịch, hoặc đổi giờ khác → mục giờ 14 giữ nguyên, không trùng', () => {
+    const cfg = {...ranAt14('post', 'done'), dayHours: '14=group'};
+    const before = [...getDayPlan(cfg, at(14, 10))];
+    assert.deepEqual(getDayPlan({...cfg}, at(14, 11)), before);
+    const after = getDayPlan({...cfg, dayHours: '14=group,20=tiktok'}, at(14, 12));
+    assert.deepEqual(inHour(after, 14), inHour(before, 14));
+    assert.deepEqual(states(after, 20), [['tiktok', 'pending']]);
+});
+
+test('BUG-007 TC-16, AC-6 14:10 đổi việc của giờ 9 → không hẹn chạy bù', () => {
+    const cfg = {dataDir: tmp(), dayHours: '9=post,16=post'};
+    getDayPlan(cfg, at(8), () => 0)[0].status = 'done';
+    const plan = getDayPlan({...cfg, dayHours: '9=group,16=post'}, at(14, 10));
+    assert.deepEqual(plan.map(e => [e.kind, e.status]), [['post', 'done'], ['post', 'pending']]);
+});
+
+test('BUG-007 AC-2 việc đang chạy dở bị đổi đi rồi đổi lại → vẫn là mục cũ, chạy xong thì không đăng lần hai', () => {
+    const cfg = {dataDir: tmp(), dayHours: '14=post'};
+    const [running] = getDayPlan(cfg, at(14), () => 0);
+    getDayPlan({...cfg, dayHours: '14=group'}, at(14, 5));
+    assert.deepEqual(getDayPlan(cfg, at(14, 6)), [running]);
+    getDayPlan({...cfg, dayHours: '14=group'}, at(14, 7));
+    running.status = 'done'; // chạy xong lúc giờ 14 đang là việc khác
+    assert.deepEqual(states(getDayPlan(cfg, at(14, 8)), 14), [['post', 'done']]);
+});
+
 // ---------- Tab "Lịch tổng trong ngày" (BUG-02, T-40…T-47) ----------
 const readSrc = f => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
 const between = (text, from, to) => {
@@ -289,16 +355,41 @@ test('TC-51, TC-53, TC-55, TC-66 vị trí nút "Cập nhật lịch", 3 ô tự
     }
 });
 
-test('TC-52 "Cập nhật lịch": chỉ lịch group / TikTok chạy → không báo "Chưa chạy"; không gì chạy → báo', () => {
+// Bấm "Cập nhật lịch" lúc hour giờ, chạy đúng handler của main.js
+function pressReplan(pipeline, groupScheduler, tiktokScheduler, cfg = {}, hour = 0) {
     const code = between(readSrc('main.js'), "ipcMain.handle('replan'", '// Chrome dùng cho');
-    const press = (pipeline, groupScheduler, tiktokScheduler) => {
-        const logs = [];
-        let handler;
-        new Function('ipcMain', 'pipeline', 'groupScheduler', 'tiktokScheduler', 'loadConfig', 'log', code)(
-            {handle: (_, fn) => { handler = fn; }}, pipeline, groupScheduler, tiktokScheduler, () => ({}), (_, msg) => logs.push(msg));
-        handler();
-        return logs.join('\n');
-    };
+    const logs = [], warns = [];
+    let handler;
+    new Function('ipcMain', 'pipeline', 'groupScheduler', 'tiktokScheduler', 'loadConfig', 'log', 'logWarn', 'dayOverview', 'Date', code)(
+        {handle: (_, fn) => { handler = fn; }}, pipeline, groupScheduler, tiktokScheduler, () => cfg, (_, msg) => logs.push(msg),
+        (_, msg) => warns.push(msg), dayOverview, class { getHours() { return hour; } });
+    handler();
+    return {logs, warns};
+}
+
+test('BUG-007 TC-14, AC-5 "Cập nhật lịch": việc thuộc tab chưa chạy → cảnh báo tên việc, giờ và tab; cả 3 tab chạy → không', () => {
+    const video = {running: true, replan: () => {}}, on = {running: true};
+    const cfg = {dayHours: '15=post,16=tiktok,17=comment,18=tiktok,20=group'};
+    assert.deepEqual(pressReplan(video, null, null, cfg, 14).warns, [
+        '⚠️ Đăng group (20h) sẽ không chạy: tab Đăng group Facebook chưa chạy',
+        '⚠️ Đăng TikTok (16h, 18h) sẽ không chạy: tab Đăng TikTok chưa chạy',
+    ]);
+    assert.deepEqual(pressReplan(null, on, on, cfg, 14).warns, [
+        '⚠️ Đăng video (15h) sẽ không chạy: tab Đăng video Facebook chưa chạy',
+        '⚠️ Comment link aff (17h) sẽ không chạy: tab Đăng video Facebook chưa chạy',
+    ]);
+    assert.deepEqual(pressReplan(video, on, on, cfg, 14).warns, []);
+});
+
+test('BUG-007 TC-15 việc ở giờ đã qua hoặc đã bỏ tích → không cảnh báo; giờ hiện tại thì có', () => {
+    const video = {running: true, replan: () => {}};
+    assert.deepEqual(pressReplan(video, null, null, {dayHours: '9=tiktok'}, 14).warns, []);
+    assert.deepEqual(pressReplan(video, null, null, {dayHours: '16=tiktok', jobTiktok: false}, 14).warns, []);
+    assert.equal(pressReplan(video, null, null, {dayHours: '14=tiktok'}, 14).warns.length, 1);
+});
+
+test('TC-52 "Cập nhật lịch": chỉ lịch group / TikTok chạy → không báo "Chưa chạy"; không gì chạy → báo', () => {
+    const press = (...tabs) => pressReplan(...tabs).logs.join('\n');
     assert.match(press(null, {running: true}, null), /Đã cập nhật lịch/);
     assert.match(press(null, null, {}), /Đã cập nhật lịch/);
     assert.match(press(null, {running: false}, null), /Chưa chạy/);

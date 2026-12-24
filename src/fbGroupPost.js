@@ -255,7 +255,11 @@ export class GroupScheduler {
     async start() {
         this.running = true;
         log(TAG, '▶️ Bắt đầu lịch đăng group');
-        const off = onDayPlanChange(() => this.#idle && [...this.#wakers].forEach(wake => wake())); // AC-2: đổi bảng tổng → lên lại ngay
+        const off = onDayPlanChange(() => { // đổi bảng tổng → hiện lịch mới ngay kể cả đang đăng (BUG-007); đang ngủ thì lên lại ngay (AC-2)
+            this.nextPlan();
+            this.#emitPlan();
+            if (this.#idle) [...this.#wakers].forEach(wake => wake());
+        });
         try {
             skipPast(this.cfg, ['group'], this.now(), this.rand);
             while (this.running) {

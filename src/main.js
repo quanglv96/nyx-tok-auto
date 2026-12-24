@@ -26,6 +26,7 @@ import {commentReels} from './fbComment.js';
 import {GroupScheduler, testRound, stopTestRound} from './fbGroupPost.js';
 import {TiktokScheduler} from './tiktokSchedule.js';
 import {setDayConfig} from './dayPlan.js';
+import dayOverview from './dayOverview.cjs';
 import {followUsers} from './tiktokFollow.js';
 import {runJob} from './jobQueue.js';
 import {setupAutoUpdater} from './updater.js';
@@ -222,6 +223,16 @@ ipcMain.handle('replan', () => {
     if (pipeline?.running) pipeline.replan(loadConfig());
     else if (groupScheduler?.running || tiktokScheduler) log('RUN', '🔄 Đã cập nhật lịch theo cấu hình mới'); // 2 lịch này tự lên lại lúc lưu cấu hình
     else log('RUN', '🗓️ Chưa chạy — lịch mới được lên khi bấm Bắt đầu');
+
+    // BUG-007 BR-7: việc từ giờ hiện tại thuộc tab chưa chạy → cảnh báo, không tự bật tab
+    const video = [pipeline?.running, 'Đăng video Facebook'];
+    const tabs = {post: video, comment: video, group: [groupScheduler?.running, 'Đăng group Facebook'], tiktok: [tiktokScheduler?.running, 'Đăng TikTok']};
+    const hours = dayOverview.allowedHours(loadConfig());
+    const hourNow = new Date().getHours();
+    for (const [kind, [running, tab]] of Object.entries(tabs)) {
+        const waiting = hours.flatMap((k, h) => (k === kind && h >= hourNow ? [`${h}h`] : []));
+        if (!running && waiting.length) logWarn('RUN', `⚠️ ${dayOverview.DAY_JOBS[kind]} (${waiting.join(', ')}) sẽ không chạy: tab ${tab} chưa chạy`);
+    }
 });
 
 // Chrome dùng cho đăng nhập & test tính năng (cùng profile với pipeline → đang chạy thì dùng chung Chrome của pipeline)

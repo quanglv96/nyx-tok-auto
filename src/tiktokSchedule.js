@@ -107,7 +107,11 @@ export class TiktokScheduler {
     async start() {
         this.running = true;
         log(TAG, '▶️ Bắt đầu lịch đăng TikTok');
-        const off = onDayPlanChange(() => this.#wake?.()); // AC-2: đổi bảng tổng → lên lại ngay
+        const off = onDayPlanChange(() => { // đổi bảng tổng → hiện lịch mới ngay kể cả đang đăng (BUG-007); đang ngủ thì lên lại ngay (AC-2)
+            this.#day();
+            this.#emitPlan();
+            this.#wake?.();
+        });
         try {
             this.env = await this.deps.getEnv();
             skipPast(this.cfg, ['tiktok', 'follow', this.humanOn && 'human-tiktok'], this.now(), this.rand);

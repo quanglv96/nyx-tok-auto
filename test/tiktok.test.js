@@ -495,6 +495,36 @@ test('FEAT-030 TC-20 tắt rồi bật ô tích lúc lượt đang chạy → l�
     assert.deepEqual(emits.at(-1).map(e => e.status), ['done']);
 });
 
+test('BUG-007 TC-9, TC-11, AC-3 lịch TikTok: đang đăng dở mà đổi giờ sau → phát lịch mới ngay; đã Dừng → không phát nữa', async () => {
+    setDayConfig(null);
+    const p = makeScheduler({t: at(9)}, {dayHours: '9=tiktok,16=tiktok', tiktokFollowEnabled: false});
+    let release;
+    p.runSlot = () => new Promise(r => { release = r; });
+    const emits = [];
+    const on = list => emits.push(list.map(e => [new Date(e.at).getHours(), e.status]));
+    bus.on('douyinPlan', on);
+    const run = p.start();
+    try {
+        await tick();
+        assert.ok(release, 'đang đăng dở');
+        setDayConfig({...p.cfg, dayHours: '9=tiktok,16=group,18=tiktok'});
+        assert.deepEqual(emits.at(-1), [[9, 'pending'], [18, 'pending']]);
+        assert.equal(p.running, true);
+        p.stop();
+        release(false);
+        await run;
+        const count = emits.length;
+        setDayConfig({...p.cfg, dayHours: '20=tiktok'});
+        assert.equal(emits.length, count);
+    } finally {
+        p.stop();
+        release?.(false);
+        await run;
+        bus.off('douyinPlan', on);
+        setDayConfig(null);
+    }
+});
+
 // ---------- Giao diện và nút chạy thử ----------
 const between = (text, from, to) => {
     const start = text.indexOf(from), end = text.indexOf(to, start);

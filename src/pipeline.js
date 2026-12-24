@@ -14,7 +14,7 @@ import {coverSub} from './subswap.js';
 import {commentReels} from './fbComment.js';
 import {loadLinks} from './affLinks.js';
 import {runJob} from './jobQueue.js';
-import {getDayPlan, saveDayPlan, skipPast, dayPlanVersion} from './dayPlan.js';
+import {getDayPlan, saveDayPlan, skipPast, dayPlanVersion, onDayPlanChange} from './dayPlan.js';
 
 const DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
 const DAY_MS = 86_400_000;
@@ -178,6 +178,10 @@ export class Pipeline {
         this.subDir = path.join(this.cfg.dataDir, 'subswap');
         this.#emitStats();
         log('RUN', `▶️ Bắt đầu | đã có ${this.ids.size} id trong lịch sử`);
+        const off = onDayPlanChange(() => { // BUG-007: đổi bảng tổng → hiện lịch mới ngay, kể cả đang crawl/đăng
+            this.#next('post');
+            this.#savePlan();
+        });
         try {
             this.ctx = await this.io.openChrome(this.cfg);
             this.ctx.on('close', () => {
@@ -192,7 +196,10 @@ export class Pipeline {
                 await this.#notify(`❌ App dừng do lỗi:\n${err.message}`);
             }
         } finally {
+            off();
             this.running = false;
+            this.plan = this.plan.filter(e => e.status !== 'pending'); // chỉ bỏ khỏi màn hình, dayplan.json giữ để Bắt đầu lại
+            this.#savePlan();
             await this.ctx?.close().catch(() => {});
             setStep(0, 'idle');
             log('RUN', '⏹️ Đã dừng');

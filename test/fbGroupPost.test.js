@@ -8,6 +8,7 @@ import {keepWaiting, Pipeline} from '../src/pipeline.js';
 import {bus} from '../src/logger.js';
 import {groupRun, loadPost, checkGroupConfig, groupGap, runRound, exclusiveRound, testRound, stopTestRound, GroupScheduler} from '../src/fbGroupPost.js';
 import {runJob} from '../src/jobQueue.js';
+import {setDayConfig} from '../src/dayPlan.js';
 
 const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); };
 // Việc khác đang giữ hàng đợi chung (FEAT-029 BR-7) cho tới khi gọi release()
@@ -345,6 +346,35 @@ test('exclusiveRound: việc khác đang giữ hàng đợi chung → chưa đă
     }
     await Promise.all([busy.done, round]);
     assert.equal(opened, 1);
+});
+
+test('BUG-007 TC-8, TC-11, AC-3 lịch group: đang đăng dở mà đổi giờ sau → phát lịch mới ngay; đã Dừng → không phát nữa', async () => {
+    const cfg = cfgOf(1, {dayHours: '9=group,16=group'});
+    let fail;
+    const s = new GroupScheduler(cfg, {now: () => at(16, 9), rand: () => 0, openCtx: () => new Promise((_, reject) => { fail = reject; })});
+    const emits = [];
+    const listener = list => emits.push(list.map(e => [new Date(e.at).getHours(), e.status]));
+    bus.on('groupPlan', listener);
+    const run = s.start();
+    try {
+        await flush();
+        assert.ok(fail, 'đang đăng dở');
+        setDayConfig({...cfg, dayHours: '9=group,16=tiktok,18=group'});
+        assert.deepEqual(emits.at(-1), [[9, 'pending'], [18, 'pending']]);
+        assert.equal(s.running, true);
+        s.stop();
+        fail(new Error('dừng test'));
+        await run;
+        const count = emits.length;
+        setDayConfig({...cfg, dayHours: '20=group'});
+        assert.equal(emits.length, count);
+    } finally {
+        s.stop();
+        fail?.(new Error('dừng test'));
+        await run;
+        bus.off('groupPlan', listener);
+        setDayConfig(null);
+    }
 });
 
 test('keepWaiting: tới mốc / Dừng / đổi lịch thì thôi chờ; FEAT-029: không còn chờ cờ group riêng', () => {

@@ -20,25 +20,25 @@ export const humanKinds = cfg => [
 ].filter(Boolean);
 
 // T-24, T-25: các giờ còn lại hôm nay (BR-4). Việc ưu tiên: phút ngẫu nhiên trong [max(giờ, trước + 30 phút, now), giờ:59];
-// giờ Trống: 1 phiên lướt loại ngẫu nhiên. keep = mục giữ nguyên (chiếm giờ của nó, làm mốc "trước").
+// giờ Trống: 1 phiên lướt loại ngẫu nhiên. keep = mục giữ nguyên (làm mốc "trước").
+// BUG-007: giờ có mục đã chạy vẫn nhận việc vừa đổi (khác loại đã chạy); còn mục chưa chạy hoặc đổi sang Trống thì không thêm.
 export function planToday(hours, kinds, now, rand = Math.random, keep = []) {
     const first = new Date(now).getHours();
-    const kept = new Map(keep.map(e => [hourOf(e), e]));
     const out = keep.filter(e => hourOf(e) < first);
     let prev = Math.max(-Infinity, ...out.filter(isPriority).map(e => e.at));
     for (let h = first; h < 24; h++) {
-        const old = kept.get(h);
-        if (old) {
-            out.push(old);
-            if (isPriority(old)) prev = Math.max(prev, old.at);
-            continue;
-        }
+        const old = keep.filter(e => hourOf(e) === h);
+        out.push(...old);
+        prev = Math.max(prev, ...old.filter(isPriority).map(e => e.at));
+        let kind = hours[h];
+        if (old.length && (!kind || old.some(e => e.status === 'pending' || e.kind === kind))) continue;
         const start = new Date(now).setHours(h, 0, 0, 0);
         const last = start + HOUR_MS - 60_000;
-        let kind = hours[h];
         let from = Math.max(start, now);
-        if (kind) from = Math.max(from, prev + GAP_MS);
-        else if (kinds.length) kind = kinds[Math.floor(rand() * kinds.length)];
+        if (kind) {
+            const spaced = Math.max(from, prev + GAP_MS);
+            from = old.length ? Math.max(from, Math.min(spaced, last)) : spaced; // việc vừa đổi không tràn khỏi giờ của nó
+        } else if (kinds.length) kind = kinds[Math.floor(rand() * kinds.length)];
         else continue;
         const at = from + Math.floor(rand() * Math.max(0, last - from));
         if (DAY_JOBS[kind]) prev = at;
@@ -79,7 +79,7 @@ export function followTurns(cfg, day, saved, rand = Math.random) {
     return {day, turns: lo + Math.floor(rand() * (hi - lo + 1))};
 }
 
-let state = null; // {file, key, entries, follow} — mọi bộ lịch dùng chung đúng các object này
+let state = null; // {file, key, entries, follow, dropped} — mọi bộ lịch dùng chung đúng các object này; dropped chỉ ở bộ nhớ
 let live = null;  // cấu hình mới nhất (main gọi setDayConfig khi lưu) → bộ lịch giữ cfg cũ vẫn ra cùng một lịch
 
 let version = 0;  // tăng khi bảng tổng / loại lướt đổi → bộ lịch đang ngủ thôi chờ, lấy lại lượt sớm nhất (AC-2)
@@ -137,7 +137,10 @@ export function getDayPlan(cfg, now = Date.now(), rand = Math.random) {
     const valid = e => e.start >= today && (e.status !== 'pending'
         || (isPriority(e) ? hours[hourOf(e)] === e.kind : !hours[hourOf(e)] && free(e)));
     const old = state?.file === file ? state : saved;
-    let keep = (old?.entries ?? []).filter(valid);
+    // BUG-007: đổi việc rồi đổi lại trong giờ → lấy lại đúng mục cũ, vì nó có thể đang chạy dở (hẹn mục mới là đăng hai lần)
+    const back = (old?.dropped ?? []).filter(e => e.start >= today && e.end > now && hours[hourOf(e)] === e.kind);
+    let keep = [...(old?.entries ?? []).filter(valid), ...back];
+    const dropped = [...(old?.entries ?? []), ...(old?.dropped ?? [])].filter(e => isPriority(e) && e.end > now && !keep.includes(e));
     let slots = hours;
     let follow = old?.follow; // ô tích tắt vẫn nhớ số lượt đã bốc → bật lại không bốc thêm (BR-3)
     if (window) {
@@ -147,7 +150,7 @@ export function getDayPlan(cfg, now = Date.now(), rand = Math.random) {
         keep = keep.filter(e => e.status !== 'pending' || !picked.includes(hourOf(e))); // phiên lướt nhường giờ cho follow
         slots = hours.map((kind, h) => (picked.includes(h) ? 'follow' : kind));
     }
-    state = {file, key, entries: planToday(slots, kinds, now, rand, keep).sort((a, b) => a.at - b.at), follow};
+    state = {file, key, entries: planToday(slots, kinds, now, rand, keep).sort((a, b) => a.at - b.at), follow, dropped};
     saveDayPlan();
     return state.entries;
 }

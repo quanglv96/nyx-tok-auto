@@ -694,6 +694,46 @@ test('FEAT-029 TC-28 lịch group: đang chờ lượt 15:00, 09:30 thêm giờ 
 
 
 
+test('BUG-007 TC-10…TC-13, AC-3, AC-4 Pipeline: đổi giờ lúc đang đăng → phát lịch ngay; Dừng → bỏ việc chưa chạy; Bắt đầu lại → hiện lại đúng giờ', async t => {
+    let release;
+    await withPipeline(t, day(17, 9), {dayHours: '9=post,16=post', delayMinutes: 5}, async ({p, plans, advance}) => {
+        const shown = () => plans.at(-1).map(e => [new Date(e.at).getHours(), e.status]);
+        try {
+            await advance(1000);
+            assert.ok(release, 'đang đăng dở');
+            setDayConfig({...p.cfg, dayHours: '9=post,16=tiktok,18=post'});
+            assert.deepEqual(shown(), [[9, 'pending'], [18, 'pending']]); // TC-10
+            assert.equal(p.running, true);
+            release();
+            await advance(1000);
+            assert.deepEqual(shown(), [[9, 'done'], [18, 'pending']], 'lượt đang đăng không bị ngắt');
+            const planned = plans.at(-1)[1].at;
+
+            p.stop();
+            await advance(1000);
+            assert.deepEqual(shown(), [[9, 'done']]); // TC-12
+            const count = plans.length;
+            setDayConfig({...p.cfg, dayHours: '9=post,18=post'});
+            assert.equal(plans.length, count); // TC-11
+
+            const again = p.start();
+            await advance(0);
+            assert.deepEqual(shown(), [[9, 'done'], [18, 'pending']]); // TC-13
+            assert.equal(plans.at(-1)[1].at, planned);
+            p.stop();
+            await advance(1000);
+            await again;
+        } finally {
+            setDayConfig(null);
+        }
+    }, p => {
+        fakeVideos(p);
+        const {ctx} = p;
+        p.io.openChrome = async () => ({...ctx, close: async () => {}});
+        p.io.uploadToFacebook = () => new Promise(r => { release = r; });
+    }, p => p.start());
+});
+
 test('version: newer + sameShell', async () => {
     const {newer, sameShell} = await import('../src/version.js');
     assert.ok(newer('1.0.10', '1.0.9'));
