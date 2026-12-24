@@ -94,7 +94,7 @@ const defaults = () => ({
     // Follow TikTok (src/tiktokFollow.js, FEAT-030): chạy khi lịch tab Đăng TikTok đang chạy, bằng Chrome Douyin
     tiktokFollowEnabled: false,
     tiktokFollowKeyword: '1000 flow',    // từ khoá trang tìm người dùng
-    tiktokFollowCount: '3-5',            // số người mỗi lượt (random trong khoảng)
+    tiktokFollowCount: '5-20',           // số người mỗi lượt (random trong khoảng)
     tiktokFollowTurns: '1-2',            // số lượt mỗi ngày (random một lần / ngày)
     tiktokFollowHours: '08:00-23:00',    // app tự bốc giờ Trống trong khoảng này
 });

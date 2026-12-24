@@ -10,6 +10,7 @@ import {TiktokScheduler} from '../src/tiktokSchedule.js';
 import {parseCount} from '../src/fbComment.js';
 import {runJob} from '../src/jobQueue.js';
 import {bus} from '../src/logger.js';
+import {sendTelegram} from '../src/telegram.js';
 
 const VW = 1520;
 const VH = 800;
@@ -157,6 +158,7 @@ function fakeTiktok(people, {shown = 99, onClick = card => { card.text = 'Đang 
     return {web, page, run};
 }
 const strangers = n => Array.from({length: n}, (_, i) => [`user.${i}`, 'Follow']);
+const doneNote = (count, need) => `✅ Xong lượt Follow TikTok\nĐã follow: ${count}/${need} người`;
 
 test('FEAT-030 TC-1 khoảng 3-5 → follow đúng 3 đến 5 người khác nhau, ghi lịch sử, mở đúng trang tìm kiếm', async () => {
     for (const [rand, n] of [[0, 3], [0.5, 4], [0.999, 5]]) {
@@ -174,7 +176,7 @@ test('FEAT-030 TC-2 cần 5, cuộn hết chỉ có 2 → follow 2, cuộn có g
     const {web, run} = fakeTiktok(strangers(2), {shown: 1});
     assert.deepEqual(await run({tiktokFollowCount: '5'}), {count: 2, reason: null});
     assert.equal(web.scrolls, 5);
-    assert.deepEqual(web.notes, []);
+    assert.deepEqual(web.notes, [doneNote(2, 5)]);
 });
 
 test('FEAT-030 TC-3 không có kết quả → 0 người, log cảnh báo', async () => {
@@ -241,7 +243,7 @@ test('FEAT-030 TC-26 người 1 không đổi, người 2 đổi, người 3 kh�
     }, shown: 8});
     assert.deepEqual(await run({tiktokFollowCount: '3'}), {count: 3, reason: null});
     assert.deepEqual(web.clicks, ['user.0', 'user.1', 'user.2', 'user.3', 'user.4']);
-    assert.deepEqual(web.notes, []);
+    assert.deepEqual(web.notes, [doneNote(3, 3)]);
 });
 
 test('FEAT-030 TC-12 Dừng sau người thứ 1 → không bấm người thứ 2', async () => {
@@ -266,6 +268,58 @@ test('FEAT-030 TC-23 blockedReason: khung captcha đang hiển thị → có lý
         globalThis.document = {querySelectorAll: () => els};
         assert.equal(await blockedReason(page), expected);
     }
+});
+
+// ---------- FEAT-034: tin báo cuối lượt và tiêu đề Telegram ----------
+test('FEAT-034 TC-1 follow đủ người → đúng 1 tin ghi số đã follow trên số cần', async () => {
+    const {web, run} = fakeTiktok(strangers(8));
+    await run({tiktokFollowCount: '4'});
+    assert.deepEqual(web.notes, ['✅ Xong lượt Follow TikTok\nĐã follow: 4/4 người']);
+});
+
+test('FEAT-034 TC-2 không có ai để follow → 1 tin ghi 0 người', async () => {
+    const {web, run} = fakeTiktok([]);
+    await run({tiktokFollowCount: '4'});
+    assert.deepEqual(web.notes, [doneNote(0, 4)]);
+});
+
+test('FEAT-034 TC-3 bấm Dừng sau 2 người → 1 tin ghi 2 người', async () => {
+    const {web, run} = fakeTiktok(strangers(8));
+    await run({tiktokFollowCount: '4'}, {isRunning: () => web.clicks.length < 2});
+    assert.deepEqual(web.notes, [doneNote(2, 4)]);
+});
+
+test('FEAT-034 TC-4 captcha sau khi follow 1 người → chỉ 1 tin "Dừng lượt" có số người, không có tin "Xong"', async () => {
+    const {web, run} = fakeTiktok(strangers(8), {onClick: (card, w) => {
+        if (w.clicks.length === 1) card.text = 'Đang Follow';
+        else w.captcha = true;
+    }});
+    assert.equal((await run({tiktokFollowCount: '4'})).count, 1);
+    assert.deepEqual(web.notes, ['⛔ Dừng lượt Follow TikTok\nLý do: TikTok hiện captcha\nĐã follow: 1 người']);
+});
+
+test('FEAT-034 góp ý PMO #8: mặc định mỗi lượt follow 5-20 người, khoảng tự nhập vẫn được giữ', async () => {
+    for (const [count, rand, n] of [['', 0, 5], ['', 0.999, 20], ['5-20', 0.999, 20], ['3-5', 0.999, 5]]) {
+        const {web, run} = fakeTiktok(strangers(30), {shown: 10});
+        assert.deepEqual(await run({tiktokFollowCount: count}, {rand: () => rand}), {count: n, reason: null});
+        assert.equal(new Set(web.clicks).size, n);
+        assert.deepEqual(web.notes, [doneNote(n, n)]);
+    }
+    assert.match(src('config.js'), /tiktokFollowCount: '5-20'/);
+    assert.ok(src('index.html').includes('id="tiktokFollowCount" placeholder="5-20"'));
+});
+
+test('FEAT-034 TC-5 TC-6 tin Telegram mở đầu bằng [NTT Auto]; thiếu token hoặc admin → false, không gọi mạng', async t => {
+    const sent = [];
+    t.mock.method(globalThis, 'fetch', async (url, {body}) => {
+        sent.push(JSON.parse(body));
+        return {json: async () => ({ok: true, result: {}})};
+    });
+    assert.equal(await sendTelegram({telegramToken: '', telegramAdmin: '1'}, 'x'), false);
+    assert.equal(await sendTelegram({telegramToken: 'gia', telegramAdmin: ' '}, 'x'), false);
+    assert.equal(sent.length, 0);
+    assert.equal(await sendTelegram({telegramToken: 'gia', telegramAdmin: '1'}, 'Nội dung'), true);
+    assert.deepEqual(sent, [{chat_id: '1', text: '[NTT Auto]\nNội dung'}]);
 });
 
 // ---------- Lịch ngày ----------

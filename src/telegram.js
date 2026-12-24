@@ -1,4 +1,4 @@
-// Gửi thông báo admin qua Telegram bot. Mọi tin đều có tiêu đề [TIKTOK].
+// Gửi thông báo admin qua Telegram bot. Mọi tin đều có tiêu đề [NTT Auto].
 const chatCache = new Map();
 
 async function api(token, method, body) {
@@ -34,6 +34,6 @@ export async function sendTelegram(cfg, text) {
     const token = cfg.telegramToken?.trim();
     const admin = cfg.telegramAdmin?.trim();
     if (!token || !admin) return false;
-    await api(token, 'sendMessage', {chat_id: await resolveChatId(token, admin), text: `[TIKTOK]\n${text}`});
+    await api(token, 'sendMessage', {chat_id: await resolveChatId(token, admin), text: `[NTT Auto]\n${text}`});
     return true;
 }

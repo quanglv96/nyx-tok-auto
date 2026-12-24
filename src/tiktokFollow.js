@@ -9,7 +9,7 @@ import {humanClick} from './human.js';
 const TAG = 'FOLLOW';
 const HISTORY_FILE = 'followed_users.json';
 const DEFAULT_KEYWORD = '1000 flow';
-const DEFAULT_COUNT = [3, 5];
+const DEFAULT_COUNT = [5, 20];
 const LABELS = ['Follow', 'Follow lại', 'Follow back']; // BR-4: chỉ bấm nút có đúng chữ này
 const MAX_SCROLLS = 5;
 const MAX_FAILS = 2;    // BR-6: số người liên tiếp bấm mà nút không đổi
@@ -113,7 +113,7 @@ async function betweenUsers(isRunning) {
     while (isRunning() && Date.now() < end) await sleep(500);
 }
 
-// Một lượt follow → {count, reason}; reason khác null = TikTok chặn, đã gửi 1 tin qua notify (BR-6)
+// Một lượt follow → {count, reason}; reason khác null = TikTok chặn. Mỗi lượt gửi đúng 1 tin qua notify: dừng hoặc xong
 export async function followUsers(ctx, cfg, {
     notify = async () => {}, isRunning = () => true, rand = Math.random,
     click = humanClick, wait = betweenUsers, stepMs = STEP_DELAY_MS,
@@ -160,6 +160,7 @@ export async function followUsers(ctx, cfg, {
             if (reason) return await stop(reason);
         }
         logOk(TAG, `Xong lượt follow: ${count}/${need} người`);
+        await notify(`✅ Xong lượt Follow TikTok\nĐã follow: ${count}/${need} người`);
         return {count, reason: null};
     } finally {
         await page.close().catch(() => {});
