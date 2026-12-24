@@ -53,10 +53,11 @@ test('FEAT-031 AC-1 postDouyin báo vlog/product và localizeOne chuyển tiếp
     const io = {fetchVideo: async (ctx, aweme) => ({file: 'v.mp4', aweme}), verifyDownload: async () => {},
         findCaptions: async () => null, vietSub: async (ff, input, dir, opts) => { styles.push(opts.style); return {output: null}; }};
     const dataDir = tmp();
-    const me = {cfg: {dataDir}, env: {ffmpeg: 'ff'}, running: true, store: {add() {}}, ids: {add() {}},
-        io: {douyinHeaders: async () => ({}), localizeOne: (ctx, env, aweme, opts) => localizeOne(ctx, env, aweme, {...opts, allowNoSub: false, io})}};
+    const p = new TiktokScheduler({dataDir, douyinChannels: 'https://www.douyin.com/user/A', douyinKeywords: 'k'});
+    Object.assign(p, {env: {ffmpeg: 'ff'}, running: true,
+        io: {douyinHeaders: async () => ({}), localizeOne: (ctx, env, aweme, opts) => localizeOne(ctx, env, aweme, {...opts, allowNoSub: false, io})}});
     for (const kind of ['vlog', 'product']) {
-        assert.equal(await TiktokScheduler.prototype.postDouyin.call(me, {}, {secUid: 's', aweme: aw('1', 1)}, kind), false);
+        assert.equal(await p.postDouyin({}, {secUid: 's', aweme: aw('1', 1)}, kind), false);
     }
     assert.deepEqual(styles, ['vlog', 'product']);
 });

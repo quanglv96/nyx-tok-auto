@@ -5,13 +5,14 @@ import path from 'path';
 import {log, logOk, logWarn} from './logger.js';
 import {parseCount} from './fbComment.js';
 import {humanClick} from './human.js';
+import {shuffle} from './pipeline.js';
 
 const TAG = 'FOLLOW';
 const HISTORY_FILE = 'followed_users.json';
 const DEFAULT_KEYWORD = '1000 flow';
 const DEFAULT_COUNT = [5, 20];
 const LABELS = ['Follow', 'Follow lại', 'Follow back']; // BR-4: chỉ bấm nút có đúng chữ này
-const MAX_SCROLLS = 5;
+const MAX_SCROLLS = 15;
 const MAX_FAILS = 2;    // BR-6: số người liên tiếp bấm mà nút không đổi
 const LABEL_CHECKS = 5; // số lần đọc lại chữ trên nút sau khi bấm
 const STEP_DELAY_MS = 4000;
@@ -136,10 +137,13 @@ export async function followUsers(ctx, cfg, {
         let reason = await blockedReason(page);
         if (reason) return await stop(reason);
         const history = loadFollowed(cfg.dataDir);
-        const users = await collectUsers(page, need, history, opts);
+        // FEAT-035 BR-1, BR-3: gom dư rồi chọn ngẫu nhiên đủ số cần; người lỗi không được bù (BR-4)
+        const found = await collectUsers(page, Math.max(Math.ceil(need * 1.25), need + 3), history, opts);
+        const users = shuffle(found, rand).slice(0, need);
         reason = await blockedReason(page); // captcha có thể hiện lúc cuộn
         if (reason) return await stop(reason);
-        if (!users.length) logWarn(TAG, 'Không thấy người nào chưa follow trên trang tìm kiếm');
+        if (users.length) log(TAG, `👥 Đã gom ${found.length} người chưa follow, chọn ngẫu nhiên ${users.length} người`);
+        else logWarn(TAG, 'Không thấy người nào chưa follow trên trang tìm kiếm');
         let fails = 0;
         for (const [i, user] of users.entries()) {
             if (i) await wait(isRunning);
@@ -150,7 +154,6 @@ export async function followUsers(ctx, cfg, {
                 saveFollowed(cfg.dataDir, history);
                 fails = 0;
                 log(TAG, `➕ Đã follow @${user} (${++count}/${need})`);
-                if (count >= need) break;
                 continue;
             }
             logWarn(TAG, `Chưa follow được @${user}`);

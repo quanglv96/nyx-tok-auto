@@ -9,7 +9,7 @@ import {followTurns, followWindow, getDayPlan, pickFollowHours, saveDayPlan, set
 import {TiktokScheduler} from '../src/tiktokSchedule.js';
 import {parseCount} from '../src/fbComment.js';
 import {runJob} from '../src/jobQueue.js';
-import {bus} from '../src/logger.js';
+import {bus, log} from '../src/logger.js';
 import {sendTelegram} from '../src/telegram.js';
 
 const VW = 1520;
@@ -175,7 +175,7 @@ test('FEAT-030 TC-1 khoảng 3-5 → follow đúng 3 đến 5 người khác nha
 test('FEAT-030 TC-2 cần 5, cuộn hết chỉ có 2 → follow 2, cuộn có giới hạn, không lỗi', async () => {
     const {web, run} = fakeTiktok(strangers(2), {shown: 1});
     assert.deepEqual(await run({tiktokFollowCount: '5'}), {count: 2, reason: null});
-    assert.equal(web.scrolls, 5);
+    assert.equal(web.scrolls, 15);
     assert.deepEqual(web.notes, [doneNote(2, 5)]);
 });
 
@@ -197,7 +197,7 @@ test('FEAT-030 TC-4 bấm Follow làm trang chuyển sang hồ sơ → mở lạ
         w.url = `https://www.tiktok.com/@${card.user}`;
     }});
     assert.equal((await run({tiktokFollowCount: '3'})).count, 3);
-    assert.deepEqual(web.clicks, ['user.0', 'user.1', 'user.2']);
+    assert.deepEqual(web.clicks.toSorted(), ['user.0', 'user.1', 'user.2']);
     assert.equal(web.opened.length, 4);
 });
 
@@ -207,8 +207,8 @@ test('FEAT-030 TC-5 chỉ bấm nút "Follow", "Follow lại", "Follow back"; b�
     web.dir = tmp();
     saveFollowed(web.dir, {old: '2026-12-01T00:00:00.000Z'});
     assert.equal((await run({tiktokFollowCount: '5'})).count, 3);
-    assert.deepEqual(web.clicks, ['c', 'd', 'f']);
-    assert.deepEqual(Object.keys(loadFollowed(web.dir)), ['old', 'c', 'd', 'f']);
+    assert.deepEqual(web.clicks.toSorted(), ['c', 'd', 'f']);
+    assert.deepEqual(Object.keys(loadFollowed(web.dir)), ['old', ...web.clicks]);
 });
 
 test('FEAT-030 lịch sử hỏng → coi như rỗng, vẫn follow', async () => {
@@ -237,20 +237,20 @@ test('FEAT-030 TC-10 nút không đổi trạng thái 2 người liên tiếp �
     assert.deepEqual(loadFollowed(web.dir), {});
 });
 
-test('FEAT-030 TC-26 người 1 không đổi, người 2 đổi, người 3 không đổi → không dừng, lấy người khác bù cho đủ', async () => {
-    const {web, run} = fakeTiktok(strangers(8), {onClick: card => {
-        if (!['user.0', 'user.2'].includes(card.user)) card.text = 'Đang Follow';
-    }, shown: 8});
-    assert.deepEqual(await run({tiktokFollowCount: '3'}), {count: 3, reason: null});
-    assert.deepEqual(web.clicks, ['user.0', 'user.1', 'user.2', 'user.3', 'user.4']);
-    assert.deepEqual(web.notes, [doneNote(3, 3)]);
+test('FEAT-030 TC-26 người 1 không đổi, người 2 đổi, người 3 không đổi → không dừng, không lấy người khác bù (FEAT-035 BR-4)', async () => {
+    const {web, run} = fakeTiktok(strangers(8), {onClick: (card, w) => {
+        if (w.clicks.length === 2) card.text = 'Đang Follow';
+    }});
+    assert.deepEqual(await run({tiktokFollowCount: '3'}), {count: 1, reason: null});
+    assert.equal(web.clicks.length, 3);
+    assert.deepEqual(web.notes, [doneNote(1, 3)]);
 });
 
 test('FEAT-030 TC-12 Dừng sau người thứ 1 → không bấm người thứ 2', async () => {
     let running = true;
     const {web, run} = fakeTiktok(strangers(5), {onClick: card => { card.text = 'Đang Follow'; running = false; }});
     assert.deepEqual(await run({tiktokFollowCount: '3'}, {isRunning: () => running}), {count: 1, reason: null});
-    assert.deepEqual(web.clicks, ['user.0']);
+    assert.equal(web.clicks.length, 1);
 
     running = true;
     const late = fakeTiktok(strangers(5));
@@ -320,6 +320,259 @@ test('FEAT-034 TC-5 TC-6 tin Telegram mở đầu bằng [NTT Auto]; thiếu tok
     assert.equal(sent.length, 0);
     assert.equal(await sendTelegram({telegramToken: 'gia', telegramAdmin: '1'}, 'Nội dung'), true);
     assert.deepEqual(sent, [{chat_id: '1', text: '[NTT Auto]\nNội dung'}]);
+});
+
+// ---------- FEAT-035: gom dư rồi chọn ngẫu nhiên ----------
+const captureLogs = t => {
+    const logs = [];
+    const on = e => logs.push(e.msg);
+    bus.on('log', on);
+    t.after(() => bus.off('log', on));
+    return logs;
+};
+
+test('FEAT-035 TC-1 cần 12, trang có 20 → gom 15, follow 12 người khác nhau trong nhóm, không theo thứ tự trang', async t => {
+    const logs = captureLogs(t);
+    const {web, run} = fakeTiktok(strangers(20), {shown: 5});
+    assert.deepEqual(await run({tiktokFollowCount: '12'}, {rand: () => 0}), {count: 12, reason: null});
+    const pool = strangers(15).map(([user]) => user);
+    assert.equal(new Set(web.clicks).size, 12);
+    assert.ok(web.clicks.every(u => pool.includes(u)));
+    assert.notDeepEqual(web.clicks, pool.slice(0, 12));
+    assert.ok(logs.some(m => m.includes('Đã gom 15 người chưa follow, chọn ngẫu nhiên 12 người')));
+});
+
+test('FEAT-035 TC-2 TC-3 ngưỡng gom 1→4, 5→8, 12→15, 13→17, 20→25: thiếu 1 người thì cuộn tiếp, đủ thì thôi', async () => {
+    for (const [need, pool] of [[1, 4], [5, 8], [12, 15], [13, 17], [20, 25]]) {
+        for (const shown of [pool, pool - 1, need]) {
+            const {web, run} = fakeTiktok(strangers(60), {shown});
+            await run({tiktokFollowCount: String(need)});
+            assert.equal(web.scrolls, Math.ceil(pool / shown) - 1, `cần ${need}, có sẵn ${shown}`);
+            assert.equal(web.clicks.length, need);
+        }
+    }
+});
+
+test('FEAT-035 TC-4 TC-5 trang không thêm người → cuộn đúng 15 lần; có 13 follow 12, có 9 follow 9', async () => {
+    for (const [have, count] of [[13, 12], [9, 9]]) {
+        const {web, run} = fakeTiktok(strangers(have));
+        assert.deepEqual(await run({tiktokFollowCount: '12'}), {count, reason: null});
+        assert.equal(web.scrolls, 15);
+        assert.deepEqual(web.notes, [doneNote(count, 12)]);
+    }
+});
+
+test('FEAT-035 TC-6 người đã follow trước đây không được tính vào ngưỡng', async () => {
+    const {web, run} = fakeTiktok(strangers(30), {shown: 15});
+    web.dir = tmp();
+    saveFollowed(web.dir, {'user.0': '2026-12-01T00:00:00.000Z'});
+    await run({tiktokFollowCount: '12'});
+    assert.equal(web.scrolls, 1);
+    assert.ok(!web.clicks.includes('user.0'));
+});
+
+test('FEAT-035 TC-7 1 trong 12 người follow lỗi → bấm đúng 12 người, tin cuối lượt 11/12', async () => {
+    const {web, run} = fakeTiktok(strangers(20), {onClick: (card, w) => { if (w.clicks.length !== 4) card.text = 'Đang Follow'; }});
+    assert.deepEqual(await run({tiktokFollowCount: '12'}), {count: 11, reason: null});
+    assert.equal(web.clicks.length, 12);
+    assert.deepEqual(web.notes, [doneNote(11, 12)]);
+});
+
+// ---------- FEAT-035: canh kẹt khi xử lý video ----------
+const MIN = 60_000;
+const hang = () => new Promise(() => {});
+// Lịch thật, đồng hồ giả; localize(id, opts, lần thứ mấy) thay localizeOne
+function watched(t, localize, {kind, videos = 6, io = {}} = {}) {
+    t.mock.timers.enable({apis: ['setTimeout']});
+    const w = {logs: captureLogs(t), killed: [], notes: [], posts: [], seen: []};
+    const p = w.p = new TiktokScheduler({dataDir: tmp(), douyinChannels: 'https://www.douyin.com/user/A', douyinKeywords: 'k1,k2'},
+        {openCtx: async () => 'dctx', getEnv: async () => ({}), kill: c => { w.killed.push(c); w.onKill?.(c); }, rand: () => 0, kind});
+    Object.assign(p.io, {
+        cachedSearch: async () => Array.from({length: videos}, (_, i) => ({aweme_id: `100${i}`, create_time: 1, video: {}})),
+        douyinHeaders: async () => ({}),
+        localizeOne: (ctx, env, {aweme_id: id}, opts) => { w.seen.push(id); return localize(id, opts, w.seen.length); },
+        uploadToTiktok: async (_, file) => { w.posts.push(file); },
+        sendTelegram: async (_, text) => { w.notes.push(text); },
+        ...io,
+    });
+    w.pass = async ms => { t.mock.timers.tick(ms); await tick(); };
+    w.slot = async () => {
+        p.running = true;
+        w.run = p.runSlot({start: at(21)}, 1);
+        await tick();
+    };
+    return w;
+}
+const stall = (id, o) => {
+    o.onChild(`p${id}`);
+    o.onProgress('OCR 45%');
+    return hang();
+};
+const output = async id => ({output: path.join(os.tmpdir(), `ntt-none-${id}.mp4`)});
+
+test('FEAT-035 TC-10 TC-15 kẹt 30 phút → kill, làm lại với video khác; kẹt lần 2 → bỏ khung, đúng 1 tin nêu bước kẹt', async t => {
+    const w = watched(t, stall);
+    await w.slot();
+    await w.pass(30 * MIN - 1);
+    assert.deepEqual([w.seen.length, w.killed.length], [1, 0]);
+    await w.pass(1);
+    assert.deepEqual([w.seen.length, w.notes.length], [2, 0]);
+    assert.ok(w.logs.some(m => /Kẹt 30 phút.*OCR 45%/.test(m)));
+    await w.pass(30 * MIN);
+    assert.equal(await w.run, false);
+    assert.equal(new Set(w.seen).size, 2);
+    assert.deepEqual(w.killed, w.seen.map(id => `p${id}`));
+    assert.equal(w.notes.length, 1);
+    assert.match(w.notes[0], /Bỏ khung[\s\S]*Kẹt 30 phút.*OCR 45%/);
+    assert.equal(w.posts.length, 0);
+});
+
+test('FEAT-035 TC-11 kẹt lúc lấy thông tin video (không có tiến trình con) → vẫn chuyển video khác; về muộn thì không xử lý video cũ', async t => {
+    const late = [];
+    const w = watched(t, output, {io: {
+        cachedSearch: async () => [{aweme_id: '1', create_time: 1}, {aweme_id: '2', create_time: 1}],
+        fetchDetail: (_, {awemeId}) => (awemeId === '1' ? new Promise(r => late.push(r)) : Promise.resolve({video: {}})),
+    }});
+    await w.slot();
+    await w.pass(30 * MIN);
+    assert.equal(await w.run, true);
+    late[0]({video: {}});
+    await tick();
+    assert.deepEqual([w.seen, w.killed, w.posts.length], [['2'], [], 1]);
+});
+
+test('FEAT-035 TC-12 TC-14 tiến độ lặp y hệt hoặc log của việc khác không tính là tiến độ; log SUB thì có', async t => {
+    let opts;
+    const w = watched(t, (id, o) => { opts = o; return stall(id, o); });
+    await w.slot();
+    await w.pass(20 * MIN);
+    log('SUB', 'dịch xong');
+    await w.pass(20 * MIN);
+    assert.equal(w.seen.length, 1);
+    log('FOLLOW', 'Đã follow @a');
+    opts.onProgress('OCR 45%');
+    await w.pass(10 * MIN);
+    assert.equal(w.seen.length, 2);
+    assert.ok(w.logs.some(m => /Kẹt 30 phút.*dịch xong/.test(m)));
+    w.p.stop();
+    await w.pass(30 * MIN); // bước treo cả khi đã Dừng → bộ canh vẫn thoát, không để sót bộ nghe log sang ca sau
+    assert.equal(await w.run, false);
+    assert.deepEqual([w.seen.length, w.notes.length], [2, 0]);
+});
+
+test('FEAT-035 TC-13 TC-22 tiến độ đổi ngay trước hạn → không bị dừng; xong thì không sót hẹn giờ hay bộ nghe log', async t => {
+    let opts, finish;
+    const w = watched(t, (id, o) => { opts = o; return new Promise(r => { finish = () => r(output(id)); }); });
+    const before = bus.listenerCount('log');
+    await w.slot();
+    for (let i = 1; i <= 6; i++) {
+        await w.pass(30 * MIN - 1);
+        opts.onProgress(`OCR ${i}%`);
+    }
+    assert.equal(bus.listenerCount('log'), before + 1);
+    finish();
+    assert.equal(await w.run, true);
+    assert.equal(bus.listenerCount('log'), before);
+    w.p.child = 'việc sau';
+    await w.pass(60 * MIN);
+    assert.deepEqual([w.killed, w.seen.length, w.posts.length], [[], 1, 1]);
+});
+
+test('FEAT-035 TC-16 TC-18 kẹt 1 lần rồi đăng được → xong khung, không có tin bỏ khung; lượt cũ về muộn không đụng lượt mới', async t => {
+    const turns = [];
+    const w = watched(t, (id, o) => new Promise(resolve => { turns.push({id, o, resolve}); o.onChild(`p${id}`); }));
+    await w.slot();
+    await w.pass(30 * MIN);
+    const [old, next] = turns;
+    assert.equal(old.o.isRunning(), false);
+    assert.equal(next.o.isRunning(), true);
+    old.o.onChild('mở muộn');
+    old.o.onChild(null);
+    old.o.onProgress('Render 10%');
+    old.resolve(await output(old.id));
+    await tick();
+    assert.deepEqual(w.killed, [`p${old.id}`, 'mở muộn']);
+    assert.equal(w.p.child, `p${next.id}`);
+    assert.equal(w.posts.length, 0);
+    next.resolve(await output(next.id));
+    assert.equal(await w.run, true);
+    assert.equal(w.posts.length, 1);
+    assert.ok(w.posts[0].includes(next.id));
+    assert.equal(w.notes.length, 1);
+    assert.match(w.notes[0], /Đăng TikTok thành công/);
+});
+
+test('FEAT-035 TC-17 kẹt, lỗi thường, kẹt → bỏ khung ở lần kẹt thứ hai', async t => {
+    const w = watched(t, (id, o, n) => (n === 2 ? Promise.reject(new Error('lỗi thường')) : stall(id, o)));
+    await w.slot();
+    await w.pass(30 * MIN);
+    assert.equal(w.seen.length, 3);
+    await w.pass(30 * MIN);
+    assert.equal(await w.run, false);
+    assert.deepEqual([w.seen.length, w.notes.length], [3, 1]);
+    assert.match(w.notes[0], /Kẹt 30 phút/);
+});
+
+test('FEAT-035 TC-19 Test 1 luồng kẹt 2 lần → lỗi nêu bước kẹt, đúng 1 tin; kẹt 1 lần rồi hết video → không có tin', async t => {
+    const w = watched(t, stall, {kind: 'product'});
+    const run = assert.rejects(w.p.runOnce('product'), /Kẹt 30 phút.*OCR 45%/);
+    await tick();
+    await w.pass(30 * MIN);
+    await w.pass(30 * MIN);
+    await run;
+    assert.deepEqual([w.seen.length, w.notes.length], [2, 1]);
+    assert.match(w.notes[0], /Test 1 luồng[\s\S]*OCR 45%/);
+
+    t.mock.timers.reset();
+    const one = watched(t, stall, {kind: 'product', videos: 1});
+    const last = assert.rejects(one.p.runOnce('product'), /Kẹt 30 phút/);
+    await tick();
+    await one.pass(30 * MIN);
+    await last;
+    assert.deepEqual([one.seen.length, one.notes.length], [1, 0]);
+});
+
+test('FEAT-035 TC-20 bước đăng lâu hơn hạn canh → không bị dừng, chỉ gọi đăng 1 lần', async t => {
+    let uploads = 0, finish;
+    const w = watched(t, output, {io: {uploadToTiktok: () => { uploads++; return new Promise(r => { finish = r; }); }}});
+    await w.slot();
+    await w.pass(90 * MIN);
+    assert.deepEqual([uploads, w.killed.length, w.seen.length], [1, 0, 1]);
+    finish();
+    assert.equal(await w.run, true);
+    assert.equal(uploads, 1);
+});
+
+test('FEAT-035 TC-21 bấm Dừng lúc đang xử lý hoặc ngay lúc kẹt lần 1 → không chọn video mới, không có tin bỏ khung', async t => {
+    let fail;
+    const w = watched(t, (id, o) => { o.onChild('p'); return new Promise((_, reject) => { fail = reject; }); });
+    w.onKill = () => fail(new Error('bị kill'));
+    await w.slot();
+    w.p.stop();
+    assert.equal(await w.run, false);
+    assert.deepEqual([w.killed, w.seen.length, w.notes.length], [['p'], 1, 0]);
+
+    t.mock.timers.reset();
+    const s = watched(t, stall);
+    s.onKill = () => s.p.stop();
+    await s.slot();
+    await s.pass(30 * MIN);
+    assert.equal(await s.run, false);
+    assert.deepEqual([s.seen.length, s.notes.length], [1, 0]);
+});
+
+test('FEAT-035 TC-9 TC-23 log tiến độ: mỗi bước có dòng riêng, OCR 0→100% chỉ 5 dòng, đếm giây cài môi trường chỉ 1 dòng', async t => {
+    const w = watched(t, (id, o) => {
+        for (let s = 1; s <= 30; s++) o.onProgress(`Đang cài môi trường… ${s}s`);
+        for (const step of ['OCR', 'Dịch']) for (let i = 0; i <= 100; i++) o.onProgress(`${step} ${i}%`);
+        return output(id);
+    });
+    await w.slot();
+    assert.equal(await w.run, true);
+    const lines = re => w.logs.filter(m => re.test(m)).map(m => m.replace(/^.*⏳ /, ''));
+    assert.deepEqual(lines(/⏳ OCR/), ['OCR 0%', 'OCR 25%', 'OCR 50%', 'OCR 75%', 'OCR 100%']);
+    assert.equal(lines(/⏳ Dịch/).length, 5);
+    assert.deepEqual(lines(/⏳ Đang cài/), ['Đang cài môi trường… 1s']);
 });
 
 // ---------- Lịch ngày ----------

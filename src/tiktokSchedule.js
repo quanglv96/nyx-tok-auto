@@ -20,6 +20,8 @@ const DAY_MS = 86_400_000;
 const CHANNEL_CHECK_MS = 60 * 60_000; // BR-16: kiểm kênh mỗi giờ
 const TRIES = 3;                      // mỗi khung thử tối đa 3 video cùng loại
 const MAX_SEEN = 10;                  // FEAT-033 BR-15: mỗi khung xem tối đa 10 video, gồm cả FLAG/SKIP
+const STUCK_MS = 30 * 60_000;         // FEAT-035 BR-6: chừng này không có tiến độ mới = kẹt
+const MAX_STUCK = 2;                  // FEAT-035 BR-8: kẹt lần thứ 2 thì bỏ khung
 const PRODUCT_SEARCH_MAX = 20;
 const PLAN_TEXT = 'Đăng TikTok (Douyin)';
 const HUMAN_TEXT = 'Lướt TikTok';
@@ -65,6 +67,7 @@ export class TiktokScheduler {
     lastError = null; // lỗi gần nhất trong khung đang chạy → lý do bỏ khung
     lastCause = null; // lỗi gốc của lastError → runOnce ném lại, giữ được DouyinSessionError
     lastVerdict = null; // {result, score, reasons} nếu video vừa thử bị FLAG/SKIP (FEAT-033)
+    lastStuck = false; // video vừa thử bị kẹt (FEAT-035); sau tryPost còn true = bỏ vì kẹt đủ MAX_STUCK lần
     humanSlot = null; // phiên lướt TikTok hoặc lượt follow kế tiếp (1 mục trong plan)
     #lock = Promise.resolve(); // kiểm kênh và lượt đăng dùng chung Chrome Douyin → chạy tuần tự
     #wake = null;
@@ -219,10 +222,12 @@ export class TiktokScheduler {
     // Thử tối đa 3 video cùng loại (D-15) → video đã đăng, hoặc null. Lịch và nút Test 1 luồng dùng chung
     // FEAT-025 BR-2, BR-3: key (từ khoá/kênh) lỗi bị loại tới hết lượt này, lượt sau dùng lại
     // FEAT-033 BR-15: FLAG/SKIP không tính lần thử, không loại key; xem đủ MAX_SEEN video thì thôi
+    // FEAT-035 BR-7, BR-8: video kẹt cũng không tính lần thử, không loại key; kẹt lần MAX_STUCK thì thôi
     async tryPost(ctx, kind) {
         const excluded = new Set();
-        let failed = 0;
-        for (let seen = 0; failed < TRIES && this.running; seen++) {
+        let failed = 0, stuck = 0;
+        for (let seen = 0; failed < TRIES && stuck < MAX_STUCK && this.running; seen++) {
+            this.lastStuck = false;
             if (seen === MAX_SEEN) {
                 this.lastError = `đã xem ${MAX_SEEN} video, không có video đạt`;
                 this.lastCause = new Error(this.lastError);
@@ -231,7 +236,8 @@ export class TiktokScheduler {
             const pick = kind === 'vlog' ? await this.nextVlog(ctx, excluded) : await this.nextProduct(ctx, excluded);
             if (!pick) return null;
             if (await this.postDouyin(ctx, pick, kind)) return pick.aweme;
-            if (this.lastVerdict) continue;
+            stuck += Number(this.lastStuck);
+            if (this.lastVerdict || this.lastStuck) continue;
             failed++;
             excluded.add(pick.key);
         }
@@ -248,6 +254,7 @@ export class TiktokScheduler {
             const video = this.running ? await this.tryPost(await this.deps.openCtx(), kind) : null;
             if (video) return video;
             if (!this.running) throw new Error('Đã dừng');
+            if (this.lastStuck) await this.#notify(`❌ Test 1 luồng dừng: video bị kẹt ${MAX_STUCK} lần\nLý do: ${this.lastError}`);
             throw this.lastCause ?? new Error('Không còn video chưa đăng');
         } finally {
             this.running = false;
@@ -401,15 +408,18 @@ export class TiktokScheduler {
         const id = String(aweme.aweme_id);
         this.store.add(secUid, aweme, 'processing');
         this.ids.add(id, 'Douyin');
-        let info = aweme, res = null, ok = false;
+        let res = null, ok = false;
         this.lastVerdict = null;
         try {
-            // điền luôn vào aweme: video từ hàng chờ chỉ có mã + giờ, nút Test 1 luồng cần cả mô tả
-            if (!info.video) info = Object.assign(aweme, await this.io.fetchDetail(ctx, {awemeId: id}, {dataDir: this.cfg.dataDir}));
-            const headers = await this.io.douyinHeaders(ctx);
-            res = await this.io.localizeOne(ctx, this.env, info, {quality: '720', headers, dataDir: this.cfg.dataDir, cfg: this.cfg,
-                allowNoSub: kind === 'vlog', style: kind === 'vlog' ? 'vlog' : 'product', followText: this.cfg.douyinFollowText,
-                isRunning: () => this.running, onChild: p => this.child = p});
+            // FEAT-035 BR-9: chỉ canh kẹt phần lấy thông tin → tải → Việt hoá, không canh bước đăng
+            res = await this.#watch(async watched => {
+                // điền luôn vào aweme: video từ hàng chờ chỉ có mã + giờ, nút Test 1 luồng cần cả mô tả
+                if (!aweme.video) Object.assign(aweme, await this.io.fetchDetail(ctx, {awemeId: id}, {dataDir: this.cfg.dataDir}));
+                const headers = await this.io.douyinHeaders(ctx);
+                if (!watched.isRunning()) throw new Error('Đã dừng');
+                return this.io.localizeOne(ctx, this.env, aweme, {quality: '720', headers, dataDir: this.cfg.dataDir, cfg: this.cfg,
+                    allowNoSub: kind === 'vlog', style: kind, followText: this.cfg.douyinFollowText, ...watched});
+            });
             this.lastVerdict = res.verdict ?? null;
             if (!this.lastVerdict) {
                 if (!res.output) throw new Error(res.error ?? 'Không render được video');
@@ -421,6 +431,7 @@ export class TiktokScheduler {
             if (this.running) {
                 this.lastError = `${id}: ${err.message}`;
                 this.lastCause = err;
+                this.lastStuck = !!err.stuck;
                 logError(TAG, `Đăng TikTok lỗi ${this.lastError}`);
             }
         } finally {
@@ -428,7 +439,7 @@ export class TiktokScheduler {
             for (const f of [res?.file, res?.output]) if (f) fs.rmSync(f, {force: true});
             if (res?.file) fs.rmSync(res.file.replace(/\.[^.\\/]+$/, '') + '.captions.json', {force: true});
         }
-        this.store.add(secUid, info, ok ? 'posted' : 'failed');
+        this.store.add(secUid, aweme, ok ? 'posted' : 'failed');
         if (ok) {
             logOk(TAG, `✅ Đã đăng TikTok ${id}`);
             await this.#notify(`✅ Đăng TikTok thành công (${KIND_TEXT[kind]})\nID video: ${id}`);
@@ -436,6 +447,52 @@ export class TiktokScheduler {
             await this.#notify(`🚩 Video cần xem lại, không đăng (${KIND_TEXT[kind]})\nhttps://www.douyin.com/video/${id}\nLý do: ${res.error}`);
         }
         return ok;
+    }
+
+    // FEAT-035 BR-6: chạy fn({isRunning, onChild, onProgress}); STUCK_MS liền không có log DOUYIN/SUB hay tiến độ mới
+    // → kill tiến trình con và ném lỗi có stuck = true. Lượt đã bỏ về muộn không đụng tới lượt sau
+    async #watch(fn) {
+        const kill = this.deps.kill ?? (p => p.kill());
+        let ended = false, timer, expire, last = 'lấy thông tin video', progress, logged;
+        const isRunning = () => !ended && this.running;
+        const touch = text => {
+            last = text;
+            clearTimeout(timer);
+            timer = setTimeout(expire, STUCK_MS);
+        };
+        const onLog = ({msg}) => {
+            const m = /^\[[^\]]*\] \[(?:DOUYIN|SUB)\] (.*)/s.exec(msg);
+            if (m) touch(m[1]);
+        };
+        const onProgress = text => {
+            if (ended || text === progress) return;
+            progress = text;
+            // BR-5: 1 dòng log khi sang bước mới (bỏ mọi con số) hoặc qua mốc 25%
+            const mark = `${text.replace(/\d+/g, '')}${Math.floor((/(\d+)%/.exec(text)?.[1] ?? 0) / 25)}`;
+            if (mark !== logged) log(TAG, `⏳ ${text}`);
+            logged = mark;
+            touch(text);
+        };
+        const onChild = p => {
+            if (isRunning()) this.child = p;
+            else if (p) kill(p);
+        };
+        const stuck = new Promise((_, reject) => {
+            expire = () => {
+                ended = true;
+                if (this.child) kill(this.child);
+                reject(Object.assign(new Error(`Kẹt ${STUCK_MS / 60_000} phút không có tiến độ mới, bước cuối: ${last}`), {stuck: true}));
+            };
+        });
+        bus.on('log', onLog);
+        touch(last);
+        try {
+            return await Promise.race([fn({isRunning, onChild, onProgress}), stuck]);
+        } finally {
+            ended = true;
+            clearTimeout(timer);
+            bus.off('log', onLog);
+        }
     }
 
     #crawlOpts() {
