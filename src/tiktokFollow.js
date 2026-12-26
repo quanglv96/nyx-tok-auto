@@ -15,6 +15,7 @@ const SEARCH_INPUT = 'input[type="search"]:visible';
 const TAB = '[class*="tux-tabbar-item"]:visible';
 const USERS_TAB = /^\s*(Người dùng|Users)\s*$/;
 const READY_CHECKS = 30; // FEAT-038 BR-3: mỗi bước tìm kiếm chờ tối đa 30 lần × stepMs/4 = 30 giây
+const TYPE_TRIES = 3; // FEAT-038 BR-8: số lần gõ từ khoá
 const DEFAULT_KEYWORD = '1000 flows';
 const DEFAULT_COUNT = [5, 20];
 const LABELS = ['Follow', 'Follow lại', 'Follow back']; // BR-4: chỉ bấm nút có đúng chữ này
@@ -93,18 +94,41 @@ async function clickWhenReady(page, loc, name, {isRunning, click, stepMs}) {
     return isRunning() ? `không thấy ${name} sau 30 giây` : null;
 }
 
+// FEAT-038 BR-8: gõ thẳng vào ô, chỉ Enter khi ô có đúng từ khoá. null = đã Enter hoặc vừa Dừng
+async function typeKeyword(page, input, keyword, opts) {
+    const {isRunning, stepMs} = opts;
+    for (let i = 0; i < TYPE_TRIES; i++) {
+        const reason = await clickWhenReady(page, input, 'ô nhập từ khoá', opts);
+        if (reason || !isRunning()) return reason;
+        try {
+            await input.fill('', {timeout: 10_000});
+            await input.pressSequentially(keyword, {delay: 120});
+            if (await input.inputValue() === keyword) {
+                if (isRunning()) await input.press('Enter');
+                return null;
+            }
+        } catch { /* ô vừa bị vẽ lại → tính là một lần sai */ }
+        await sleep(stepMs / 4);
+    }
+    return isRunning() ? 'không nhập được từ khoá vào ô tìm kiếm' : null;
+}
+
 // FEAT-038 BR-1: từ trang chủ bấm Tìm kiếm → gõ từ khoá → Enter → tab Người dùng. null = tới danh sách hoặc vừa Dừng
 async function searchUsers(page, keyword, opts) {
     const {isRunning, stepMs} = opts;
-    let reason = await blockedReason(page);
+    const late = await page.waitForLoadState('load', {timeout: 30_000}).then(() => null, () => 'TikTok chưa tải xong sau 30 giây');
+    await sleep(stepMs);
+    if (!isRunning()) return null;
+    let reason = await blockedReason(page) || late;
     if (reason) return reason;
+    log(TAG, '✔️ TikTok đã tải xong');
     await page.keyboard.press('Escape'); // đóng popup che nút
-    reason = await clickWhenReady(page, page.locator(SEARCH_BUTTON).first(), 'nút Tìm kiếm', opts)
-        || await clickWhenReady(page, page.locator(SEARCH_INPUT).first(), 'ô nhập từ khoá', opts);
+    reason = await clickWhenReady(page, page.locator(SEARCH_BUTTON).first(), 'nút Tìm kiếm', opts);
     if (reason || !isRunning()) return reason;
-    await page.keyboard.press('Control+A');
-    await page.keyboard.type(keyword, {delay: 120});
-    await page.keyboard.press('Enter');
+    log(TAG, '✔️ Đã mở tìm kiếm');
+    reason = await typeKeyword(page, page.locator(SEARCH_INPUT).first(), keyword, opts);
+    if (reason || !isRunning()) return reason;
+    log(TAG, `✔️ Đã nhập từ khoá "${keyword}"`);
     await sleep(stepMs);
     reason = await clickWhenReady(page, page.locator(TAB).filter({hasText: USERS_TAB}).first(), 'tab Người dùng', opts);
     if (reason) return reason;
@@ -112,6 +136,7 @@ async function searchUsers(page, keyword, opts) {
         reason = await blockedReason(page).catch(() => null);
         if (reason) return reason;
         if (page.url().includes('/search/user')) {
+            log(TAG, '✔️ Đã mở tab Người dùng');
             await sleep(stepMs);
             return null;
         }
@@ -178,7 +203,6 @@ export async function followUsers(ctx, cfg, {
     try {
         log(TAG, `🌐 Mở TikTok, tìm "${keyword}" — cần follow ${need} người`);
         await page.goto(HOME_URL, {waitUntil: 'domcontentloaded', timeout: 60_000});
-        await sleep(stepMs);
         let reason = await searchUsers(page, keyword, opts);
         if (reason) return await stop(reason);
         const history = loadFollowed(cfg.dataDir);
