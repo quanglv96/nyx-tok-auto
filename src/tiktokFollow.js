@@ -11,10 +11,11 @@ const TAG = 'FOLLOW';
 const HISTORY_FILE = 'followed_users.json';
 const HOME_URL = 'https://www.tiktok.com/';
 const SEARCH_BUTTON = '[data-e2e="nav-search-icon"]:visible';
-const SEARCH_INPUT = 'input[type="search"]:visible';
+const SEARCH_INPUT = 'input[type="search"]:visible, input[type="text"]:visible, input:not([type]):visible';
 const TAB = '[class*="tux-tabbar-item"]:visible';
 const USERS_TAB = /^\s*(Người dùng|Users)\s*$/;
 const READY_CHECKS = 30; // FEAT-038 BR-3: mỗi bước tìm kiếm chờ tối đa 30 lần × stepMs/4 = 30 giây
+const OPEN_TRIES = 3; // FEAT-038 BR-9: số lần bấm Tìm kiếm
 const TYPE_TRIES = 3; // FEAT-038 BR-8: số lần gõ từ khoá
 const DEFAULT_KEYWORD = '1000 flows';
 const DEFAULT_COUNT = [5, 20];
@@ -94,23 +95,50 @@ async function clickWhenReady(page, loc, name, {isRunning, click, stepMs}) {
     return isRunning() ? `không thấy ${name} sau 30 giây` : null;
 }
 
-// FEAT-038 BR-8: gõ thẳng vào ô, chỉ Enter khi ô có đúng từ khoá. null = đã Enter hoặc vừa Dừng
-async function typeKeyword(page, input, keyword, opts) {
-    const {isRunning, stepMs} = opts;
-    for (let i = 0; i < TYPE_TRIES; i++) {
-        const reason = await clickWhenReady(page, input, 'ô nhập từ khoá', opts);
-        if (reason || !isRunning()) return reason;
+// FEAT-038 BR-9: bấm Tìm kiếm tới khi ô nhập hiện thật. null = ô đã hiện hoặc vừa Dừng
+async function openSearch(page, button, input, isRunning) {
+    let clicked = false;
+    for (let i = 1; i <= OPEN_TRIES && isRunning(); i++) {
+        // đóng popup che nút, và khung tìm kiếm nếu đã mở: bấm nút lúc khung đang mở thì TikTok tìm luôn từ khoá gợi ý
+        await page.keyboard.press('Escape');
+        if (await button.click({timeout: 5000}).then(() => true, () => false)) clicked = true;
+        const shown = await input.waitFor({timeout: 5000}).then(() => true, () => false);
+        if (!isRunning()) return null;
+        const reason = await blockedReason(page).catch(() => null);
+        if (reason) return reason;
+        if (/[?&]q=/.test(page.url())) return 'TikTok tự tìm từ khoá gợi ý khi chưa nhập từ khoá';
+        if (shown) return null;
+        logWarn(TAG, `Bấm Tìm kiếm lần ${i}/${OPEN_TRIES} mà ô nhập từ khoá chưa hiện`);
+    }
+    if (!isRunning()) return null;
+    return clicked ? `bấm Tìm kiếm ${OPEN_TRIES} lần mà ô nhập từ khoá không hiện` : 'không bấm được nút Tìm kiếm';
+}
+
+// FEAT-038 BR-8, BR-10: bấm ô, gõ, Enter là ba bước có nghỉ ở giữa; chỉ Enter khi ô có đúng từ khoá. null = đã Enter hoặc vừa Dừng
+async function typeKeyword(page, input, keyword, {isRunning, stepMs}) {
+    for (let i = 0; i < TYPE_TRIES && isRunning(); i++) {
+        const reason = await blockedReason(page).catch(() => null);
+        if (reason) return reason;
         try {
+            await input.click({timeout: 5000});
+            log(TAG, '✔️ Đã bấm ô tìm kiếm');
+            await sleep(stepMs / 2);
+            if (!isRunning()) return null;
             await input.fill('', {timeout: 10_000});
             await input.pressSequentially(keyword, {delay: 120});
+            await sleep(stepMs / 2);
+            if (!isRunning()) return null;
             if (await input.inputValue() === keyword) {
-                if (isRunning()) await input.press('Enter');
+                log(TAG, `✔️ Đã nhập từ khoá "${keyword}"`);
+                await input.press('Enter');
+                log(TAG, '✔️ Đã nhấn Enter');
                 return null;
             }
         } catch { /* ô vừa bị vẽ lại → tính là một lần sai */ }
         await sleep(stepMs / 4);
     }
-    return isRunning() ? 'không nhập được từ khoá vào ô tìm kiếm' : null;
+    if (!isRunning()) return null;
+    return await blockedReason(page).catch(() => null) || 'không nhập được từ khoá vào ô tìm kiếm';
 }
 
 // FEAT-038 BR-1: từ trang chủ bấm Tìm kiếm → gõ từ khoá → Enter → tab Người dùng. null = tới danh sách hoặc vừa Dừng
@@ -122,13 +150,13 @@ async function searchUsers(page, keyword, opts) {
     let reason = await blockedReason(page) || late;
     if (reason) return reason;
     log(TAG, '✔️ TikTok đã tải xong');
-    await page.keyboard.press('Escape'); // đóng popup che nút
-    reason = await clickWhenReady(page, page.locator(SEARCH_BUTTON).first(), 'nút Tìm kiếm', opts);
+    const input = page.locator(SEARCH_INPUT).first();
+    reason = await openSearch(page, page.locator(SEARCH_BUTTON).first(), input, isRunning);
     if (reason || !isRunning()) return reason;
     log(TAG, '✔️ Đã mở tìm kiếm');
-    reason = await typeKeyword(page, page.locator(SEARCH_INPUT).first(), keyword, opts);
+    await sleep(stepMs / 2);
+    reason = await typeKeyword(page, input, keyword, opts);
     if (reason || !isRunning()) return reason;
-    log(TAG, `✔️ Đã nhập từ khoá "${keyword}"`);
     await sleep(stepMs);
     reason = await clickWhenReady(page, page.locator(TAB).filter({hasText: USERS_TAB}).first(), 'tab Người dùng', opts);
     if (reason) return reason;
