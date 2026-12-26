@@ -1,4 +1,4 @@
-// FEAT-030: follow chéo trên TikTok — mở trang tìm người dùng theo từ khoá, bấm Follow vài người mỗi lượt.
+// FEAT-030: follow chéo trên TikTok — tìm người dùng theo từ khoá từ trang chủ, bấm Follow vài người mỗi lượt.
 // Class TikTok là động → tìm nút theo data-e2e trong thẻ link hồ sơ /@<tên>, kết hợp chữ trên nút (D-1).
 import fs from 'fs';
 import path from 'path';
@@ -9,7 +9,13 @@ import {shuffle} from './pipeline.js';
 
 const TAG = 'FOLLOW';
 const HISTORY_FILE = 'followed_users.json';
-const DEFAULT_KEYWORD = '1000 flow';
+const HOME_URL = 'https://www.tiktok.com/';
+const SEARCH_BUTTON = '[data-e2e="nav-search-icon"]:visible';
+const SEARCH_INPUT = 'input[type="search"]:visible';
+const TAB = '[class*="tux-tabbar-item"]:visible';
+const USERS_TAB = /^\s*(Người dùng|Users)\s*$/;
+const READY_CHECKS = 30; // FEAT-038 BR-3: mỗi bước tìm kiếm chờ tối đa 30 lần × stepMs/4 = 30 giây
+const DEFAULT_KEYWORD = '1000 flows';
 const DEFAULT_COUNT = [5, 20];
 const LABELS = ['Follow', 'Follow lại', 'Follow back']; // BR-4: chỉ bấm nút có đúng chữ này
 const MAX_SCROLLS = 15;
@@ -76,6 +82,44 @@ export async function blockedReason(page) {
     return captcha ? 'TikTok hiện captcha' : null;
 }
 
+// Chờ phần tử hiện rồi bấm → null; quá hạn hoặc TikTok chặn → lý do. Bấm Dừng thì thôi chờ, không bấm (null)
+async function clickWhenReady(page, loc, name, {isRunning, click, stepMs}) {
+    for (let i = 0; i < READY_CHECKS && isRunning(); i++) {
+        const reason = await blockedReason(page).catch(() => null); // trang đang chuyển → thử lại ở vòng sau
+        if (reason) return reason;
+        if (await loc.count() && isRunning() && await click(page, loc)) return null;
+        await sleep(stepMs / 4);
+    }
+    return isRunning() ? `không thấy ${name} sau 30 giây` : null;
+}
+
+// FEAT-038 BR-1: từ trang chủ bấm Tìm kiếm → gõ từ khoá → Enter → tab Người dùng. null = tới danh sách hoặc vừa Dừng
+async function searchUsers(page, keyword, opts) {
+    const {isRunning, stepMs} = opts;
+    let reason = await blockedReason(page);
+    if (reason) return reason;
+    await page.keyboard.press('Escape'); // đóng popup che nút
+    reason = await clickWhenReady(page, page.locator(SEARCH_BUTTON).first(), 'nút Tìm kiếm', opts)
+        || await clickWhenReady(page, page.locator(SEARCH_INPUT).first(), 'ô nhập từ khoá', opts);
+    if (reason || !isRunning()) return reason;
+    await page.keyboard.press('Control+A');
+    await page.keyboard.type(keyword, {delay: 120});
+    await page.keyboard.press('Enter');
+    await sleep(stepMs);
+    reason = await clickWhenReady(page, page.locator(TAB).filter({hasText: USERS_TAB}).first(), 'tab Người dùng', opts);
+    if (reason) return reason;
+    for (let i = 0; i < READY_CHECKS && isRunning(); i++) {
+        reason = await blockedReason(page).catch(() => null);
+        if (reason) return reason;
+        if (page.url().includes('/search/user')) {
+            await sleep(stepMs);
+            return null;
+        }
+        await sleep(stepMs / 4);
+    }
+    return isRunning() ? 'bấm tab Người dùng mà không thấy trang danh sách sau 30 giây' : null;
+}
+
 // Chữ trên nút của một người; trang vừa mở lại chưa có người đó thì cuộn tìm. Không thấy → null
 async function findLabel(page, user, stepMs) {
     for (let i = 0; ; i++) {
@@ -121,7 +165,8 @@ export async function followUsers(ctx, cfg, {
 } = {}) {
     const [min, max] = parseCount(cfg.tiktokFollowCount, DEFAULT_COUNT);
     const need = min + Math.floor(rand() * (max - min + 1));
-    const url = `https://www.tiktok.com/search/user?q=${encodeURIComponent(String(cfg.tiktokFollowKeyword ?? '').trim() || DEFAULT_KEYWORD)}`;
+    const keyword = String(cfg.tiktokFollowKeyword ?? '').trim() || DEFAULT_KEYWORD;
+    const url = `https://www.tiktok.com/search/user?q=${encodeURIComponent(keyword)}`; // chỉ để mở lại danh sách giữa lượt
     const opts = {isRunning, click, stepMs};
     let count = 0;
     const page = await ctx.newPage();
@@ -131,10 +176,10 @@ export async function followUsers(ctx, cfg, {
         return {count, reason};
     };
     try {
-        log(TAG, `🌐 Mở ${url} — cần follow ${need} người`);
-        await page.goto(url, {waitUntil: 'domcontentloaded', timeout: 60_000});
+        log(TAG, `🌐 Mở TikTok, tìm "${keyword}" — cần follow ${need} người`);
+        await page.goto(HOME_URL, {waitUntil: 'domcontentloaded', timeout: 60_000});
         await sleep(stepMs);
-        let reason = await blockedReason(page);
+        let reason = await searchUsers(page, keyword, opts);
         if (reason) return await stop(reason);
         const history = loadFollowed(cfg.dataDir);
         // FEAT-035 BR-1, BR-3: gom dư rồi chọn ngẫu nhiên đủ số cần; người lỗi không được bù (BR-4)

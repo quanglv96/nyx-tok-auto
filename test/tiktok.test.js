@@ -134,10 +134,24 @@ afterEach(() => { setDayConfig(null); });
 
 // Trang tìm người dùng giả. people: [[tên, chữ trên nút]]; shown = số thẻ có sẵn, mỗi lần cuộn thêm bấy nhiêu;
 // onClick(card, web): việc xảy ra khi bấm nút (mặc định nút đổi thành "Đang Follow"); landing = trang thật khi mở URL
-function fakeTiktok(people, {shown = 99, onClick = card => { card.text = 'Đang Follow'; }, landing, captcha = false} = {}) {
+// FEAT-038: steps = thao tác tìm kiếm theo thứ tự; onStep(bước, web) chạy sau mỗi thao tác; missing = bước không bao giờ hiện;
+// tabs = chữ các tab; tabDelay = số lần kiểm mà tab chưa hiện; stuck = bấm tab mà trang không đổi
+function fakeTiktok(people, {shown = 99, onClick = card => { card.text = 'Đang Follow'; }, landing, captcha = false,
+    onStep = () => {}, missing, tabs = ['Video', 'Người dùng'], tabDelay = 0, stuck = false} = {}) {
     const cards = people.map(([user, text]) => ({user, text}));
-    const web = {url: '', visible: 0, clicks: [], scrolls: 0, opened: [], closed: false, captcha, notes: []};
+    const web = {url: '', visible: 0, clicks: [], scrolls: 0, opened: [], closed: false, captcha, notes: [], steps: [], input: 'chữ cũ'};
+    const did = step => { web.steps.push(step); onStep(step, web); };
+    let selected = false, tabChecks = 0;
+    const nav = (step, ready) => ({step, count: async () => (step !== missing && ready() ? 1 : 0)});
+    const clickNav = step => {
+        if (step.startsWith('tab') && !stuck) Object.assign(web, {url: 'https://www.tiktok.com/search/user?q=x', visible: shown});
+        did(step);
+    };
     const page = {
+        keyboard: {
+            press: async key => { selected = key === 'Control+A'; did(key); },
+            type: async text => { web.input = selected ? text : web.input + text; did(`gõ ${web.input}`); },
+        },
         goto: async u => { web.opened.push(u); web.url = landing ?? u; web.visible = shown; },
         url: () => web.url,
         $$eval: async (_, fn) => (web.url.includes('/search/user') ? fn(cards.slice(0, web.visible).map(c => ({
@@ -146,14 +160,26 @@ function fakeTiktok(people, {shown = 99, onClick = card => { card.text = 'Đang 
         }))) : []),
         evaluate: async () => web.captcha,
         mouse: {wheel: async () => { web.scrolls++; web.visible += shown; }},
-        locator: sel => ({first: () => ({
-            card: cards.find(c => sel.startsWith(`a[href="/@${c.user}"]`)), count: async () => 1, scrollIntoViewIfNeeded: async () => {},
-        })}),
+        locator: sel => {
+            if (sel.includes('nav-search-icon')) return {first: () => nav('nút Tìm kiếm', () => true)};
+            if (sel.includes('input[type="search"]')) return {first: () => nav('ô nhập từ khoá', () => web.steps.includes('nút Tìm kiếm'))};
+            if (sel.includes('tux-tabbar-item')) return {filter: ({hasText}) => ({first: () => {
+                const tab = tabs.find(text => hasText.test(text));
+                return nav(`tab ${tab}`, () => tab && web.steps.includes('Enter') && ++tabChecks > tabDelay);
+            }})};
+            return {first: () => ({
+                card: cards.find(c => sel.startsWith(`a[href="/@${c.user}"]`)), count: async () => 1, scrollIntoViewIfNeeded: async () => {},
+            })};
+        },
         close: async () => { web.closed = true; },
     };
     const run = (cfg = {}, opts = {}) => followUsers({newPage: async () => page}, {dataDir: web.dir ??= tmp(), ...cfg}, {
         notify: async text => { web.notes.push(text); }, wait: async () => {}, stepMs: 0,
-        click: async (_, btn) => { web.clicks.push(btn.card.user); onClick(btn.card, web); return true; }, ...opts,
+        click: async (_, btn) => {
+            if (btn.step) clickNav(btn.step);
+            else { web.clicks.push(btn.card.user); onClick(btn.card, web); }
+            return true;
+        }, ...opts,
     });
     return {web, page, run};
 }
@@ -167,7 +193,7 @@ test('FEAT-030 TC-1 khoảng 3-5 → follow đúng 3 đến 5 người khác nha
         assert.equal(new Set(web.clicks).size, n);
         assert.equal(web.clicks.length, n);
         assert.deepEqual(Object.keys(loadFollowed(web.dir)), web.clicks);
-        assert.equal(web.opened[0], 'https://www.tiktok.com/search/user?q=1000%20flow');
+        assert.deepEqual(web.opened, ['https://www.tiktok.com/']);
         assert.equal(web.closed, true);
     }
 });
@@ -255,7 +281,8 @@ test('FEAT-030 TC-12 Dừng sau người thứ 1 → không bấm người thứ
     running = true;
     const late = fakeTiktok(strangers(5));
     const locator = late.page.locator;
-    late.page.locator = sel => ({first: () => ({...locator(sel).first(), scrollIntoViewIfNeeded: async () => { running = false; }})});
+    late.page.locator = sel => (!sel.startsWith('a[') ? locator(sel)
+        : {first: () => ({...locator(sel).first(), scrollIntoViewIfNeeded: async () => { running = false; }})});
     assert.equal((await late.run({}, {isRunning: () => running})).count, 0);
     assert.deepEqual(late.web.clicks, []); // Dừng lúc đang cuộn tới nút
 });
@@ -376,6 +403,92 @@ test('FEAT-035 TC-7 1 trong 12 người follow lỗi → bấm đúng 12 ngườ
     assert.deepEqual(await run({tiktokFollowCount: '12'}), {count: 11, reason: null});
     assert.equal(web.clicks.length, 12);
     assert.deepEqual(web.notes, [doneNote(11, 12)]);
+});
+
+// ---------- FEAT-038: tìm người dùng bằng thao tác tìm kiếm ----------
+const searchSteps = (keyword, tab = 'Người dùng') =>
+    ['Escape', 'nút Tìm kiếm', 'ô nhập từ khoá', 'Control+A', `gõ ${keyword}`, 'Enter', `tab ${tab}`];
+const stopNote = reason => `⛔ Dừng lượt Follow TikTok\nLý do: ${reason}\nĐã follow: 0 người`;
+
+test('FEAT-038 TC-1 TC-2 TC-3 TC-4 đi đúng thứ tự từ trang chủ, gõ đúng từ khoá thay chữ cũ; ô trống → 1000 flows', async () => {
+    for (const [keyword, typed] of [['', '1000 flows'], ['   ', '1000 flows'], [undefined, '1000 flows'], ['mèo cute', 'mèo cute']]) {
+        const {web, run} = fakeTiktok(strangers(5));
+        assert.deepEqual(await run({tiktokFollowCount: '2', tiktokFollowKeyword: keyword}), {count: 2, reason: null});
+        assert.deepEqual(web.opened, ['https://www.tiktok.com/']);
+        assert.deepEqual(web.steps, searchSteps(typed));
+    }
+    assert.match(src('config.js'), /tiktokFollowKeyword: '1000 flows'/);
+    assert.ok(src('index.html').includes('id="tiktokFollowKeyword" placeholder="1000 flows"'));
+});
+
+test('FEAT-038 TC-5 tab "Users" bấm được; chỉ có tab gần giống thì không bấm', async () => {
+    const en = fakeTiktok(strangers(5), {tabs: ['Videos', 'Users']});
+    assert.equal((await en.run({tiktokFollowCount: '1'})).count, 1);
+    assert.deepEqual(en.web.steps, searchSteps('1000 flows', 'Users'));
+    const none = fakeTiktok(strangers(5), {tabs: ['Video', 'Người dùng khác']});
+    assert.match((await none.run()).reason, /không thấy tab Người dùng/);
+    assert.equal(none.web.steps.at(-1), 'Enter');
+});
+
+test('FEAT-038 TC-7 trang chuyển sang hồ sơ sau khi bấm → mở lại danh sách bằng địa chỉ có từ khoá, không tìm kiếm lại', async () => {
+    const {web, run} = fakeTiktok(strangers(5), {onClick: (card, w) => {
+        card.text = 'Đang Follow';
+        w.url = `https://www.tiktok.com/@${card.user}`;
+    }});
+    assert.equal((await run({tiktokFollowCount: '2', tiktokFollowKeyword: 'mèo cute'})).count, 2);
+    const list = 'https://www.tiktok.com/search/user?q=m%C3%A8o%20cute';
+    assert.deepEqual(web.opened, ['https://www.tiktok.com/', list, list]);
+    assert.deepEqual(web.steps, searchSteps('mèo cute'));
+});
+
+test('FEAT-038 TC-8 TC-9 thiếu nút, ô nhập, tab hoặc trang danh sách → không follow ai, đúng 1 tin nêu bước lỗi', async () => {
+    for (const [opts, reason] of [
+        [{missing: 'nút Tìm kiếm'}, 'không thấy nút Tìm kiếm sau 30 giây'],
+        [{missing: 'ô nhập từ khoá'}, 'không thấy ô nhập từ khoá sau 30 giây'],
+        [{missing: 'tab Người dùng'}, 'không thấy tab Người dùng sau 30 giây'],
+        [{stuck: true}, 'bấm tab Người dùng mà không thấy trang danh sách sau 30 giây'],
+    ]) {
+        const {web, run} = fakeTiktok(strangers(5), opts);
+        assert.deepEqual(await run(), {count: 0, reason});
+        assert.deepEqual([web.clicks, web.notes, web.closed], [[], [stopNote(reason)], true]);
+    }
+});
+
+test('FEAT-038 TC-10 tab hiện ở lần kiểm cuối → vẫn chạy; muộn hơn một lần → dừng', async () => {
+    assert.equal((await fakeTiktok(strangers(5), {tabDelay: 29}).run({tiktokFollowCount: '1'})).count, 1);
+    assert.match((await fakeTiktok(strangers(5), {tabDelay: 30}).run()).reason, /không thấy tab Người dùng/);
+});
+
+test('FEAT-038 TC-11 captcha hoặc trang đăng nhập hiện giữa lúc tìm kiếm → đúng lý do, 1 tin, không bấm tiếp', async () => {
+    for (const [at, change, reason] of [
+        ['Enter', {captcha: true}, 'TikTok hiện captcha'],
+        ['tab Người dùng', {captcha: true}, 'TikTok hiện captcha'],
+        ['nút Tìm kiếm', {url: 'https://www.tiktok.com/login'}, 'Chrome tab Đăng TikTok chưa đăng nhập TikTok'],
+    ]) {
+        const {web, run} = fakeTiktok(strangers(5), {onStep: (step, w) => { if (step === at) Object.assign(w, change); }});
+        assert.deepEqual(await run(), {count: 0, reason});
+        assert.deepEqual([web.steps.at(-1), web.clicks, web.notes], [at, [], [stopNote(reason)]]);
+    }
+});
+
+test('FEAT-038 TC-12 bấm Dừng sau một bước tìm kiếm → không làm bước tiếp theo, không follow ai', async () => {
+    for (const at of ['nút Tìm kiếm', 'ô nhập từ khoá', 'Enter', 'tab Người dùng']) {
+        let running = true;
+        const {web, run} = fakeTiktok(strangers(5), {onStep: step => { if (step === at) running = false; }});
+        assert.deepEqual(await run({}, {isRunning: () => running}), {count: 0, reason: null});
+        assert.deepEqual([web.steps.at(-1), web.clicks], [at, []]);
+    }
+});
+
+test('FEAT-038 trang đang chuyển sau Enter làm lần kiểm captcha lỗi → thử lại, không hỏng lượt', async () => {
+    let broken = false;
+    const {page, run} = fakeTiktok(strangers(5), {onStep: step => { if (step === 'Enter') broken = true; }});
+    page.evaluate = async () => {
+        if (!broken) return false;
+        broken = false;
+        throw new Error('Execution context was destroyed');
+    };
+    assert.equal((await run({tiktokFollowCount: '1'})).count, 1);
 });
 
 // ---------- FEAT-035: canh kẹt khi xử lý video ----------

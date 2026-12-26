@@ -93,7 +93,7 @@ const defaults = () => ({
     douyinHumanLikeRate: 10,    // % video được like, tối đa 3 like / phiên
     // Follow TikTok (src/tiktokFollow.js, FEAT-030): chạy khi lịch tab Đăng TikTok đang chạy, bằng Chrome Douyin
     tiktokFollowEnabled: false,
-    tiktokFollowKeyword: '1000 flow',    // từ khoá trang tìm người dùng
+    tiktokFollowKeyword: '1000 flows',   // từ khoá trang tìm người dùng
     tiktokFollowCount: '5-20',           // số người mỗi lượt (random trong khoảng)
     tiktokFollowTurns: '1-2',            // số lượt mỗi ngày (random một lần / ngày)
     tiktokFollowHours: '08:00-23:00',    // app tự bốc giờ Trống trong khoảng này
