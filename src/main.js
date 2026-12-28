@@ -22,6 +22,7 @@ import {transformVideo, tfTag, cmdLine, randomOpts} from './transform.js';
 import {openChrome} from './chrome.js';
 import {sendTelegram} from './telegram.js';
 import {refreshOnStartup, loadLinks, refreshLinks, loadLinksInBackground, affApiChanged, testAdminApi, setAdminFetch} from './affLinks.js';
+import {runAffJob} from './affJob.js';
 import {commentReels} from './fbComment.js';
 import {GroupScheduler, testRound, stopTestRound} from './fbGroupPost.js';
 import {TiktokScheduler} from './tiktokSchedule.js';
@@ -67,6 +68,20 @@ function countIds(dataDir) {
     } catch {
         return 0;
     }
+}
+
+// FEAT-039: hỏi việc đọc sản phẩm, hẹn lượt sau khi lượt này xong nên không chạy chồng; lỗi kéo dài chỉ log một lần
+const AFF_JOB_MS = 30_000;
+let affJobError = '';
+async function pollAffJob() {
+    try {
+        await runAffJob(loadConfig(), {openCtx: douyinChrome});
+        affJobError = '';
+    } catch (err) {
+        if (err.message !== affJobError) logWarn('AFF', `Hỏi việc đọc sản phẩm lỗi, sẽ thử lại: ${err.message}`);
+        affJobError = err.message;
+    }
+    setTimeout(pollAffJob, AFF_JOB_MS);
 }
 
 function createWindow() {
@@ -553,6 +568,7 @@ app.whenReady().then(() => {
     if (app.isPackaged) app.setLoginItemSettings({openAtLogin: !!loadConfig().autoStart});
     setAdminFetch(net.fetch); // FEAT-023 BR-11: gọi admin qua mạng Chromium (proxy/VPN hệ thống), trước mọi lần loadLinks
     createWindow();
+    setTimeout(pollAffJob, AFF_JOB_MS);
     refreshOnStartup(loadConfig()).catch(err => logError('AFF', err.message)); // chạy nền, không chặn UI
 });
 

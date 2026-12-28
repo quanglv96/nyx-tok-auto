@@ -7,6 +7,10 @@ import os from 'os';
 import path from 'path';
 import {loadLinks, linksFile, refreshOnStartup, loadLinksInBackground, affApiChanged, testAdminApi, fetchAdminLinks, setAdminFetch} from '../src/affLinks.js';
 import {bus} from '../src/logger.js';
+import {closeModal, parseProduct, runAffJob} from '../src/affJob.js';
+import {loadKeywords, pickProduct} from '../src/affKeywords.js';
+import {runJob} from '../src/jobQueue.js';
+import {TiktokScheduler} from '../src/tiktokSchedule.js';
 
 // FEAT-021 (PMO trả về #86): giao diện thiếu ô link admin + API key → khoá cấu hình phải có trong FIELDS và có ô nhập
 const readSrc = f => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
@@ -166,6 +170,255 @@ test('TC-32 refreshOnStartup: đã cấu hình admin → không crawl Beacons', 
     }
     assert.equal(logs.length, 1);
     assert.match(logs[0], /không crawl Beacons/);
+});
+
+// ---------- FEAT-039: đọc sản phẩm TikTok Shop, từ khoá mới, chọn sản phẩm ----------
+// Admin giả: routes['METHOD /path'] = (req, body) => [status, json, headers]; ghi lại {route, body, headers}
+async function affStub(routes) {
+    const calls = [];
+    const s = await stub((req, res) => {
+        let raw = '';
+        req.on('data', d => { raw += d; }).on('end', () => {
+            const route = `${req.method} ${req.url}`;
+            const body = raw ? JSON.parse(raw) : null;
+            calls.push({route, body, headers: req.headers});
+            const [status, data, headers] = routes[route]?.(req, body) ?? [404];
+            res.writeHead(status, headers);
+            res.end(data === undefined ? undefined : JSON.stringify(data));
+        });
+    });
+    return {...s, calls, of: route => calls.filter(c => c.route === route)};
+}
+
+// Trang giả: buttons = {đoạn selector: số lần bấm thì đóng (Infinity = không đóng được)}
+function productPage({title = 'Máy xay tỏi', url = 'https://www.tiktok.com/view/product/1729384756012345678', text = '', buttons = {}} = {}) {
+    const state = {clicks: [], closed: false, shot: null};
+    const left = {...buttons};
+    const page = {
+        state, url: () => url, goto: async () => {}, close: async () => { state.closed = true; },
+        screenshot: async ({path: p}) => { state.shot = p; },
+        locator: selector => {
+            const key = Object.keys(left).find(k => selector.includes(k));
+            const loc = {
+                first: () => loc, waitFor: async () => {},
+                isVisible: async () => key !== undefined && left[key] > 0,
+                click: async () => { state.clicks.push(key); left[key]--; },
+                textContent: async () => (selector === 'h1' ? title : ''),
+                innerText: async () => `Trang chủ 1.000₫\n${title}\n${text}`,
+            };
+            return loc;
+        },
+    };
+    return page;
+}
+
+test('FEAT-039 AC-2, TC-4, TC-5 đóng modal: không có thì qua ngay, đổi class dùng dự phòng, không đóng được vẫn đi tiếp', async () => {
+    const run = async buttons => {
+        const page = productPage({buttons});
+        return [await closeModal(page, {stepMs: 0}), page.state.clicks];
+    };
+    assert.deepEqual(await run({}), [true, []]);
+    assert.deepEqual(await run({'closeIcon-d8KdpY': 1}), [true, ['closeIcon-d8KdpY']]);
+    assert.deepEqual(await run({'38.7 12.12': 1}), [true, ['38.7 12.12']]);
+    assert.deepEqual(await run({'aria-label': 2}), [true, ['aria-label', 'aria-label']]);
+    const [closed, clicks] = await run({'aria-label': Infinity});
+    assert.equal(closed, false);
+    assert.equal(clicks.length, 3);
+});
+
+test('FEAT-039 AC-3 đọc đủ trường từ chữ trên trang, trường thiếu là null, bỏ query của link', async () => {
+    const full = await parseProduct(productPage({
+        url: 'https://www.tiktok.com/shop/vn/pdp/may-xay/1729384756012345678?utm=x',
+        text: '4.3 (12.3K)\n231.1K đã được bán\n79.000₫ 199.000₫\n-60%\nMiễn phí vận chuyển\nĐược bán bởi Dr.flash Life-VN\nGợi ý',
+    }));
+    assert.deepEqual(full, {
+        finalUrl: 'https://www.tiktok.com/shop/vn/pdp/may-xay/1729384756012345678', productKey: '1729384756012345678',
+        title: 'Máy xay tỏi', price: 79000, priceOriginal: 199000, discountPct: -60, shopName: 'Dr.flash Life-VN',
+        rating: 4.3, ratingCountText: '12.3K', soldText: '231.1K đã được bán', freeship: true,
+    });
+    const bare = await parseProduct(productPage({text: '12.000 đã bán'}));
+    for (const k of ['price', 'priceOriginal', 'discountPct', 'shopName', 'rating', 'ratingCountText', 'freeship']) assert.equal(bare[k], null, k);
+    assert.equal(bare.soldText, '12.000 đã bán');
+});
+
+test('FEAT-039 TC-6 không có tên hoặc trang xác minh, đăng nhập thì báo lỗi; tên thường không có mã vẫn nhận', async () => {
+    await assert.rejects(parseProduct(productPage({title: ''})), /Không đọc được tên/);
+    await assert.rejects(parseProduct(productPage({title: 'Log in to TikTok', url: 'https://www.tiktok.com/login'})), /Không đọc được tên/);
+    assert.equal((await parseProduct(productPage({url: 'https://www.tiktok.com/x'}))).productKey, null);
+});
+
+const NEXT = 'POST /tunnel/aff-jobs/next';
+const RESULT = 'POST /tunnel/aff-jobs/7/result';
+const AI = 'POST /internal/ai/product-keywords';
+const JOB = () => [200, {id: 7, link: 'https://vt.tiktok.com/x', knownTypes: ['storage']}];
+const affCfg = (s, dataDir = tmpDir()) => ({dataDir, affApiUrl: s.url, affApiKey: 'k', translateUrl: `${s.url}/`, translateKey: 'ai-key'});
+
+test('FEAT-039 AC-8 nhận việc, đọc trang, xin AI bằng khoá server dịch, gửi kết quả và đóng tab', async () => {
+    const s = await affStub({[NEXT]: JOB, [RESULT]: () => [204], [AI]: () => [200, {productType: 'kitchen', keywords: ['绞肉机']}]});
+    const page = productPage({text: '79.000₫'});
+    try {
+        assert.equal(await runAffJob(affCfg(s), {openCtx: async () => ({newPage: async () => page}), stepMs: 0}), true);
+    } finally {
+        await s.close();
+    }
+    const [{body}] = s.of(RESULT);
+    assert.deepEqual([body.title, body.price, body.productType, body.keywords], ['Máy xay tỏi', 79000, 'kitchen', ['绞肉机']]);
+    const [ai] = s.of(AI);
+    assert.equal(ai.headers['x-internal-key'], 'ai-key');
+    assert.deepEqual(ai.body, {title: 'Máy xay tỏi', knownTypes: ['storage']});
+    assert.equal(page.state.closed, true);
+});
+
+test('FEAT-039 TC-15 AI lỗi hoặc chưa cấu hình vẫn gửi sản phẩm kèm lý do', async () => {
+    const s = await affStub({[NEXT]: JOB, [RESULT]: () => [204], [AI]: () => [503, {message: 'quota'}]});
+    const openCtx = async () => ({newPage: async () => productPage()});
+    try {
+        await runAffJob(affCfg(s), {openCtx, stepMs: 0});
+        await runAffJob({...affCfg(s), translateKey: ''}, {openCtx, stepMs: 0});
+    } finally {
+        await s.close();
+    }
+    const [first, second] = s.of(RESULT).map(c => c.body);
+    assert.deepEqual([first.title, first.keywords], ['Máy xay tỏi', []]);
+    assert.match(first.suggestError, /HTTP_503/);
+    assert.match(second.suggestError, /chưa cấu hình/);
+    assert.equal(s.of(AI).length, 1);
+});
+
+test('FEAT-039 TC-6 trang captcha: gửi lỗi kèm đường dẫn ảnh, không gọi AI, vẫn đóng tab', async () => {
+    const s = await affStub({[NEXT]: JOB, [RESULT]: () => [204]});
+    const page = productPage({title: ''});
+    try {
+        await runAffJob(affCfg(s), {openCtx: async () => ({newPage: async () => page}), stepMs: 0});
+    } finally {
+        await s.close();
+    }
+    const [{body}] = s.of(RESULT);
+    assert.match(body.error, /Không đọc được tên sản phẩm.*viec-7\.png/);
+    assert.equal(body.error.includes(page.state.shot), true);
+    assert.equal(s.of(AI).length, 0);
+    assert.equal(page.state.closed, true);
+});
+
+test('FEAT-039 kết quả bị admin từ chối 400 thì gửi lỗi thay vì để việc lặp mãi', async () => {
+    const s = await affStub({[NEXT]: JOB, [RESULT]: (req, body) => (body.error ? [204] : [400]), [AI]: () => [502]});
+    try {
+        assert.equal(await runAffJob(affCfg(s), {openCtx: async () => ({newPage: async () => productPage()}), stepMs: 0}), true);
+    } finally {
+        await s.close();
+    }
+    assert.match(s.of(RESULT)[1].body.error, /từ chối/);
+});
+
+test('FEAT-039 không hỏi việc khi hàng đợi bận hoặc chưa cấu hình; không có việc thì không mở Chrome', async () => {
+    const s = await affStub({[NEXT]: () => [204]});
+    const openCtx = async () => { throw new Error('không được mở Chrome'); };
+    try {
+        assert.equal(await runAffJob({...affCfg(s), affApiUrl: ''}, {openCtx}), false);
+        await runJob('Đăng video', async () => assert.equal(await runAffJob(affCfg(s), {openCtx}), false));
+        assert.equal(s.calls.length, 0);
+        assert.equal(await runAffJob(affCfg(s), {openCtx}), false);
+        assert.equal(s.calls.length, 1);
+    } finally {
+        await s.close();
+    }
+});
+
+const BUNDLE = {keywords: [{keyword: '绞肉机', productType: 'a', products: [
+    {id: 1, name: 'Máy xay', link: 'https://vt.tiktok.com/1', productType: 'a', weight: 100, pinned: false, lastUsedAt: null},
+]}], recentProductIds: []};
+
+test('FEAT-039 TC-18 từ khoá mới: lưu kèm ETag, 304 và mất mạng dùng bản lưu, chưa có bản lưu thì rỗng', async () => {
+    const s = await affStub({'GET /tunnel/aff-keywords': req => (req.headers['if-none-match'] === '"e1"' ? [304] : [200, BUNDLE, {ETag: '"e1"'}])});
+    const cfg = affCfg(s);
+    try {
+        assert.deepEqual(await loadKeywords(cfg), BUNDLE);
+        assert.deepEqual(await loadKeywords(cfg), BUNDLE);
+        assert.equal(s.calls[1].headers['if-none-match'], '"e1"');
+    } finally {
+        await s.close();
+    }
+    const warn = captureWarn();
+    try {
+        assert.deepEqual(await loadKeywords(cfg), BUNDLE);
+        assert.deepEqual(await loadKeywords({...cfg, dataDir: tmpDir()}), {keywords: [], recentProductIds: []});
+    } finally {
+        warn.stop();
+    }
+    assert.equal(warn.lines.length, 2);
+    assert.deepEqual(await loadKeywords({dataDir: tmpDir(), affApiUrl: ''}), {keywords: [], recentProductIds: []});
+});
+
+test('FEAT-039 AC-4, TC-8, TC-13, TC-14 chấm điểm: ghim, cùng loại, vừa dùng, bằng điểm lấy lâu chưa dùng', () => {
+    const p = (id, o = {}) => ({id, productType: 'x', weight: 100, pinned: false, lastUsedAt: null, ...o});
+    const pick = (products, recent = []) => pickProduct({productType: 'a', products}, recent)?.id;
+    assert.equal(pick([]), undefined);
+    assert.equal(pick([p(1), p(2, {productType: 'a'}), p(3)]), 2);
+    assert.equal(pick([p(1, {weight: 299}), p(2, {productType: 'a'})]), 2);
+    assert.equal(pick([p(1, {productType: 'a'}), p(2)], [1]), 2);
+    assert.equal(pick([p(1, {pinned: true}), p(2, {productType: 'a'})], [1]), 1);
+    assert.equal(pick([p(1, {lastUsedAt: '2026-12-02T10:00:00'}), p(2, {lastUsedAt: '2026-12-01T10:00:00'})]), 2);
+    assert.equal(pick([p(1, {lastUsedAt: '2026-12-01T10:00:00'}), p(2)]), 2);
+});
+
+function affScheduler(cfg, {search, output = 'x.mp4', upload = async () => {}}) {
+    const sent = [];
+    const sch = new TiktokScheduler({...cfg, douyinKeywords: 'mặc định', douyinChannels: ''}, {kind: 'product', rand: () => 0});
+    Object.assign(sch, {running: true, env: {}});
+    Object.assign(sch.io, {cachedSearch: search, douyinHeaders: async () => ({}), localizeOne: async () => ({output: output && path.join(cfg.dataDir, output), error: 'render lỗi'}),
+        uploadToTiktok: upload, sendTelegram: async (_, text) => { sent.push(text); }});
+    return {sch, sent};
+}
+const video = id => ({aweme_id: id, create_time: 1, video: {}, author: {sec_uid: 's'}});
+
+test('FEAT-039 AC-5, AC-6, AC-9 dùng từ khoá mới trước, báo sản phẩm; hết video hoặc sau /reset_kw thì dùng mặc định', async () => {
+    let bundle = BUNDLE;
+    const s = await affStub({'GET /tunnel/aff-keywords': () => [200, bundle], 'POST /tunnel/aff-usage': () => [204]});
+    const asked = [];
+    const videos = {'绞肉机': [video('1')], 'mặc định': [video('2'), video('3')]};
+    const {sch, sent} = affScheduler(affCfg(s), {search: async (_, {keyword}) => { asked.push(keyword); return videos[keyword]; }});
+    try {
+        assert.equal((await sch.tryPost({}, 'product')).aweme_id, '1');
+        assert.deepEqual(asked, ['绞肉机']);
+        assert.match(sent[0], /ID video: 1\nSản phẩm: Máy xay\nhttps:\/\/vt\.tiktok\.com\/1$/);
+        assert.deepEqual(s.of('POST /tunnel/aff-usage')[0].body, {keyword: '绞肉机', videoId: '1', productId: 1, result: 'POSTED'});
+
+        assert.equal((await sch.tryPost({}, 'product')).aweme_id, '2'); // hết video của từ khoá mới
+        assert.deepEqual(asked.slice(1), ['绞肉机', 'mặc định']);
+        assert.match(sent[1], /ID video: 2$/);
+
+        bundle = {keywords: [], recentProductIds: []}; // /reset_kw
+        assert.equal((await sch.tryPost({}, 'product')).aweme_id, '3');
+        assert.deepEqual(asked.slice(3), ['mặc định']);
+        assert.equal(s.of('POST /tunnel/aff-usage').length, 1);
+    } finally {
+        await s.close();
+    }
+});
+
+test('FEAT-039 TC-8, TC-10, TC-19 đăng lỗi báo FAILED, từ khoá mới tìm lỗi thì đổi từ khoá, hết sản phẩm vẫn đăng', async () => {
+    let bundle = BUNDLE;
+    const s = await affStub({'GET /tunnel/aff-keywords': () => [200, bundle], 'POST /tunnel/aff-usage': () => [500]});
+    try {
+        const failing = affScheduler(affCfg(s), {search: async (_, {keyword}) => (keyword === '绞肉机' ? [video('1')] : []), upload: async () => { throw new Error('lỗi đăng'); }});
+        assert.equal(await failing.sch.tryPost({}, 'product'), null);
+        assert.equal(s.of('POST /tunnel/aff-usage')[0].body.result, 'FAILED');
+        assert.deepEqual(failing.sent, []);
+
+        const broken = affScheduler(affCfg(s), {search: async (_, {keyword}) => {
+            if (keyword === '绞肉机') throw new Error('tìm lỗi');
+            return [video('2')];
+        }});
+        assert.equal((await broken.sch.tryPost({}, 'product')).aweme_id, '2');
+
+        bundle = {keywords: [{...BUNDLE.keywords[0], products: []}], recentProductIds: []};
+        const empty = affScheduler(affCfg(s), {search: async () => [video('4')]});
+        assert.equal((await empty.sch.tryPost({}, 'product')).aweme_id, '4');
+        assert.match(empty.sent[0], /ID video: 4$/);
+        assert.equal(s.of('POST /tunnel/aff-usage').length, 1);
+    } finally {
+        await s.close();
+    }
 });
 
 // FEAT-023: log mọi lần lấy danh sách SP từ admin, không lộ API key

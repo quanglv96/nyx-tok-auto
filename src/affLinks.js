@@ -65,39 +65,47 @@ const ADMIN_TIMEOUT_MS = 15_000;
 let adminFetch = globalThis.fetch;
 export const setAdminFetch = f => { adminFetch = f; };
 
-// FEAT-019: GET danh sách SP từ admin-service theo loại nội dung + sàn → [{link, name}].
-// Lỗi ném kèm err.code: HTTP_<status>, mã mạng (ECONNREFUSED…), TimeoutError, BAD_BODY.
-export async function fetchAdminLinks(cfg, {timeoutMs = ADMIN_TIMEOUT_MS} = {}) {
-    const params = new URLSearchParams({category: cfg.affCategory || 'meo'});
-    if (cfg.affMarketplace) params.set('marketplace', cfg.affMarketplace);
-    const url = `${String(cfg.affApiUrl).replace(/\/+$/, '')}${ADMIN_PATH}?${params}`;
-    // FEAT-023: key chỉ nằm ở header nên log được URL (BR-1, BR-6); mọi lỗi kèm thời gian gọi err.ms (BR-3)
+// Gọi một API của admin-service → {status, data, etag, ms}; 204/304 thì data = null.
+// Lỗi ném kèm err.code: HTTP_<status>, mã mạng (ECONNREFUSED…), TimeoutError, BAD_BODY; và thời gian gọi err.ms (FEAT-023 BR-3)
+export async function adminRequest(cfg, apiPath, {method = 'GET', body, headers, timeoutMs = ADMIN_TIMEOUT_MS} = {}) {
     const started = Date.now();
     const fail = (message, code) => Object.assign(new Error(message), {code, ms: Date.now() - started});
-    log(TAG, `🔗 Bắt đầu lấy danh sách SP từ admin: GET ${url}`);
     let res;
     try {
-        res = await adminFetch(url, {
-            headers: {'X-API-Key': cfg.affApiKey ?? '', Accept: 'application/json'},
+        res = await adminFetch(`${String(cfg.affApiUrl).replace(/\/+$/, '')}${apiPath}`, {
+            method,
+            headers: {'X-API-Key': cfg.affApiKey ?? '', Accept: 'application/json', ...(body && {'Content-Type': 'application/json'}), ...headers},
+            body: body && JSON.stringify(body),
             signal: AbortSignal.timeout(timeoutMs),
         });
     } catch (err) {
         // net.fetch báo lỗi mạng dạng "net::ERR_…" trong message, không có cause
         throw fail(err.message, err.cause?.code ?? /net::(ERR_\w+)/.exec(err.message)?.[1] ?? err.name);
     }
+    const done = data => ({status: res.status, data, etag: res.headers.get('etag'), ms: Date.now() - started});
+    if (res.status === 204 || res.status === 304) return done(null);
     if (!res.ok) {
-        const body = await res.text().then(t => t.slice(0, 200), () => '');
-        throw fail(`admin trả HTTP ${res.status}${body ? `: ${body}` : ''}`, `HTTP_${res.status}`);
+        const text = await res.text().then(t => t.slice(0, 200), () => '');
+        throw fail(`admin trả HTTP ${res.status}${text ? `: ${text}` : ''}`, `HTTP_${res.status}`);
     }
-    let data;
     try {
-        data = await res.json();
+        return done(await res.json());
     } catch (err) {
         throw fail(`body không đọc được: ${err.message}`, err.name === 'TimeoutError' ? err.name : 'BAD_BODY');
     }
-    if (!Array.isArray(data)) throw fail('body không phải danh sách', 'BAD_BODY');
+}
+
+// FEAT-019: GET danh sách SP từ admin-service theo loại nội dung + sàn → [{link, name}].
+export async function fetchAdminLinks(cfg, opts) {
+    const params = new URLSearchParams({category: cfg.affCategory || 'meo'});
+    if (cfg.affMarketplace) params.set('marketplace', cfg.affMarketplace);
+    const apiPath = `${ADMIN_PATH}?${params}`;
+    // FEAT-023: key chỉ nằm ở header nên log được URL (BR-1, BR-6)
+    log(TAG, `🔗 Bắt đầu lấy danh sách SP từ admin: GET ${String(cfg.affApiUrl).replace(/\/+$/, '')}${apiPath}`);
+    const {data, ms} = await adminRequest(cfg, apiPath, opts);
+    if (!Array.isArray(data)) throw Object.assign(new Error('body không phải danh sách'), {code: 'BAD_BODY', ms});
     const items = data.filter(p => p?.link && p?.name).map(p => ({link: String(p.link), name: String(p.name)}));
-    logOk(TAG, `Admin trả ${items.length} SP, bỏ ${data.length - items.length} mục thiếu link/tên, ${Date.now() - started} ms`);
+    logOk(TAG, `Admin trả ${items.length} SP, bỏ ${data.length - items.length} mục thiếu link/tên, ${ms} ms`);
     return items;
 }
 

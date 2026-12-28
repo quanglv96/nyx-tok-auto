@@ -14,6 +14,7 @@ import {uploadToTiktok} from './tiktok.js';
 import {sendTelegram} from './telegram.js';
 import {humanSession, parseMinutes} from './human.js';
 import {followUsers} from './tiktokFollow.js';
+import {loadKeywords, pickProduct, reportUsage} from './affKeywords.js';
 
 const TAG = 'DOUYIN';
 const DAY_MS = 86_400_000;
@@ -68,6 +69,7 @@ export class TiktokScheduler {
     lastCause = null; // lỗi gốc của lastError → runOnce ném lại, giữ được DouyinSessionError
     lastVerdict = null; // {result, score, reasons} nếu video vừa thử bị FLAG/SKIP (FEAT-033)
     lastStuck = false; // video vừa thử bị kẹt (FEAT-035); sau tryPost còn true = bỏ vì kẹt đủ MAX_STUCK lần
+    aff = {keywords: [], recentProductIds: []}; // từ khoá mới kèm sản phẩm, tải lại đầu mỗi lượt đăng sản phẩm (FEAT-039)
     humanSlot = null; // phiên lướt TikTok hoặc lượt follow kế tiếp (1 mục trong plan)
     #lock = Promise.resolve(); // kiểm kênh và lượt đăng dùng chung Chrome Douyin → chạy tuần tự
     #wake = null;
@@ -226,6 +228,7 @@ export class TiktokScheduler {
     async tryPost(ctx, kind) {
         const excluded = new Set();
         let failed = 0, stuck = 0;
+        if (kind === 'product') this.aff = await loadKeywords(this.cfg);
         for (let seen = 0; failed < TRIES && stuck < MAX_STUCK && this.running; seen++) {
             this.lastStuck = false;
             if (seen === MAX_SEEN) {
@@ -383,14 +386,17 @@ export class TiktokScheduler {
     }
 
     // BR-15: lần lượt từ khoá chưa bị loại (FEAT-025 BR-1, BR-2) theo thứ tự ngẫu nhiên → video đầu tiên chưa crawl;
-    // hết từ khoá → null. Tìm lỗi → loại từ khoá khỏi lượt
+    // hết từ khoá → null. Tìm lỗi → loại từ khoá khỏi lượt.
+    // FEAT-039 BR-12: thử hết từ khoá mới rồi mới tới từ khoá mặc định; video của từ khoá mới có thêm aff
     async nextProduct(ctx, excluded = new Set()) {
-        for (const keyword of shuffle(this.keywords.filter(k => !excluded.has(k)), this.rand)) {
+        const fresh = new Map(this.aff.keywords.map(k => [k.keyword, k]));
+        const usable = list => shuffle(list.filter(k => !excluded.has(k)), this.rand);
+        for (const keyword of [...usable([...fresh.keys()]), ...usable(this.keywords.filter(k => !fresh.has(k)))]) {
             if (!this.running) return null;
             try {
                 const list = await this.io.cachedSearch(ctx, {keyword}, PRODUCT_SEARCH_MAX, this.#crawlOpts());
                 const v = list.find(a => !this.#known(a.aweme_id));
-                if (v) return {key: keyword, secUid: v.author?.sec_uid || '-', aweme: v};
+                if (v) return {key: keyword, secUid: v.author?.sec_uid || '-', aweme: v, ...(fresh.has(keyword) && {aff: fresh.get(keyword)})};
                 log(TAG, `Từ khoá "${keyword}": không còn video chưa crawl`);
             } catch (err) {
                 if (!this.running) return null;
@@ -404,7 +410,7 @@ export class TiktokScheduler {
     }
 
     // Ghi "processing" trước khi tải → Việt hoá (vlog cho phép không sub) → đăng TikTok → ghi posted/failed
-    async postDouyin(ctx, {secUid, aweme}, kind) {
+    async postDouyin(ctx, {secUid, aweme, aff}, kind) {
         const id = String(aweme.aweme_id);
         this.store.add(secUid, aweme, 'processing');
         this.ids.add(id, 'Douyin');
@@ -440,13 +446,23 @@ export class TiktokScheduler {
             if (res?.file) fs.rmSync(res.file.replace(/\.[^.\\/]+$/, '') + '.captions.json', {force: true});
         }
         this.store.add(secUid, aweme, ok ? 'posted' : 'failed');
+        const productText = await this.#useProduct(aff, id, ok);
         if (ok) {
             logOk(TAG, `✅ Đã đăng TikTok ${id}`);
-            await this.#notify(`✅ Đăng TikTok thành công (${KIND_TEXT[kind]})\nID video: ${id}`);
+            await this.#notify(`✅ Đăng TikTok thành công (${KIND_TEXT[kind]})\nID video: ${id}${productText}`);
         } else if (this.lastVerdict?.result === 'FLAG') { // BR-14: SKIP chỉ ghi log (localizeOne)
             await this.#notify(`🚩 Video cần xem lại, không đăng (${KIND_TEXT[kind]})\nhttps://www.douyin.com/video/${id}\nLý do: ${res.error}`);
         }
         return ok;
+    }
+
+    // FEAT-039: video của từ khoá mới (aff) → chọn sản phẩm, ghi nhận lên admin-service, trả đoạn thêm vào tin Telegram.
+    // Từ khoá mặc định, từ khoá hết sản phẩm hoặc video bị FLAG/SKIP → chuỗi rỗng
+    async #useProduct(aff, videoId, ok) {
+        const product = aff && !this.lastVerdict && pickProduct(aff, this.aff.recentProductIds);
+        if (!product) return '';
+        await reportUsage(this.cfg, {keyword: aff.keyword, videoId, productId: product.id, result: ok ? 'POSTED' : 'FAILED'});
+        return `\nSản phẩm: ${product.name}\n${product.link}`;
     }
 
     // FEAT-035 BR-6: chạy fn({isRunning, onChild, onProgress}); STUCK_MS liền không có log DOUYIN/SUB hay tiến độ mới
