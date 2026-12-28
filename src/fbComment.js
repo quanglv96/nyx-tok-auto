@@ -121,7 +121,7 @@ export async function commentReels(ctx, cfg, links, {
 } = {}) {
     const result = {done: [], failed: []};
     if (!links?.length) {
-        logWarn(TAG, 'link.update rỗng / chưa có — bỏ qua comment link aff');
+        logWarn(TAG, 'link.update rỗng / chưa có — bỏ qua gắn link aff');
         return result;
     }
     const url = cfg.fbProfileUrl;
@@ -164,7 +164,7 @@ export async function commentReels(ctx, cfg, links, {
         await page.close().catch(() => {});
     }
     if (result.failed.length) {
-        await notify(`❌ Comment link aff lỗi ${result.failed.length}/${result.done.length + result.failed.length} reel\n`
+        await notify(`❌ Gắn link aff lỗi ${result.failed.length}/${result.done.length + result.failed.length} reel\n`
             + result.failed.map(f => `Reel ${f.id}: ${f.error}`).join('\n'));
     }
     logOk(TAG, `Xong lượt comment: ${result.done.length} thành công, ${result.failed.length} lỗi`);

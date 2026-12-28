@@ -383,7 +383,7 @@ def step_dub(job):
     st = dubmod.settings(dc)
     dubmod.mux(out, src, wav, tmp, meta["audio"], st["bg_volume"])
     tmp.replace(out)
-    job.mark("dub", dub_sig=dubmod.signature(dc))
+    job.mark("dub", dub_sig=dubmod.signature(dc), voiced=dubmod.has_voice(track))
     if overflow:
         log.info("[%s] %d câu bắt đầu trễ hơn sub >%ss (câu trước đọc dài, giữ tốc độ tự nhiên) — muốn khớp hơn: tăng tốc độ đọc",
                  job.video.name, overflow, dubmod.LATE)

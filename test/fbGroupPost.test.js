@@ -48,6 +48,7 @@ function fakePage({failOn = [], failGoto = ''} = {}) {
             url = u;
             calls.goto.push(u);
         },
+        url: () => url,
         waitForTimeout: async () => {},
         waitForNavigation: async () => {},
         $: async sel => (sel.includes('Chuyển ngay') ? null : el),

@@ -20,7 +20,7 @@ export async function coverSub(ffmpeg, input, workDir, opts = {}) {
 }
 
 // Việt hóa sub: OCR/sub mềm/caption Douyin → dịch (Claude) → che sub cũ + in sub Việt
-// → {output: <workDir>/<tên video>/output.mp4, hoặc null nếu video không có sub, cmd}
+// → {output: <workDir>/<tên video>/output.mp4, hoặc null nếu video không có sub, voiced: file ra có giọng Việt, cmd}
 // dub: cấu hình giọng lồng tiếng (dubSettings) → ghi đè mục dub của subswap/config.yaml
 // translate: cấu hình app → URL/khoá server dịch qua biến môi trường (không qua dòng lệnh để khoá không lộ)
 // style: 'vlog' | 'product' → nhịp đọc khi dịch; trống → subswap dùng vlog
@@ -31,10 +31,15 @@ export async function vietSub(ffmpeg, input, workDir, {captions, dub, translate,
         ...(precheck ? ['--precheck'] : [])];
     const {code, cmd} = await runSubswap(ffmpeg, args, {...opts, env: translateEnv(translate), resident: true});
     const dir = path.join(workDir, path.parse(input).name);
-    if (REJECTED.includes(code)) {
-        return {output: null, verdict: JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).precheck, cmd};
-    }
-    return {output: code === NO_SUB ? null : path.join(dir, 'output.mp4'), cmd};
+    if (code === NO_SUB) return {output: null, cmd};
+    const readState = () => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+    if (REJECTED.includes(code)) return {output: null, verdict: readState().precheck, cmd};
+    let voiced = false;
+    try {
+        const state = readState();
+        voiced = state.voiced === true && state.done.includes('dub'); // tắt lồng tiếng sau đó thì done không còn 'dub'
+    } catch { /* không đọc được trạng thái → coi như không có giọng */ }
+    return {output: path.join(dir, 'output.mp4'), voiced, cmd};
 }
 
 // Nghe thử 1 câu với cấu hình giọng → out (.wav)

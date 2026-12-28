@@ -18,7 +18,7 @@ Trước khi chấm điểm và chạy OCR/ASR, mỗi video cần được gắn
 Thay vì vẽ mask che toàn bộ kết quả OCR tiếng Trung, hệ thống phải phân biệt giữa **phụ đề (subtitle)** và **chữ in trên vật thể/bao bì**.
 
 * **Giới hạn vùng quét (ROI - Region of Interest):**
-  * Chỉ cho phép tạo mask che sub cố định trong dải **65% – 92%** tính từ đỉnh khung hình xuống (video dọc `9:16`).
+  * Chỉ cho phép tạo mask che sub cố định trong dải **65% – 92%** tính từ đỉnh khung hình xuống (mọi tỷ lệ khung hình).
   * Vùng giữa màn hình (**20% – 65%**) nơi sản phẩm/chủ thể thường xuất hiện: **tuyệt đối không tự động che**.
 * **Độ ổn định theo tọa độ & góc nghiêng:**
   * Phụ đề gốc thường nằm ngang, căn giữa và giữ độ cao tương đối ổn định.
@@ -52,11 +52,12 @@ Tiếng Việt thường dài hơn tiếng Trung khoảng **20% – 35%** về �
 
 ## 3. Lọc Metadata Cứng (Hard Gate)
 
-Fail bất kỳ tiêu chí nào dưới đây -> **`SKIP` ngay**, không chấm điểm tiếp:
+Fail bất kỳ tiêu chí nào dưới đây -> **`SKIP` ngay**, không chấm điểm tiếp. Ngưỡng đặt ở mục `precheck` của `subswap/config.yaml`:
 
-* **Thời lượng:** ngoài khoảng `15s – 90s`.
-* **Tỷ lệ khung hình:** không phải dọc `9:16`.
-* **Độ phân giải:** `< 720x1280`.
+* **Thời lượng:** ngắn hơn `15s` (`min_duration`), không giới hạn tối đa.
+* **Độ phân giải:** cạnh ngắn nhỏ hơn `720` (`min_short_side`).
+
+Tỷ lệ khung hình không phải tiêu chí loại: nhận cả video dọc, ngang và vuông.
 
 ---
 
@@ -79,7 +80,7 @@ Fail bất kỳ tiêu chí nào dưới đây -> **`SKIP` ngay**, không chấm 
 
 ## 5. Luồng Kiểm Tra Tự Động (Pre-check Pipeline)
 
-1. **Hard Gate Metadata:** Lọc thời lượng, `9:16`, độ phân giải.
+1. **Hard Gate Metadata:** Lọc thời lượng, độ phân giải.
 2. **Sample OCR/ASR & Scene Scan:** Lấy mẫu mỗi `0.5s/frame` + chạy `ffmpeg` scene detect.
 3. **ROI Stability Tagging:** Đánh dấu các box hợp lệ để mask (`65% – 92%`, ổn định `Δy`, `angle <= 5°`).
 4. **Score & Route:** Tính điểm theo `content_type` -> xuất trạng thái `PASS` / `FLAG` / `SKIP`.

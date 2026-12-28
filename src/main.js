@@ -5,15 +5,18 @@ import {spawn} from 'child_process';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import {bus, log, logError, logOk, logWarn, setLogDir} from './logger.js';
-import {loadConfig, saveConfig, autoRunTabs} from './config.js';
+import {loadConfig, saveConfig, autoRunTabs, configFiles} from './config.js';
+import {migrateConfig, restoreBackup} from './configBackup.js';
+import {setupStatus, diagnostics} from './setupStatus.js';
+import {authAlerts} from './authAlerts.js';
 import {ensureEnv} from './ensureEnv.js';
 import {coverSub, dubSettings, sayPreview, vietSub} from './subswap.js';
-import {fetchDetail, fetchUserPosts, findCaptions, parseVideo, DouyinSessionError} from './crawlers/douyin.js';
+import {fetchDetail, fetchUserPosts, findCaptions, parseVideo, loadSession, DouyinSessionError} from './crawlers/douyin.js';
 import {localizeOne} from './douyin-localize.js';
 import {douyinHeaders, fetchVideo, verifyDownload} from './douyinFetch.js';
 import crypto from 'crypto';
 import {Pipeline, IdStore, downloadVideo, ensureMusic} from './pipeline.js';
-import {ChannelStore, parseChannel, enqueueNew, claimBackfill, sessionError as toSessionError} from './douyin-channels.js';
+import {ChannelStore, parseChannel, enqueueNew, claimBackfill, loadQueue, saveQueue, flagFile, sessionError as toSessionError} from './douyin-channels.js';
 import {crawlerFor} from './crawlers/index.js';
 import {uploadToTiktok} from './tiktok.js';
 import {uploadToFacebook} from './facebook.js';
@@ -24,12 +27,12 @@ import {sendTelegram} from './telegram.js';
 import {refreshOnStartup, loadLinks, refreshLinks, loadLinksInBackground, affApiChanged, testAdminApi, setAdminFetch} from './affLinks.js';
 import {runAffJob} from './affJob.js';
 import {commentReels} from './fbComment.js';
-import {GroupScheduler, testRound, stopTestRound} from './fbGroupPost.js';
-import {TiktokScheduler} from './tiktokSchedule.js';
+import {GroupScheduler, groupRun, testRound, stopTestRound} from './fbGroupPost.js';
+import {TiktokScheduler, todayVerdicts} from './tiktokSchedule.js';
 import {setDayConfig} from './dayPlan.js';
 import dayOverview from './dayOverview.cjs';
 import {followUsers} from './tiktokFollow.js';
-import {runJob} from './jobQueue.js';
+import {runJob, jobState} from './jobQueue.js';
 import {setupAutoUpdater} from './updater.js';
 import {VERSION} from './version.js';
 
@@ -43,19 +46,23 @@ let autoStarted = false;
 let affLoaded = false;   // FEAT-023 BR-7: lấy danh sách SP admin một lần mỗi lần mở app
 let testRunning = false; // test tính năng đang chạy — bấm Dừng test thì false
 let testChild = null;    // tiến trình subswap của test Douyin đang chạy — Dừng test thì kill
+let envResult = null;    // {ok, error} của lần kiểm môi trường gần nhất
+let upgrade = null;      // kết quả sao lưu cấu hình lúc lên v2 (FEAT-042 BR-12, BR-13): {dir, keys} | {error} | null
 
 const send = (channel, data) => win?.webContents.send(channel, data);
-for (const ch of ['log', 'step', 'stats', 'plan', 'groupPlan', 'douyinPlan']) bus.on(ch, d => send(ch, d));
+for (const ch of ['log', 'step', 'stats', 'plan', 'tiktokStep', 'groupPlan', 'douyinPlan']) bus.on(ch, d => send(ch, d));
 
 function checkEnv() {
     envPromise ??= ensureEnv(loadConfig())
         .then(env => {
-            send('env', {ok: true});
+            envResult = {ok: true};
+            send('env', envResult);
             return env;
         })
         .catch(err => {
             logError('ENV', err.message);
-            send('env', {ok: false, error: err.message});
+            envResult = {ok: false, error: err.message};
+            send('env', envResult);
             envPromise = null; // cho phép thử lại khi bấm Start
             throw err;
         });
@@ -111,10 +118,10 @@ function createWindow() {
             loadLinksInBackground(loadConfig());
         }
         // BR-15: chỉ một lần mỗi lần mở app; mỗi tab khởi động độc lập, tab lỗi không chặn tab khác
-        const tabs = autoStarted ? [] : autoRunTabs(loadConfig());
+        const tabs = autoStarted || upgrade?.error ? [] : autoRunTabs(loadConfig());
         if (tabs.length) autoStarted = true;
         for (const tab of tabs) {
-            log('RUN', `🚀 Tự động bắt đầu tab ${{video: 'Đăng video', fbgroup: 'Đăng group', tiktok: 'Đăng TikTok'}[tab]}`);
+            log('RUN', `🚀 Tự động bắt đầu tab ${{video: 'Video FB & TikTok', fbgroup: 'Đăng group', tiktok: 'Đăng TikTok'}[tab]}`);
             if (tab === 'video') startPipeline().catch(err => logError('RUN', err.message));
             else try { (tab === 'tiktok' ? startTiktokScheduler : startGroupScheduler)(); } catch { /* hàm start đã log lỗi */ }
         }
@@ -131,10 +138,60 @@ ipcMain.handle('refocus', () => {
 
 ipcMain.handle('get-config', () => {
     const cfg = loadConfig();
-    return {...cfg, version: VERSION, total: countIds(cfg.dataDir)};
+    return {...cfg, version: VERSION, total: countIds(cfg.dataDir), upgrade};
+});
+
+// ---------- FEAT-042: trạng thái chung cho header, lưới lịch, banner; Dừng tất cả; sao lưu cấu hình ----------
+const backupRoot = () => path.join(app.getPath('userData'), 'backups');
+const migrate = () => migrateConfig({files: configFiles(), root: backupRoot(), configVersion: loadConfig().configVersion, save: saveConfig});
+const profileDirs = cfg => ({
+    video: cfg.chromeProfileDir || path.join(cfg.dataDir, 'chrome-profile'),
+    tiktok: path.join(cfg.dataDir, 'douyin-profile'),
+    group: path.join(cfg.dataDir, 'fbgroup-profile'),
+});
+
+// renderer hỏi mỗi 2 giây (D-2)
+ipcMain.handle('runtime', () => {
+    const cfg = loadConfig();
+    return {
+        job: jobState.label || (testRunning || groupRun.testing ? 'Test tính năng' : ''),
+        lanes: {video: !!pipeline?.running, group: !!groupScheduler?.running, tiktok: !!tiktokScheduler?.running},
+        auth: [...(loadSession(cfg.dataDir).status === 'expired' ? ['tiktok:Douyin'] : []), ...authAlerts()],
+        flags: loadQueue(flagFile(cfg.dataDir)).length,
+        verdicts: todayVerdicts(cfg.dataDir),
+        profiles: Object.fromEntries(Object.entries(profileDirs(cfg)).map(([tab, dir]) => [tab, path.basename(dir)])),
+    };
+});
+
+ipcMain.handle('setup-status', () => {
+    const cfg = loadConfig();
+    return setupStatus(cfg, {envOk: !!envResult?.ok, profiles: profileDirs(cfg)});
+});
+
+ipcMain.handle('diagnostics', () => diagnostics({version: VERSION, system: `${os.type()} ${os.release()} ${os.arch()}`,
+    error: envResult?.error, cfg: loadConfig()}));
+
+function stopAll() {
+    log('RUN', '⏹️ Dừng tất cả');
+    pipeline?.stop();
+    groupScheduler?.stop();
+    tiktokScheduler?.stop();
+    stopTestRound();
+    stopTest();
+}
+ipcMain.handle('stop-all', stopAll);
+
+ipcMain.handle('restore-config', () => {
+    stopAll();
+    logOk('CONFIG', `Đã khôi phục cấu hình v1.0.33 từ ${restoreBackup(backupRoot())} — app sẽ đóng`);
+    app.quit();
 });
 
 ipcMain.handle('save-config', (_, cfg) => {
+    if (upgrade?.error) { // BR-13: chưa có bản sao lưu thì không ghi đè cấu hình v1.0.33; thử sao lưu lại trước
+        upgrade = migrate();
+        if (upgrade?.error) throw new Error(`Chưa lưu cấu hình vì chưa sao lưu được bản v1.0.33: ${upgrade.error}`);
+    }
     const prev = loadConfig();
     saveConfig(cfg);
     const next = loadConfig();
@@ -240,13 +297,11 @@ ipcMain.handle('replan', () => {
     else log('RUN', '🗓️ Chưa chạy — lịch mới được lên khi bấm Bắt đầu');
 
     // BUG-007 BR-7: việc từ giờ hiện tại thuộc tab chưa chạy → cảnh báo, không tự bật tab
-    const video = [pipeline?.running, 'Đăng video Facebook'];
-    const tabs = {post: video, comment: video, group: [groupScheduler?.running, 'Đăng group Facebook'], tiktok: [tiktokScheduler?.running, 'Đăng TikTok']};
-    const hours = dayOverview.allowedHours(loadConfig());
-    const hourNow = new Date().getHours();
-    for (const [kind, [running, tab]] of Object.entries(tabs)) {
-        const waiting = hours.flatMap((k, h) => (k === kind && h >= hourNow ? [`${h}h`] : []));
-        if (!running && waiting.length) logWarn('RUN', `⚠️ ${dayOverview.DAY_JOBS[kind]} (${waiting.join(', ')}) sẽ không chạy: tab ${tab} chưa chạy`);
+    const lanes = {video: pipeline?.running, group: groupScheduler?.running, tiktok: tiktokScheduler?.running};
+    const idle = dayOverview.idleHours(dayOverview.allowedHours(loadConfig()), lanes, new Date().getHours());
+    for (const [kind, name] of Object.entries(dayOverview.DAY_JOBS)) {
+        const waiting = idle.filter(e => e.kind === kind);
+        if (waiting.length) logWarn('RUN', `⚠️ ${name} (${waiting.map(e => `${e.hour}h`).join(', ')}) sẽ không chạy: tab ${waiting[0].tab} chưa chạy`);
     }
 });
 
@@ -269,6 +324,7 @@ ipcMain.handle('open-chrome', async () => {
     await pinterest.goto('https://www.pinterest.com/login/');
     await (await ctx.newPage()).goto('https://www.rednote.com/explore');
     await (await ctx.newPage()).goto('https://www.tiktok.com/tiktokstudio/upload');
+    await (await ctx.newPage()).goto('https://www.facebook.com/');
     log('CHROME', 'Đã mở Chrome profile — đăng nhập Pinterest + Xiaohongshu + TikTok + Facebook rồi đóng cửa sổ Chrome');
 });
 
@@ -305,11 +361,11 @@ ipcMain.handle('test-crawl', (_, url, cfg) => runTest(`Crawl ${url}`, async ctx 
 const needFile = file => { if (!file || !fs.existsSync(file)) throw new Error('Chọn file video để đăng'); };
 ipcMain.handle('test-tiktok', (_, file, cfg) => (needFile(file), runTest('Đăng TikTok', ctx => uploadToTiktok(ctx, file, cfg.caption ?? ''))));
 ipcMain.handle('test-facebook', (_, file, cfg) => (needFile(file), runTest('Đăng Facebook', ctx => uploadToFacebook(ctx, file, cfg.fbHashtags || cfg.caption))));
-ipcMain.handle('test-human', (_, site, minutes, cfg) => runTest(`Human ${site} ${minutes} phút`, ctx =>
+ipcMain.handle('test-human', (_, site, minutes, cfg) => runTest(`Lướt tự nhiên ${site} ${minutes} phút`, ctx =>
     humanSession(ctx, site, Date.now() + Math.max(1, Number(minutes) || 3) * 60_000, () => testRunning, Number(cfg.humanLikeRate) || 0),
     site === 'tiktok' ? douyinChrome : toolChrome)); // D-19: lướt TikTok đúng Chrome mà lịch TikTok dùng
-// Comment link aff: cfg từ form (đã Lưu ở renderer), link lấy qua admin (lỗi / chưa cấu hình → link.update)
-ipcMain.handle('test-fb-comment', (_, cfg) => runTest('Comment link aff', async ctx => {
+// Gắn link aff: cfg từ form (đã Lưu ở renderer), link lấy qua admin (lỗi / chưa cấu hình → link.update)
+ipcMain.handle('test-fb-comment', (_, cfg) => runTest('Gắn link aff', async ctx => {
     const conf = {...loadConfig(), ...cfg};
     return commentReels(ctx, conf, await loadLinks(conf), {notify: text => sendTelegram(conf, text).catch(() => {}), isRunning: () => testRunning});
 }));
@@ -537,11 +593,33 @@ function killTree(p) {
 }
 
 // Dừng test: tắt cờ + kill tiến trình đang chạy, không chờ hết video
-ipcMain.handle('test-stop', () => {
+ipcMain.handle('test-stop', () => stopTest());
+function stopTest() {
     if (testRunning) log('TEST', '⏹️ Đang dừng test...');
     testRunning = false;
     testFlow?.stop();
     killTree(testChild);
+}
+
+// ---------- FEAT-042 BR-17 → BR-19: hàng chờ duyệt video FLAG ----------
+ipcMain.handle('flag-list', () => loadQueue(flagFile(loadConfig().dataDir)));
+ipcMain.handle('flag-skip', (_, awemeId) => {
+    const file = flagFile(loadConfig().dataDir);
+    saveQueue(file, loadQueue(file).filter(q => q.awemeId !== awemeId));
+});
+// Lịch TikTok đang chạy → xếp hàng trên chính lịch đó; không → bản tạm giữ ở testFlow để Dừng tất cả dừng được
+ipcMain.handle('flag-approve', async (_, awemeId) => {
+    if (tiktokScheduler) {
+        if (!tiktokScheduler.running) throw new Error('Lịch đăng TikTok đang dừng dở — thử lại sau vài giây');
+        return tiktokScheduler.approve(awemeId);
+    }
+    if (testRunning || testFlow) throw new Error('Đang chạy 1 test hoặc lượt duyệt khác');
+    testFlow = new TiktokScheduler(loadConfig(), {openCtx: douyinChrome, getEnv: checkEnv, kill: killTree, kind: 'flag'});
+    try {
+        await testFlow.approve(awemeId);
+    } finally {
+        testFlow = null;
+    }
 });
 
 ipcMain.handle('test-telegram', async () => {
@@ -565,6 +643,9 @@ ipcMain.handle('recheck-env', () => {
 // ======================
 app.whenReady().then(() => {
     setLogDir(path.join(loadConfig().dataDir, 'logs'));
+    upgrade = migrate();
+    if (upgrade?.error) logError('CONFIG', `Không sao lưu được cấu hình v1.0.33: ${upgrade.error} — không tự chạy lịch nào`);
+    else if (upgrade) logOk('CONFIG', `Đã sao lưu cấu hình v1.0.33 vào ${upgrade.dir}`);
     if (app.isPackaged) app.setLoginItemSettings({openAtLogin: !!loadConfig().autoStart});
     setAdminFetch(net.fetch); // FEAT-023 BR-11: gọi admin qua mạng Chromium (proxy/VPN hệ thống), trước mọi lần loadLinks
     createWindow();

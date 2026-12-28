@@ -18,7 +18,7 @@ export async function uploadToFacebook(ctx, filePath, hashtags) {
         await page.goto(CLIPS_URL, {waitUntil: 'domcontentloaded', timeout: 60_000});
         await sleep(STEP_DELAY_MS);
         if (/login|checkpoint/.test(page.url())) {
-            throw new Error('Chrome profile chưa đăng nhập Facebook — bấm "Mở Chrome đăng nhập" trên dashboard');
+            throw Object.assign(new Error('Chrome profile chưa đăng nhập Facebook — bấm "Mở Chrome đăng nhập" trên dashboard'), {login: true});
         }
 
         // B2

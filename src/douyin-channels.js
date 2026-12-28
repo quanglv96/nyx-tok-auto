@@ -83,6 +83,13 @@ export function saveQueue(file, queue) {
     fs.renameSync(`${file}.tmp`, file); // tắt giữa chừng không mất hàng chờ
 }
 
+export const flagFile = dataDir => path.join(dataDir, 'douyin', 'flagged.json');
+
+// FEAT-042 BR-17: hàng chờ duyệt video FLAG, mới nhất trước; trùng mã → thay bản cũ
+export function addFlagged(file, item) {
+    saveQueue(file, [item, ...loadQueue(file).filter(q => q.awemeId !== item.awemeId)]);
+}
+
 const byNewest = list => [...list].sort((a, b) => (Number(b.create_time) || 0) - (Number(a.create_time) || 0));
 
 // FEAT-024 T-3 (BR-3, BR-4): video mới nhất (theo create_time) chưa có ở lịch sử kênh, đã crawl, hàng chờ → thêm vào

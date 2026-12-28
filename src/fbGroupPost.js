@@ -7,9 +7,11 @@ import {bus, log, logOk, logWarn, logError} from './logger.js';
 import {fmtTime, nextMidnight} from './pipeline.js';
 import {humanSession} from './human.js';
 import {runJob} from './jobQueue.js';
+import {noteAuth} from './authAlerts.js';
 import {getDayPlan, saveDayPlan, skipPast, dayPlanVersion, onDayPlanChange} from './dayPlan.js';
 
 const TAG = 'FBGROUP';
+const AUTH_KEY = 'group:Facebook';
 const MAX_GROUPS = 10;
 const GAP_MIN_MS = 60_000;
 const GAP_MAX_MS = 3 * 60_000;
@@ -159,7 +161,12 @@ export async function runRound(ctx, cfg, {isRunning = () => true, notify = async
         post = loadPost(cfg.fbGroupTextFile, cfg.fbGroupImageDir);
         page = ctx.pages()[0] ?? await ctx.newPage();
         await switchToPage(page, cfg.fbGroupPageUrl);
+        if (/login|checkpoint/.test(page.url())) {
+            throw Object.assign(new Error('Chrome profile đăng group chưa đăng nhập Facebook — bấm "Mở Chrome đăng nhập" ở tab Đăng group'), {login: true});
+        }
+        noteAuth(AUTH_KEY);
     } catch (err) {
+        noteAuth(AUTH_KEY, err);
         logError(TAG, `Bỏ lượt: ${err.message}`);
         await notify(`❌ Đăng group: bỏ lượt\n${err.message}`);
         return {ok: 0, fail: 0, skipped: err.message};

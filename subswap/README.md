@@ -6,7 +6,7 @@ video ─► [0] ffmpeg -i: softsub? ──có──► trích .srt ────
               ▼                                                ▼
          [1] ffmpeg cắt frame vùng ROI (4 fps) ─► [2] PaddleOCR ─► gom đoạn ─► [3] segments.json + to_translate.txt
                                                                                    │
-                     [4] manual: chờ translated.txt  /  auto: Claude API ◄─────────┘
+                     [4] dịch qua server riêng (ai-integration-service)  ◄─────────┘
                                                                                    │
                      [5] sub.ass = ô che sub cũ (bbox, đúng thời gian từng câu) + sub mới → burn ─► output.mp4
 ```
@@ -25,7 +25,7 @@ video ─► [0] ffmpeg -i: softsub? ──có──► trích .srt ────
    **GPU NVIDIA** (tùy chọn): gỡ `paddlepaddle`, cài bản GPU theo hướng dẫn tại paddlepaddle.org.cn (chọn đúng CUDA), ví dụ
    `pip install paddlepaddle-gpu==3.3.1 -i https://www.paddlepaddle.org.cn/packages/stable/cu126/`, rồi đặt `ocr.use_gpu: true` trong `config.yaml`.
 4. Lần chạy đầu PaddleOCR tự tải model (~100 MB) về `%USERPROFILE%\.paddlex\official_models`.
-5. Dịch tự động: cài Claude Code, chạy `claude` → `/login` một lần (dịch qua `claude -p`, không cần API key).
+5. Dịch: gọi server riêng qua VPN WireGuard. Chép `.env.example` thành `.env`, điền `NTT_TRANSLATE_KEY` (X-KEY) và `NTT_TRANSLATE_URL`. Chạy từ app NTT Auto thì nhập ở ⚙️ Cấu hình chung → Nâng cao.
 
 ## Dùng
 
@@ -34,7 +34,7 @@ python main.py extract video.mp4                 # bước 0–3 → work\video\
 python main.py extract video.mp4 --roi auto      # tự dò vùng sub, được nhiều vùng (tiêu đề + thoại)
 python main.py extract video.mp4 --roi "0,1400,1080,400;0,100,1080,300"   # 1 hoặc nhiều vùng
 python main.py debug video.mp4                   # ảnh work\video\debug\*.jpg: xanh = ROI, đỏ = bbox sub
-python main.py translate video.mp4 --mode auto   # hoặc tự đặt work\video\translated.txt rồi chạy --mode manual
+python main.py translate video.mp4               # dịch qua server (--mode manual chỉ giữ cho lệnh cũ, vẫn dịch qua server)
 python main.py render video.mp4                  # --no-cover: không vẽ ô che
 python main.py cover video.mp4                   # chỉ che sub cũ → workideo
 osub.mp4

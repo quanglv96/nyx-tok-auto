@@ -55,7 +55,7 @@ test('FEAT-031 AC-1 postDouyin báo vlog/product và localizeOne chuyển tiếp
     const dataDir = tmp();
     const p = new TiktokScheduler({dataDir, douyinChannels: 'https://www.douyin.com/user/A', douyinKeywords: 'k'});
     Object.assign(p, {env: {ffmpeg: 'ff'}, running: true,
-        io: {douyinHeaders: async () => ({}), localizeOne: (ctx, env, aweme, opts) => localizeOne(ctx, env, aweme, {...opts, allowNoSub: false, io})}});
+        io: {douyinHeaders: async () => ({}), localizeOne: (ctx, env, aweme, opts) => localizeOne(ctx, env, aweme, {...opts, io})}});
     for (const kind of ['vlog', 'product']) {
         assert.equal(await p.postDouyin({}, {secUid: 's', aweme: aw('1', 1)}, kind), false);
     }
@@ -164,12 +164,14 @@ function localizeIo(output) {
     return {io, calls};
 }
 
-test('TC-13 vlog không có sub → chèn nhạc vào file gốc và vẫn trả file để đăng', async () => {
+// FEAT-042 BR-1 thay quy tắc cũ "vlog không sub vẫn đăng kèm nhạc"
+test('TC-13 vlog không có sub → không trả file để đăng, không chèn nhạc, nêu lý do', async () => {
     const {io, calls} = localizeIo(null);
-    const r = await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, allowNoSub: true, io});
-    assert.equal(r.output, '/v/a.mp4.music.mp4');
-    assert.deepEqual(calls.music, ['/v/a.mp4']);
-    assert.equal(r.error, null);
+    const r = await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, style: 'vlog', io});
+    assert.equal(r.output, null);
+    assert.equal(r.dubbed, false);
+    assert.deepEqual(calls.music, []);
+    assert.equal(r.error, 'Video không có sub');
 });
 
 test('TC-11 sản phẩm không có sub → không render, trả lỗi "không có sub"; có sub thì chèn nhạc vào bản Việt hoá', async () => {
@@ -218,11 +220,11 @@ function makeScheduler(cfg = {}, opts = {}) {
         },
         douyinHeaders: async () => ({}),
         localizeOne: async (ctx, env, aweme, o) => {
-            p.calls.localize.push({id: aweme.aweme_id, allowNoSub: o.allowNoSub});
+            p.calls.localize.push({id: aweme.aweme_id, style: o.style});
             if (opts.localizeFail?.includes(aweme.aweme_id)) throw new Error('tải lỗi');
             const output = path.join(dir, `${aweme.aweme_id}.mp4`);
             fs.writeFileSync(output, 'x');
-            return {file: output, output};
+            return {file: output, output, dubbed: true};
         },
         uploadToTiktok: async (ctx, file, caption) => { p.calls.tiktok.push(file); p.calls.captions.push(caption); },
         sendTelegram: async (c, text) => { p.calls.telegram.push(text); return true; },
@@ -272,7 +274,7 @@ test('AC-2/AC-5/TC-12 vlog từ hàng chờ: đăng TikTok, ghi posted', async (
     assert.equal(await p.postDouyin('dctx', pick, 'vlog'), true);
     assert.equal(p.calls.tiktok.length, 1);
     assert.deepEqual(p.calls.captions, ['#chung']); // D-11: chưa nhập douyinCaption → caption chung
-    assert.equal(p.calls.localize[0].allowNoSub, true);
+    assert.equal(p.calls.localize[0].style, 'vlog');
     const again = new ChannelStore(p.store.file);
     assert.deepEqual(again.items.get('1003'), {secUid: 'A', awemeId: '1003', createTime: 300, status: 'posted'});
     assert.ok(!fs.existsSync(path.join(p.cfg.dataDir, '1003.mp4')));
@@ -312,7 +314,7 @@ test('TC-11 sản phẩm lỗi/không sub → thử video kế trong cùng khung
         {search: {k2: [V.v1], k1: [V.v2]}, localizeFail: ['1001'], rand: () => 0.2});
     assert.equal(await p.runSlot(slotAt(17, 8), 1), true);
     assert.deepEqual(p.calls.localize.map(c => c.id), ['1001', '1002']);
-    assert.equal(p.calls.localize[0].allowNoSub, false);
+    assert.equal(p.calls.localize[0].style, 'product');
     assert.deepEqual(p.calls.captions, ['#rieng']);
 });
 
@@ -340,7 +342,7 @@ test('FEAT-033 AC-13/TC-14 localizeOne: vlog bị FLAG → không chèn nhạc, 
     const {io, calls} = localizeIo(null);
     let sent;
     io.vietSub = async (ff, file, dir, o) => (sent = o.precheck, {output: null, verdict: {result: 'FLAG', score: 5.5, reasons: ['a', 'b']}});
-    const r = await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, allowNoSub: true, io});
+    const r = await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, style: 'vlog', io});
     assert.equal(sent, true);
     assert.equal(r.output, null);
     assert.equal(r.file, '/v/a.mp4');
@@ -570,11 +572,12 @@ test('FEAT-025 AC-6/TC-14 câu follow gửi sang subswap trong dub.follow_text; 
     assert.ok(!('follow_text' in calls.dub[2]));
 });
 
-test('FEAT-025 TC-17 vlog không sub có câu follow → chỉ chèn nhạc vào file gốc, vẫn trả file để đăng', async () => {
+test('FEAT-025 TC-17 vlog không sub có câu follow → vẫn không trả file để đăng (FEAT-042 BR-1)', async () => {
     const {io, calls} = followIo(null);
-    const r = await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, allowNoSub: true, followText: 'Follow nhé', io});
-    assert.equal(r.output, '/v/a.mp4.music.mp4');
-    assert.deepEqual(calls.music, ['/v/a.mp4']);
+    const r = await localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, style: 'vlog', followText: 'Follow nhé', io});
+    assert.equal(r.output, null);
+    assert.equal(r.dubbed, false);
+    assert.deepEqual(calls.music, []);
 });
 
 test('FEAT-025 TC-18 khoá douyinFollowText có trong defaults, FIELDS và ô cùng id trong dlgTiktok', () => {
@@ -683,7 +686,7 @@ test('LOGIC-02 TC-27 rand luôn ra video crawl, 3 khung → khung 1, 2 crawl, kh
     const clock = {t: at(17, 0)};
     const p = makeScheduler({douyinTimes: TIMES3}, {now: () => clock.t, rand: () => 0.9, search: [V.v4]});
     const emits = await runSchedule(p, clock);
-    assert.deepEqual(p.calls.localize, [{id: '1003', allowNoSub: true}, {id: '1002', allowNoSub: true}, {id: '1004', allowNoSub: false}]);
+    assert.deepEqual(p.calls.localize, [{id: '1003', style: 'vlog'}, {id: '1002', style: 'vlog'}, {id: '1004', style: 'product'}]);
     assert.deepEqual(statuses(emits.at(-1)), ['done', 'done', 'done']);
     assert.equal(p.state.productDay, '2026-12-17');
 });
@@ -693,14 +696,14 @@ test('LOGIC-02 TC-28 khung 1 đã đăng sản phẩm, rand ra crawl → khung c
     assert.equal(await p.runSlot(slotAt(17, 8), 1), true);
     p.rand = () => 0.9;
     assert.equal(await p.runSlot(slotAt(17, 20), 0), true);
-    assert.deepEqual(p.calls.localize.map(c => c.allowNoSub), [false, true]);
+    assert.deepEqual(p.calls.localize.map(c => c.style), ['product', 'vlog']);
 });
 
 test('LOGIC-02 TC-29 chỉ tick 1 khung → luôn là sản phẩm', async () => {
     const clock = {t: at(17, 0)};
     const p = makeScheduler({}, {now: () => clock.t, rand: () => 0.9, search: [V.v4, V.v2]});
     const emits = await runSchedule(p, clock, {until: () => p.calls.localize.length === 2}); // 2 ngày liên tiếp
-    assert.deepEqual(p.calls.localize.map(c => c.allowNoSub), [false, false]);
+    assert.deepEqual(p.calls.localize.map(c => c.style), ['product', 'product']);
     assert.deepEqual(emits.at(-1).map(e => new Date(e.at).getDate()), [18]); // FEAT-029 BR-6: sang ngày mới bỏ mục hôm qua
 });
 
@@ -1061,7 +1064,7 @@ test('FEAT-024 TC-15 lỗi phiên Douyin → SESSION_EXPIRED, lỗi khác giữ 
     assert.equal(seen.length, 1);
 });
 
-test('FEAT-024 TC-15 lỗi phiên ở 3 nút: chưa ghi hàng chờ/lịch sử, renderer bật banner', async () => {
+test('FEAT-024 TC-15 lỗi phiên ở 3 nút: chưa ghi hàng chờ/lịch sử, renderer hiện lý do; banner lấy từ trạng thái chung (FEAT-042)', async () => {
     const e = env24();
     const fail = async () => { throw new DouyinSessionError('hết hạn'); };
     for (const pick of [enqueueNew, claimBackfill]) {
@@ -1077,7 +1080,7 @@ test('FEAT-024 TC-15 lỗi phiên ở 3 nút: chưa ghi hàng chờ/lịch sử,
     }
     const r = src('renderer.js');
     const fn = r.slice(r.indexOf('async function testDouyinChannel'), r.indexOf('// FEAT-023 LOGIC-01'));
-    assert.match(fn, /\$\('douyinWarn'\)\.hidden = !msg\.startsWith\('SESSION_EXPIRED '\)/);
+    assert.match(main, /loadSession\(cfg\.dataDir\)\.status === 'expired' \? \['tiktok:Douyin'\]/);
     assert.match(fn, /replace\(\/\^SESSION_EXPIRED \/, ''\)/);
 });
 
@@ -1162,12 +1165,12 @@ test('LOGIC-01 TC-20 localizeOne log lần lượt: dùng lại + đường dẫ
     assert.ok(indexOfLine(fresh.lines, /Không có caption Douyin/) >= 0);
 });
 
-test('LOGIC-01 TC-21 vlog không sub (allowNoSub) → log chỉ chèn nhạc nền kèm đường dẫn gốc, không log lồng tiếng', async () => {
+test('LOGIC-01 TC-21 vlog không sub → log lý do kèm file gốc, không log chèn nhạc hay lồng tiếng (FEAT-042 BR-1)', async () => {
     const {io} = localizeIo(null);
-    const {result, lines} = await logsOf(() => localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, allowNoSub: true, io}));
-    assert.equal(result.output, '/v/a.mp4.music.mp4');
-    assert.ok(indexOfLine(lines, /chỉ chèn nhạc nền vào \/v\/a\.mp4$/) >= 0, JSON.stringify(lines));
-    assert.ok(indexOfLine(lines, /Chèn nhạc xong: \/v\/a\.mp4\.music\.mp4$/) >= 0);
+    const {result, lines} = await logsOf(() => localizeOne(null, {ffmpeg: 'ff'}, V.v1, {dataDir: tmp(), cfg: {}, style: 'vlog', io}));
+    assert.equal(result.output, null);
+    assert.ok(indexOfLine(lines, /video không có sub — không render \(file gốc: \/v\/a\.mp4\)$/) >= 0, JSON.stringify(lines));
+    assert.equal(indexOfLine(lines, /Chèn nhạc xong/), -1);
     assert.equal(indexOfLine(lines, /Lồng tiếng xong/), -1);
 });
 
@@ -1186,10 +1189,10 @@ test('BUG-01 TC-43 không còn ô, nút, lệnh "Việt hóa Douyin"', () => {
     assert.doesNotMatch(src('renderer.js'), /testDouyin\b|douyinResults/);
 });
 
-test('BUG-01 TC-44 ô chất lượng, nút Dừng, banner, nút test nằm trong featTiktok; mọi data-test có trong TESTS', () => {
+test('BUG-01 TC-44 ô chất lượng, nút Dừng, nút test nằm trong featTiktok; mọi data-test có trong TESTS', () => {
     const html = src('index.html');
     const tab = between(html, 'id="featTiktok"', 'id="dlgTiktok"');
-    for (const s of ['id="tDouyinQuality"', 'id="btnDouyinStop"', 'id="douyinWarn"', 'id="btnDouyinRelogin"', 'id="douyinStatus"', 'id="tDyKind"',
+    for (const s of ['id="tDouyinQuality"', 'id="btnDouyinStop"', 'id="douyinStatus"', 'id="tDyKind"',
         'data-test="douyin-flow"', 'data-test="douyin-new"', 'data-test="douyin-backfill"', 'data-test="douyin-dub"',
         'value="product"', 'value="vlog"']) assert.ok(tab.includes(s), s);
     const tests = between(src('renderer.js'), 'const TESTS = {', '\n};');
@@ -1649,7 +1652,7 @@ test('#31 TC-71 nút Human TikTok ở tab Đăng TikTok, không ở Test chung; 
         assert.ok(!common.includes(s), s);
     }
     for (const s of ['data-test="human-facebook"', 'data-test="human-xhs"', 'id="tHumanMin"']) assert.ok(common.includes(s), s);
-    assert.match(between(src('main.js'), "ipcMain.handle('test-human'", '// Comment link aff'), /site === 'tiktok' \? douyinChrome : toolChrome/);
+    assert.match(between(src('main.js'), "ipcMain.handle('test-human'", '// Gắn link aff'), /site === 'tiktok' \? douyinChrome : toolChrome/);
     const code = between(src('renderer.js'), "    'human-tiktok':", "    'human-facebook':");
     const values = {tDyHumanMin: '7', douyinHumanLikeRate: '25'};
     const calls = [];

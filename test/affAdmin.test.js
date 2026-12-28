@@ -36,7 +36,9 @@ test('mọi khoá cấu hình mặc định đều được form đọc/lưu và
     const hourKeys = /const OLD_HOUR_KEYS = \[([\s\S]*?)\];/.exec(renderer)[1].match(/\w+/g);
     assert.match(renderer, /cfg\.dayHours = formatDayHours\(dayHours\)/);
     assert.ok(ids.has('dayOverview'));
-    assert.deepEqual(defaultKeys().filter(k => !fields.includes(k) && k !== 'dayHours' && !hourKeys.includes(k)), []);
+    // FEAT-042 R-5: configVersion do app ghi lúc nâng cấp, không có ô nhập
+    assert.ok(!fields.includes('configVersion'));
+    assert.deepEqual(defaultKeys().filter(k => !fields.includes(k) && k !== 'dayHours' && k !== 'configVersion' && !hourKeys.includes(k)), []);
     assert.deepEqual(fields.filter(f => !ids.has(f)), []);
 });
 

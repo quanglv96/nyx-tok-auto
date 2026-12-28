@@ -1,6 +1,6 @@
 // FEAT-029 BUG-01: "Lịch tổng trong ngày" — mỗi giờ 0..23 tối đa 1 việc ưu tiên, lưu ở khoá cấu hình dayHours
 // dạng "8=post,9=tiktok" (giờ không ghi = Trống). CommonJS để renderer require và module ESM import được.
-const DAY_JOBS = {post: 'Đăng video', group: 'Đăng group', tiktok: 'Đăng TikTok', comment: 'Comment link aff'};
+const DAY_JOBS = {post: 'Đăng video', group: 'Đăng group', tiktok: 'Đăng TikTok', comment: 'Gắn link aff'};
 // BR-3: cấu hình cũ trùng giờ → giữ theo thứ tự này
 const LEGACY_KEYS = [['post', 'scheduleTimes'], ['group', 'fbGroupTimes'], ['tiktok', 'douyinTimes'], ['comment', 'fbCommentTimes']];
 
@@ -52,4 +52,10 @@ function dayCells(hours, entries, now) {
     }));
 }
 
-module.exports = {DAY_JOBS, LEGACY_KEYS, JOB_KEYS, legacyHours, jobAllowed, allowedHours, parseDayHours, formatDayHours, dayCells};
+// FEAT-042 BR-8: giờ chưa qua có việc mà lịch của tab chưa chạy → [{hour, kind, tab}]. lanes: {video, group, tiktok} đang chạy
+const VIDEO_TAB = ['video', 'Video FB & TikTok'];
+const JOB_TABS = {post: VIDEO_TAB, comment: VIDEO_TAB, group: ['group', 'Đăng group Facebook'], tiktok: ['tiktok', 'Đăng TikTok']};
+const idleHours = (hours, lanes, hourNow) => hours.flatMap((kind, hour) =>
+    (kind && hour >= hourNow && !lanes[JOB_TABS[kind][0]] ? [{hour, kind, tab: JOB_TABS[kind][1]}] : []));
+
+module.exports = {idleHours, DAY_JOBS, LEGACY_KEYS, JOB_KEYS, legacyHours, jobAllowed, allowedHours, parseDayHours, formatDayHours, dayCells};

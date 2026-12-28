@@ -1,5 +1,5 @@
-const {ipcRenderer} = require('electron');
-const {DAY_JOBS, JOB_KEYS, jobAllowed, allowedHours, parseDayHours, formatDayHours, dayCells} = require('./dayOverview.cjs');
+const {ipcRenderer, shell} = require('electron');
+const {DAY_JOBS, JOB_KEYS, jobAllowed, allowedHours, parseDayHours, formatDayHours, dayCells, idleHours} = require('./dayOverview.cjs');
 
 const $ = id => document.getElementById(id);
 
@@ -13,7 +13,7 @@ for (const name of ['alert', 'confirm']) {
     };
 }
 const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnabled', 'caption', 'tiktokEnabled', 'fbEnabled', 'fbHashtags', 'videosPerUrl', 'delayMinutes', 'maxScrolls',
-    'chromePath', 'chromeProfileDir', 'telegramToken', 'telegramAdmin', 'scheduleEnabled', 'humanEnabled', 'humanFacebook', 'humanXhs', 'humanLikeRate', 'humanMinutes', 'autoStart', 'autoRun',
+    'chromePath', 'chromeProfileDir', 'telegramToken', 'telegramAdmin', 'scheduleEnabled', 'humanEnabled', 'humanFacebook', 'humanXhs', 'humanLikeRate', 'humanMinutes', 'autoStart', 'autoRun', 'techMode',
     'jobPost', 'jobGroup', 'jobTiktok',
     'tfRandom', 'tfRotate', 'tfColor', 'tfFps', 'tfAudio', 'tfPip', 'reactionPath', 'subCover',
     'fbCommentEnabled', 'fbProfileUrl', 'fbCommentCount', 'fbCommentTemplate', 'fbCommentMaxScrolls',
@@ -36,13 +36,12 @@ $('steps').innerHTML = STEPS.map((s, i) => `<div class="step" id="step${i + 1}">
 function setStep({step, status, detail}) {
     if (step === 0) {
         if (status === 'idle') STEPS.forEach((_, i) => paint(i + 1, '', ''));
-        else $('stateChip').textContent = `Đang chạy — ${detail}`;
+        else $('jobChip').title = detail;
         return;
     }
     // bắt đầu bước mới → reset các bước phía sau
     if (status === 'running') for (let i = step + 1; i <= STEPS.length; i++) paint(i, '', '');
     paint(step, status, detail);
-    if (status === 'running') $('stateChip').textContent = 'Đang chạy';
 }
 
 function paint(n, status, detail) {
@@ -62,7 +61,30 @@ function addLog({type, msg}) {
         while (box.childElementCount > MAX_LOG_LINES) box.firstChild.remove();
         if ($('autoScroll').checked) box.scrollTop = box.scrollHeight;
     }
+    if (type === 'error' && logPanel.collapsed) setLogPanel({errors: logPanel.errors + 1});
 }
+
+// FEAT-042 BR-23: thu gọn / kéo chiều cao khung log, nhớ cho lần mở sau; đang thu gọn thì đếm dòng lỗi mới
+const logPanel = {collapsed: localStorage.getItem('logCollapsed') === '1', height: Number(localStorage.getItem('logHeight')) || 0, errors: 0};
+function setLogPanel(change) {
+    Object.assign(logPanel, change);
+    const {collapsed, height, errors} = logPanel;
+    localStorage.setItem('logCollapsed', collapsed ? '1' : '');
+    localStorage.setItem('logHeight', height);
+    $('logs').hidden = $('logResize').hidden = collapsed;
+    if (height) $('logs').style.flexBasis = `${height}px`;
+    $('btnLogToggle').textContent = collapsed ? '▴ Mở rộng' : '▾ Thu gọn';
+    $('logErrors').hidden = !errors;
+    $('logErrors').textContent = `${errors} lỗi mới`;
+}
+setLogPanel({});
+$('btnLogToggle').onclick = () => setLogPanel({collapsed: !logPanel.collapsed, errors: 0});
+$('logResize').onmousedown = e => {
+    e.preventDefault();
+    const bottom = e.clientY + $('logs').offsetHeight;
+    document.onmousemove = m => setLogPanel({height: Math.round(Math.min(Math.max(bottom - m.clientY, 60), window.innerHeight * 0.7))});
+    document.onmouseup = () => { document.onmousemove = document.onmouseup = null; };
+};
 
 // ---------- Config ----------
 async function loadConfig() {
@@ -75,6 +97,8 @@ async function loadConfig() {
     URL_LISTS.forEach(l => l.load(cfg[l.field] ?? ''));
     $('version').textContent = `v${cfg.version}`;
     $('st-total').textContent = cfg.total;
+    paintTech();
+    showUpgrade(cfg.upgrade);
 }
 
 function readForm() {
@@ -94,6 +118,53 @@ async function call(channel, ...args) {
         alert(msg);
         return false; // nơi gọi phân biệt được lỗi với thành công (B1-PMO#39)
     }
+}
+
+// ---------- FEAT-042 BR-9, BR-10: ngoài cửa sổ cấu hình đổi là lưu ngay, trong cửa sổ chờ bấm Lưu ----------
+let openedForm = ''; // form lúc mở cửa sổ cấu hình hoặc lần lưu gần nhất
+const formText = () => JSON.stringify(readForm());
+
+async function saveForm() {
+    const form = readForm();
+    if (await call('save-config', form) === false) return false;
+    openedForm = JSON.stringify(form);
+    paintTech();
+    paintSetup();
+    if ($('upgradeBanner').classList.contains('err')) showUpgrade((await ipcRenderer.invoke('get-config')).upgrade); // sao lưu lại được
+    return true;
+}
+
+function autoSave() {
+    if (!document.querySelector('dialog.cfg[open]')) saveForm();
+}
+
+function openConfig(dialog) {
+    openedForm = formText();
+    dialog.showModal();
+}
+
+function closeConfig(dialog) {
+    if (formText() === openedForm) dialog.close();
+    else $('dlgUnsaved').showModal();
+}
+
+$('btnUnsavedStay').onclick = () => $('dlgUnsaved').close();
+$('btnUnsavedSave').onclick = async () => {
+    $('dlgUnsaved').close();
+    if (await saveForm()) document.querySelector('dialog.cfg[open]')?.close();
+};
+$('btnUnsavedDrop').onclick = async () => {
+    $('dlgUnsaved').close();
+    await loadConfig();
+    openedForm = formText();
+    document.querySelector('dialog.cfg[open]')?.close();
+};
+
+// BR-11: chỉ gọi khi form vừa nạp hoặc vừa lưu → theo đúng giá trị đã lưu
+function paintTech() {
+    const on = $('techMode').checked;
+    document.body.classList.toggle('tech', on);
+    if (!on && !$('testView').hidden) document.querySelector('[data-view="dashView"]').click();
 }
 
 document.querySelectorAll('[data-pick]').forEach(btn => btn.onclick = async () => {
@@ -122,7 +193,7 @@ function describe(u) {
 // p = tiền tố id trong index.html (<p>List, <p>New, <p>Add, <p>Count, <p>Enabled), field = ô ẩn lưu cấu hình
 function urlList(p, enabledId, field, label, match) {
     const l = {field, urls: []};
-    const save = next => { l.urls = next; render(); call('save-config', readForm()); };
+    const save = next => { l.urls = next; render(); autoSave(); };
 
     function render() {
         $(field).value = l.urls.join('\n');
@@ -169,7 +240,7 @@ function urlList(p, enabledId, field, label, match) {
     $(`${p}New`).onkeydown = e => { if (e.key === 'Enter') add(); }; // không return false — sẽ chặn mọi phím gõ
     // Dán URL hợp lệ → thêm luôn, không cần Enter (chờ giá trị dán vào ô xong mới đọc)
     $(`${p}New`).onpaste = () => setTimeout(() => parseUrls($(`${p}New`).value).length && add());
-    $(enabledId).onchange = () => call('save-config', readForm());
+    $(enabledId).onchange = autoSave;
     l.load = text => { l.urls = parseUrls(text); render(); };
     return l;
 }
@@ -179,12 +250,12 @@ const URL_LISTS = [
     urlList('xhs', 'xhsEnabled', 'xhsUrls', 'Xiaohongshu', hostIs(/(^|\.)(rednote|xiaohongshu)\.com$/i)),
 ];
 
-// Tích chọn nền tảng đăng: bỏ tích thì khoá ô caption/hashtag tương ứng, lưu ngay
+// Tích chọn nền tảng đăng: bỏ tích thì khoá ô caption/hashtag tương ứng
 function syncPlatforms() {
     $('caption').disabled = !$('tiktokEnabled').checked;
     $('fbHashtags').disabled = !$('fbEnabled').checked;
 }
-for (const id of ['tiktokEnabled', 'fbEnabled']) $(id).onchange = () => { syncPlatforms(); call('save-config', readForm()); };
+for (const id of ['tiktokEnabled', 'fbEnabled']) $(id).onchange = () => { syncPlatforms(); autoSave(); };
 
 // FEAT-029 (BR-1, BR-2, BR-10, BR-11): tab "Lịch tổng trong ngày" — 24 ô giờ liền nhau, mỗi ô chọn 1 việc ưu tiên được phép
 // chạy (BR-13), đổi là lưu ngay. Giờ Trống ghi "lướt ngẫu nhiên" khi có loại lướt đang bật.
@@ -192,39 +263,77 @@ const pad = h => `${String(h % 24).padStart(2, '0')}:00`;
 const HUMAN_TOGGLES = ['humanEnabled', 'humanFacebook', 'humanXhs', 'douyinHumanEnabled'];
 const AUTO_RUN_TOGGLES = ['autoRun', 'fbGroupAutoRun', 'douyinAutoRun'];
 const STATUS_ICONS = {done: '✅', skip: '⏭️', pending: '⬜'};
-let calCells = []; // {box, status} của 24 ô, paintCalendar tô lại trên đúng phần tử này
+let calCells = []; // {box, status, warn} của 24 ô, paintCalendar tô lại trên đúng phần tử này
+let lanes = null;  // lịch tab nào đang chạy (paintRuntime cập nhật); null = chưa biết, chưa cảnh báo (FEAT-042 BR-8)
+let picked = [];   // các giờ đang chọn để gán một việc (FEAT-042 BR-24)
+let dragFrom = null;
 function renderDayOverview() {
     const browsing = ($('humanEnabled').checked && ($('humanFacebook').checked || $('humanXhs').checked)) || $('douyinHumanEnabled').checked;
     const cfg = readForm();
-    const options = [['', browsing ? 'Trống — lướt ngẫu nhiên' : 'Trống'], ...Object.entries(DAY_JOBS).filter(([kind]) => jobAllowed(cfg, kind))];
+    const options = [['', browsing ? 'Trống · Lướt' : 'Trống'], ...Object.entries(DAY_JOBS).filter(([kind]) => jobAllowed(cfg, kind))];
+    const optionNodes = list => list.map(([value, text]) => Object.assign(document.createElement('option'), {value, textContent: text}));
     // Giờ đang giữ việc bị bỏ tích hiện Trống, dayHours[h] không đổi tới khi PMO chọn việc khác (BR-14)
     calCells = allowedHours(cfg).map((kind, h) => {
         const select = document.createElement('select');
-        select.append(...options.map(([value, text]) => Object.assign(document.createElement('option'), {value, textContent: text})));
+        select.append(...optionNodes(options));
         select.value = kind;
         select.onchange = () => {
             dayHours[h] = select.value;
             paintCalendar();
-            call('save-config', readForm());
+            autoSave();
         };
         const box = document.createElement('div');
         const status = document.createElement('small');
-        box.append(Object.assign(document.createElement('b'), {textContent: pad(h)}), select, status);
-        return {box, status};
+        const warn = Object.assign(document.createElement('small'), {className: 'warn-text'});
+        const hour = Object.assign(document.createElement('b'), {textContent: pad(h), title: 'Kéo để chọn nhiều giờ'});
+        // chỉ kéo từ nhãn giờ, không cản ô chọn
+        hour.onmousedown = e => {
+            e.preventDefault();
+            dragFrom = h;
+            selectHours(h, h);
+        };
+        box.onmouseenter = () => { if (dragFrom !== null) selectHours(dragFrom, h); };
+        box.append(hour, select, status, warn);
+        return {box, status, warn};
     });
     $('dayOverview').replaceChildren(...calCells.map(c => c.box));
+    $('calBulkJob').replaceChildren(...optionNodes([['-', '— Chọn việc —'], ...options]));
     paintCalendar();
 }
+// FEAT-042 BR-24: chọn dãy giờ (kéo xuôi hay ngược) rồi gán một việc, lưu một lần
+function selectHours(from, to) {
+    const first = Math.min(from, to);
+    picked = Array.from({length: Math.abs(to - from) + 1}, (_, i) => first + i);
+    paintCalendar();
+}
+$('calBulkJob').onchange = () => {
+    if ($('calBulkJob').value === '-') return;
+    for (const h of picked) dayHours[h] = $('calBulkJob').value;
+    picked = [];
+    renderDayOverview();
+    autoSave();
+};
+$('btnBulkCancel').onclick = () => {
+    picked = [];
+    paintCalendar();
+};
+document.addEventListener('mouseup', () => { dragFrom = null; });
+document.querySelectorAll('[data-hours]').forEach(btn => btn.onclick = () => selectHours(...btn.dataset.hours.split('-').map(Number)));
 // T-44, T-46 (BR-11, BR-12): chỉ đổi lớp màu và chữ của ô có sẵn — dựng lại select sẽ đóng ô chọn PMO đang mở
 function paintCalendar() {
     const cfg = readForm();
     const hours = allowedHours(cfg); // giờ của việc bị bỏ tích tính là Trống (T-61)
     const cells = dayCells(hours, Object.values(plans).flat(), Date.now());
-    calCells.forEach(({box, status}, h) => {
+    const idle = lanes ? idleHours(hours, lanes, cells.findIndex(c => c.current)) : [];
+    calCells.forEach(({box, status, warn}, h) => {
         const {kind, items, current, past} = cells[h];
-        box.className = `cal-cell job-${kind || 'free'}${current ? ' now' : ''}${past ? ' past' : ''}`;
+        const stopped = idle.find(e => e.hour === h);
+        box.className = `cal-cell job-${kind || 'free'}${stopped ? ' idle' : ''}${picked.includes(h) ? ' picked' : ''}${current ? ' now' : ''}${past ? ' past' : ''}`;
         status.textContent = items.map(e => `${STATUS_ICONS[e.status]} ${fmtHour(e.at)} ${e.text}`).join('\n');
+        warn.textContent = stopped ? `⚠️ Sẽ không chạy: tab ${stopped.tab} chưa chạy` : '';
     });
+    $('calBulk').hidden = !picked.length;
+    $('calBulkText').textContent = `Đang chọn ${picked.length} giờ (${picked[0]}h–${picked.at(-1)}h), gán việc:`;
     $('calLegend').replaceChildren(...Object.entries({...DAY_JOBS, '': 'Trống'}).filter(([kind]) => jobAllowed(cfg, kind)).map(([kind, name]) =>
         Object.assign(document.createElement('span'), {
             className: `job-${kind || 'free'}`,
@@ -233,19 +342,31 @@ function paintCalendar() {
 }
 setInterval(paintCalendar, 60_000); // T-45: sang giờ mới thì đổi ô hiện tại
 HUMAN_TOGGLES.forEach(id => $(id).addEventListener('change', renderDayOverview));
-// T-57 (BR-13, BR-15): ô việc được phép chạy và ô tự chạy tab — đổi là lưu ngay
-Object.values(JOB_KEYS).forEach(id => $(id).addEventListener('change', () => { renderDayOverview(); call('save-config', readForm()); }));
-AUTO_RUN_TOGGLES.forEach(id => $(id).addEventListener('change', () => call('save-config', readForm())));
-$('tiktokFollowEnabled').addEventListener('change', () => call('save-config', readForm())); // FEAT-030 BR-9: lượt đang chờ dừng ngay
+// T-57 (BR-13, BR-15): ô tự chạy tab đổi là lưu ngay; ô việc được phép chạy nằm trong cửa sổ cấu hình nên chờ bấm Lưu (FEAT-042 D-3)
+Object.values(JOB_KEYS).forEach(id => $(id).addEventListener('change', () => { renderDayOverview(); autoSave(); }));
+AUTO_RUN_TOGGLES.forEach(id => $(id).addEventListener('change', autoSave));
+$('tiktokFollowEnabled').addEventListener('change', autoSave);
 
 $('btnSave').onclick = $('btnSaveCommon').onclick = $('btnGroupSave').onclick = $('btnTiktokSave').onclick =
     async e => {
         const dialog = e.currentTarget.closest('dialog'); // lấy trước await: currentTarget mất sau khi event xử lý xong
-        if (await call('save-config', readForm()) !== false) dialog?.close();
+        if (await saveForm()) dialog?.close();
     };
-// Modal cấu hình (FEAT-021): nút data-dialog mở modal, nút data-close đóng
-document.querySelectorAll('[data-dialog]').forEach(btn => btn.onclick = () => $(btn.dataset.dialog).showModal());
-document.querySelectorAll('dialog [data-close]').forEach(btn => btn.onclick = () => btn.closest('dialog').close());
+// Modal cấu hình (FEAT-021): nút data-dialog mở modal, nút data-close và phím Esc đóng, có thay đổi thì hỏi (FEAT-042 BR-9)
+document.querySelectorAll('[data-dialog]').forEach(btn => btn.onclick = () => openConfig($(btn.dataset.dialog)));
+document.querySelectorAll('dialog.cfg').forEach(dialog => {
+    dialog.querySelector('[data-close]').onclick = () => closeConfig(dialog);
+    dialog.addEventListener('cancel', e => {
+        e.preventDefault();
+        closeConfig(dialog);
+    });
+    // Chromium vẫn đóng cửa sổ khi bấm Esc liên tiếp dù đã chặn cancel → mở lại để hỏi, không để thay đổi chưa lưu nằm ngầm trong form
+    dialog.addEventListener('close', () => {
+        if (formText() === openedForm) return;
+        dialog.showModal();
+        closeConfig(dialog);
+    });
+});
 $('btnStart').onclick = async () => {
     await call('save-config', readForm());
     $('btnStart').disabled = true;
@@ -254,8 +375,8 @@ $('btnStart').onclick = async () => {
 };
 $('btnStop').onclick = () => call('stop');
 $('btnReplan').onclick = async () => { await call('save-config', readForm()); await call('replan'); };
-$('btnChrome').onclick = async () => { await call('save-config', readForm()); await call('open-chrome'); };
-$('btnTele').onclick = async () => { await call('save-config', readForm()); await call('test-telegram'); };
+$('btnChrome').onclick = async () => { await saveForm(); await call('open-chrome'); };
+$('btnTele').onclick = async () => { await saveForm(); await call('test-telegram'); };
 $('btnData').onclick = () => call('open-data-dir');
 $('btnEnv').onclick = () => { setEnv(null); call('recheck-env'); };
 $('btnClear').onclick = () => $('logs').innerHTML = '';
@@ -266,11 +387,20 @@ function setEnv(env) {
     chip.className = `chip ${env ? (env.ok ? 'ok' : 'err') : ''}`;
     chip.textContent = !env ? 'Đang kiểm tra môi trường…' : env.ok ? 'Môi trường OK' : 'Lỗi môi trường';
     chip.title = env?.error ?? '';
+    $('envError').hidden = !env?.error;
+    $('envError').firstElementChild.textContent = `Lỗi môi trường: ${env?.error}`;
 }
+// FEAT-042 BR-26: nội dung đã che khoá, token ở main
+$('btnDiag').onclick = async () => {
+    const text = await call('diagnostics');
+    if (!text) return;
+    await navigator.clipboard.writeText(text);
+    addLog({type: 'ok', msg: '📋 Đã chép chẩn đoán'});
+};
 
 ipcRenderer.on('log', (_, d) => addLog(d));
 ipcRenderer.on('step', (_, d) => setStep(d));
-ipcRenderer.on('env', (_, d) => setEnv(d));
+ipcRenderer.on('env', (_, d) => { setEnv(d); paintSetup(); });
 ipcRenderer.on('stats', (_, s) => Object.entries(s).forEach(([k, v]) => $(`st-${k}`) && ($(`st-${k}`).textContent = v)));
 const fmtTime = ts => new Date(ts).toLocaleString('vi-VN', {hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit'});
 const fmtHour = ts => new Date(ts).toLocaleTimeString('vi-VN', {hour: '2-digit', minute: '2-digit'});
@@ -290,8 +420,6 @@ ipcRenderer.on('state', (_, {running}) => {
     $('btnStart').disabled = running;
     $('btnStop').disabled = !running;
     $('btnChrome').disabled = running;
-    $('stateChip').className = `chip ${running ? 'run' : ''}`;
-    $('stateChip').textContent = running ? 'Đang chạy' : 'Đang dừng';
 });
 ipcRenderer.on('updater', (_, u) => {
     const chip = $('updChip');
@@ -310,7 +438,10 @@ document.querySelectorAll('[data-view]').forEach(btn => btn.onclick = () => {
     });
 });
 // Tab chức năng (FEAT-021): nhớ tab đang mở cho lần mở app sau
-document.querySelectorAll('#featNav [data-view]').forEach(btn => btn.addEventListener('click', () => localStorage.setItem('featTab', btn.dataset.view)));
+document.querySelectorAll('#featNav [data-view]').forEach(btn => btn.addEventListener('click', () => {
+    localStorage.setItem('featTab', btn.dataset.view);
+    document.querySelector('main').classList.toggle('cal-mode', btn.dataset.view === 'featCalendar'); // FEAT-042 BR-23: ẩn cột "Lịch đã lên"
+}));
 document.querySelector(`#featNav [data-view="${localStorage.getItem('featTab')}"]`)?.click();
 
 // ---------- Đăng group Facebook (FEAT-021) ----------
@@ -434,7 +565,7 @@ const TESTS = {
     'human-facebook': () => call('test-human', 'facebook', $('tHumanMin').value, readForm()),
     'human-xhs': () => call('test-human', 'xiaohongshu', $('tHumanMin').value, readForm()),
     'aff-crawl': () => call('test-aff-crawl', $('tAffUrl').value.trim()),
-    'fb-comment': async () => confirm('Comment THẬT link aff vào reels?') && (await call('save-config', readForm()), call('test-fb-comment', readForm())),
+    'fb-comment': async () => confirm('Gắn link aff: comment THẬT vào reels?') && (await call('save-config', readForm()), call('test-fb-comment', readForm())),
     'douyin-flow': async () => confirm('Đăng THẬT 1 video lên TikTok?') && await call('save-config', readForm()) !== false
         && testDouyinChannel('douyin-test-flow', $('tDyKind').value),
     'douyin-new': () => testDouyinChannel('douyin-test-new', $('tDyChannel').value),
@@ -450,16 +581,14 @@ const TESTS = {
 };
 
 // FEAT-024 T-12: nút test Douyin (theo kênh, 1 luồng) → mã, mô tả, giờ đăng (giờ VN) hoặc file lồng tiếng
-// Lỗi phiên (SESSION_EXPIRED) → banner + nút đăng nhập lại (TC-15)
+// Lỗi phiên (SESSION_EXPIRED): banner hết phiên chung do paintAuth hiện (FEAT-042 BR-20)
 async function testDouyinChannel(channel, ...args) {
     $('tDyResult').textContent = '';
-    $('douyinWarn').hidden = true;
     let r;
     try {
         r = await ipcRenderer.invoke(channel, ...args);
     } catch (err) {
         const msg = err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
-        $('douyinWarn').hidden = !msg.startsWith('SESSION_EXPIRED ');
         const text = msg.replace(/^SESSION_EXPIRED /, '');
         $('tDyResult').textContent = `❌ ${text}`;
         addLog({type: 'error', msg: `❌ ${text}`});
@@ -488,16 +617,16 @@ $('btnAffTest').onclick = async () => {
     }
 };
 
-$('btnDouyinLogin').onclick = $('btnDouyinRelogin').onclick = () => call('douyin-login');
+$('btnDouyinLogin').onclick = () => call('douyin-login');
 
-// ---------- Giọng lồng tiếng: chỉ hiện ô giọng của engine đang chọn, đổi là lưu ----------
+// ---------- Giọng lồng tiếng: chỉ hiện ô giọng của engine đang chọn ----------
 function syncDub() {
     const vieneu = $('dubEngine').value === 'vieneu';
     $('dubVoice').hidden = !vieneu;
     $('dubEdgeVoice').hidden = vieneu;
 }
 for (const id of ['dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume'])
-    $(id).addEventListener('change', () => { syncDub(); call('save-config', readForm()); });
+    $(id).addEventListener('change', () => { syncDub(); autoSave(); });
 let previewAudio = null;
 $('btnDubPreview').onclick = async () => {
     const btn = $('btnDubPreview');
@@ -548,4 +677,131 @@ TEST_STOPS.forEach(btn => btn.onclick = () => {
 
 ipcRenderer.on('test-progress', (_, text) => $('testStatus').textContent = $('douyinStatus').textContent = text);
 
+// ---------- FEAT-042: trạng thái chung (BR-6, BR-7), hết phiên (BR-20), nâng cấp (BR-12), checklist (BR-21), duyệt FLAG (BR-17) ----------
+const make = (tag, props = {}, ...children) => {
+    const node = Object.assign(document.createElement(tag), props);
+    node.append(...children);
+    return node;
+};
+
+let flagsShown = 0;
+async function paintRuntime() {
+    const r = await ipcRenderer.invoke('runtime').catch(() => null); // không dùng call: hỏi mỗi 2 giây, lỗi mà alert thì lặp mãi
+    if (!r) return;
+    $('jobChip').className = `chip ${r.job ? 'run' : ''}`;
+    $('jobChip').textContent = r.job ? `Đang chạy: ${r.job}` : 'Rảnh';
+    const on = Object.values(r.lanes).filter(Boolean).length;
+    $('laneChip').className = `chip ${on ? 'run' : ''}`;
+    $('laneChip').textContent = `${on}/3 lịch`;
+    const alerts = r.auth.length + r.flags;
+    $('alertChip').className = `chip ${alerts ? 'err' : ''}`;
+    $('alertChip').textContent = `${alerts} cảnh báo`;
+    $('flagCount').textContent = r.flags;
+    for (const [tab, name] of Object.entries(r.profiles)) $(`profile-${tab}`).textContent = `Chrome: ${name}`;
+    for (const k of ['PASS', 'FLAG', 'SKIP', 'NODUB']) $(`vd-${k}`).textContent = r.verdicts[k];
+    paintAuth(r.auth);
+    if (r.flags !== flagsShown && $('dlgFlags').open) renderFlags();
+    flagsShown = r.flags;
+    if (JSON.stringify(r.lanes) === JSON.stringify(lanes)) return;
+    lanes = r.lanes;
+    paintCalendar();
+}
+$('btnStopAll').onclick = async () => {
+    await call('stop-all');
+    paintRuntime();
+};
+
+// Khoá "<tab>:<trang>" (authAlerts.js) → tên tab và lệnh mở đúng Chrome của profile đó
+const LOGINS = {video: ['Video FB & TikTok', 'open-chrome'], tiktok: ['Đăng TikTok', 'douyin-login'], group: ['Đăng group Facebook', 'fbgroup-login']};
+let authShown = '';
+function paintAuth(keys) {
+    if (keys.join() === authShown) return; // không dựng lại nút đang bấm
+    authShown = keys.join();
+    $('authBanner').hidden = !keys.length;
+    $('authBanner').replaceChildren(...keys.map(key => {
+        const [tab, site] = key.split(':');
+        const [name, channel] = LOGINS[tab];
+        return make('div', {}, make('span', {textContent: `🔐 Hết phiên đăng nhập ${site} ở tab ${name}`}),
+            make('button', {textContent: 'Đăng nhập lại', onclick: () => call(channel)}));
+    }));
+}
+
+const TIKTOK_STEPS = ['Chọn', 'Chấm điểm', 'OCR/Dịch', 'Lồng tiếng', 'Đăng'];
+$('tiktokSteps').replaceChildren(...TIKTOK_STEPS.map(name => make('div', {className: 'step'}, make('b', {textContent: name}), make('small'))));
+function paintTiktok({id, step, status}) {
+    [...$('tiktokSteps').children].forEach((el, i) => {
+        const now = i === step;
+        el.className = `step ${now ? status : ''}${i < step ? 'ok' : ''}`;
+        el.children[1].textContent = now ? id : '';
+    });
+}
+ipcRenderer.on('tiktokStep', (_, d) => paintTiktok(d));
+
+let upgradeClosed = false;
+function showUpgrade(up) {
+    $('upgradeBanner').hidden = !up || upgradeClosed;
+    if (!up) return;
+    $('upgradeBanner').className = `banner ${up.error ? 'err' : ''}`;
+    $('upgradeBanner').firstElementChild.textContent = up.error
+        ? `Chưa sao lưu được cấu hình v1.0.33: ${up.error}\nApp chưa ghi cấu hình và không tự chạy lịch. Bấm Lưu cấu hình để thử lại.`
+        : `Đã nâng cấp lên v2: giữ nguyên ${up.keys} khoá cấu hình. Bản sao lưu v1.0.33: ${up.dir}`;
+    $('btnShowBackup').hidden = $('btnRestore').hidden = !!up.error;
+    $('btnShowBackup').onclick = () => call('show-file', up.dir);
+}
+$('btnHideUpgrade').onclick = () => { $('upgradeBanner').hidden = upgradeClosed = true; };
+$('btnRestore').onclick = $('btnRestoreCommon').onclick = () =>
+    confirm('Dừng mọi lịch, trả cấu hình về bản sao lưu v1.0.33 rồi đóng app?\nSau đó cài lại v1.0.33. Mở lại bản v2 thì app sẽ nâng cấp lần nữa.')
+    && call('restore-config');
+
+let setupClosed = false;
+async function paintSetup() {
+    const steps = await ipcRenderer.invoke('setup-status').catch(() => null);
+    if (!steps) return;
+    $('setupBox').hidden = setupClosed || steps.every(s => !s.missing.length);
+    $('setupBox').firstElementChild.textContent = steps.map(({name, missing}, i) =>
+        `${missing.length ? '⬜' : '✅'} ${i + 1}. ${name}${missing.length ? ` — còn thiếu: ${missing.join('; ')}` : ''}`).join('\n');
+}
+$('btnHideSetup').onclick = () => { $('setupBox').hidden = setupClosed = true; };
+
+let approving = false; // đang duyệt 1 video → khoá mọi nút trong hàng chờ
+async function renderFlags() {
+    const list = await call('flag-list');
+    if (!list) return;
+    const empty = list.length ? '' : 'Không có video nào chờ duyệt';
+    $('flagStatus').textContent = approving ? '⏳ Đang duyệt — xem tiến trình ở tab Đăng TikTok' : empty;
+    $('flagList').replaceChildren(...list.map(flagItem));
+}
+function flagItem(v) {
+    const url = `https://www.douyin.com/video/${v.awemeId}`;
+    const link = make('a', {href: url, textContent: url, onclick: e => {
+        e.preventDefault(); // mở bằng trình duyệt, không thay trang của app
+        shell.openExternal(url);
+    }});
+    const score = v.score == null ? 'Không có điểm' : `Điểm ${v.score.toFixed(1)}`;
+    const error = v.error ? `Lần duyệt trước lỗi: ${v.error}` : '';
+    return make('div', {className: 'url-item'}, link, make('div', {textContent: v.desc}),
+        make('div', {textContent: `${score} · ${v.reasons.join('; ')}`}), make('div', {className: 'warn-text', textContent: error}),
+        make('div', {className: 'actions'},
+            make('button', {className: 'primary', textContent: '✅ Duyệt & Đăng', disabled: approving, onclick: () => approveFlag(v)}),
+            make('button', {textContent: 'Bỏ qua', disabled: approving, onclick: async () => {
+                await call('flag-skip', v.awemeId);
+                renderFlags();
+            }})));
+}
+async function approveFlag(v) {
+    if (!confirm(`Đăng THẬT video này lên TikTok?\n${v.desc}\nBị FLAG vì: ${v.reasons.join('; ')}`)) return;
+    approving = true;
+    renderFlags();
+    await call('flag-approve', v.awemeId);
+    approving = false;
+    renderFlags();
+}
+$('alertChip').onclick = $('btnFlags').onclick = () => {
+    openConfig($('dlgFlags'));
+    renderFlags();
+};
+
 loadConfig();
+paintSetup();
+paintRuntime();
+setInterval(paintRuntime, 2000);

@@ -15,6 +15,7 @@ import {getDayPlan, setDayConfig} from '../src/dayPlan.js';
 import {GroupScheduler} from '../src/fbGroupPost.js';
 import {runJob} from '../src/jobQueue.js';
 import './dayPlan.test.js'; // FEAT-029 BUG-01: chạy cùng lệnh npm test (không sửa package.json)
+import './feat042.test.js';
 
 test('extractVideos lấy id + videoUrl, bỏ event không có video', () => {
     const json = {resource: {options: {events: [
@@ -147,7 +148,7 @@ test('FEAT-029 TC-8, TC-9 Pipeline: Bắt đầu sau giờ cuối → log hết 
         await advance(2 * 3600_000 + 2000);
         assert.equal(p.running, true);
         const last = plans.at(-1);
-        assert.deepEqual(last.map(e => e.text), ['Comment link aff', 'Đăng Facebook']);
+        assert.deepEqual(last.map(e => e.text), ['Gắn link aff', 'Đăng Facebook']);
         assert.ok(last.every(e => new Date(e.at).getDate() === 18 && e.status === 'pending'));
     });
 });
@@ -156,7 +157,7 @@ test('FEAT-030 TC-25 tab Đăng video, Đăng group chạy một mình → lư�
     const cfg = {dayHours: '12=comment', fbCommentEnabled: true, tiktokFollowEnabled: true, tiktokFollowTurns: '1', tiktokFollowHours: '10:00-11:00'};
     await withPipeline(t, day(17, 9), cfg, async ({p, plans, logs, advance}) => {
         await advance(2 * 3600_000);
-        assert.ok(plans.flat().every(e => e.text === 'Comment link aff'));
+        assert.ok(plans.flat().every(e => e.text === 'Gắn link aff'));
         assert.ok(!has(logs, /follow/i));
         const follow = getDayPlan(p.cfg).filter(e => e.kind === 'follow');
         assert.deepEqual(follow.map(e => e.status), ['pending']);
@@ -172,7 +173,7 @@ test('FEAT-029 TC-26, AC-13 Pipeline: comment bị chờ quá hết giờ hẹn 
         assert.deepEqual(plans.at(-1).map(e => e.status), ['pending']);
         release();
         await advance(1000);
-        assert.deepEqual(plans.at(-1).map(e => [e.text, e.status]), [['Comment link aff', 'done']]);
+        assert.deepEqual(plans.at(-1).map(e => [e.text, e.status]), [['Gắn link aff', 'done']]);
         assert.ok(!has(logs, /Bỏ lượt comment/));
     }, () => { runJob('Đăng TikTok', () => new Promise(r => { release = r; })); });
 });
@@ -288,7 +289,7 @@ test('FEAT-029 TC-31, AC-13 Pipeline: tắt lịch đăng, video đăng đều �
     await withPipeline(t, day(17, 9, 50), cfg, async ({plans, advance}) => {
         await advance(0);
         assert.equal(uploads.length, 1);
-        assert.deepEqual(plans.at(-1).slice(0, 2).map(e => [e.text, e.status]), [['Lướt Facebook', 'done'], ['Comment link aff', 'pending']]);
+        assert.deepEqual(plans.at(-1).slice(0, 2).map(e => [e.text, e.status]), [['Lướt Facebook', 'done'], ['Gắn link aff', 'pending']]);
         let group = false;
         runJob('Đăng group', async () => { group = true; });
         await advance(0);
@@ -310,7 +311,7 @@ test('FEAT-029 TC-32, AC-7 Pipeline: rảnh lúc 11:10, comment hẹn 10:00 và 
     try {
         await withPipeline(t, day(17, 10), cfg, async ({plans, advance}) => {
             await advance(1000);
-            assert.deepEqual(plans.at(-1).map(e => [e.text, e.status]), [['Comment link aff', 'done'], ['Đăng Facebook', 'done']]);
+            assert.deepEqual(plans.at(-1).map(e => [e.text, e.status]), [['Gắn link aff', 'done'], ['Đăng Facebook', 'done']]);
             assert.equal(doneAt[0], 0, 'comment xong khi chưa đăng video nào');
         }, p => {
             uploads = fakeVideos(p);
@@ -338,6 +339,7 @@ function groupCtx(onGroup) {
             onGroup(url);
             throw new Error('group giả');
         },
+        url: () => 'https://facebook.com/p',
         waitForTimeout: async () => {},
         $: async () => null,
     };
@@ -474,7 +476,7 @@ test('FEAT-029 TC-61, AC-22 Pipeline: tắt "Chỉ đăng vào các giờ" và b
     await withPipeline(t, day(17, 9), cfg, async ({plans, logs, advance}) => {
         await advance(61 * 60_000); // 10:01
         await advance(1000);
-        assert.deepEqual(plans.at(-1).slice(0, 2).map(e => [e.text, e.status]), [['Lướt Facebook', 'done'], ['Comment link aff', 'done']]);
+        assert.deepEqual(plans.at(-1).slice(0, 2).map(e => [e.text, e.status]), [['Lướt Facebook', 'done'], ['Gắn link aff', 'done']]);
         assert.equal(uploads.length, 0);
         assert.ok(!has(logs, /pinterest\.com/), 'không crawl');
     }, p => { uploads = fakeVideos(p); });
@@ -515,7 +517,7 @@ for (const [name, off, on] of [
             await advance(1000);
             assert.equal(p.running, true, 'vòng lặp quay không nghỉ');
             assert.equal(uploads.length, 1);
-            assert.deepEqual(plans.at(-1).map(e => [e.text, e.status]), [['Comment link aff', 'done']]);
+            assert.deepEqual(plans.at(-1).map(e => [e.text, e.status]), [['Gắn link aff', 'done']]);
         }, p => {
             uploads = fakeVideos(p);
             limitSpin(p);
@@ -545,7 +547,7 @@ test('FEAT-029 TC-68, AC-22 Pipeline: lượt 09 đang chờ thử lại, bỏ t
 
 for (const [label, cfg, untick] of [
     ['Đăng video', {dayHours: '9=post'}, p => setDayConfig({...p.cfg, jobPost: false})],
-    ['Comment link aff', {dayHours: '9=comment', fbCommentEnabled: true}, p => setDayConfig({...p.cfg, fbCommentEnabled: false})],
+    ['Gắn link aff', {dayHours: '9=comment', fbCommentEnabled: true}, p => setDayConfig({...p.cfg, fbCommentEnabled: false})],
     ['Đăng video', {scheduleEnabled: false}, p => p.replan({...p.cfg, jobPost: false})], // đăng liên tục
 ]) {
     test(`FEAT-029 TC-69 Pipeline: ${label} (${JSON.stringify(cfg)}) đang xếp hàng thì bị bỏ tích → tới lượt không chạy`, async t => {
@@ -558,7 +560,7 @@ for (const [label, cfg, untick] of [
                 await advance(0);
                 await advance(1000);
                 assert.ok(has(logs, new RegExp(`${label}: không còn trong lịch`)));
-                assert.ok(!has(logs, /pinterest\.com|comment link aff lỗi/));
+                assert.ok(!has(logs, /pinterest\.com|gắn link aff lỗi/));
                 assert.deepEqual(plans.at(-1), []);
                 assert.equal(p.running, true);
             } finally {
@@ -602,7 +604,7 @@ test('FEAT-029 TC-40, AC-13 Pipeline: comment 10 đã bật từ đầu đang tr
         release();
         await advance(0);
         await advance(1000);
-        assert.deepEqual(plans.at(-1).map(e => [e.text, e.status]), [['Đăng Facebook', 'done'], ['Comment link aff', 'done']]);
+        assert.deepEqual(plans.at(-1).map(e => [e.text, e.status]), [['Đăng Facebook', 'done'], ['Gắn link aff', 'done']]);
         assert.equal(uploads.length, 1);
     }, p => {
         uploads = fakeVideos(p);

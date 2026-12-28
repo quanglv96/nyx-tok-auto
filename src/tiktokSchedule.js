@@ -9,7 +9,8 @@ import {getDayPlan, saveDayPlan, skipPast, dayPlanVersion, onDayPlanChange} from
 import {parseInput, fetchUserPosts, fetchDetail, cachedSearch} from './crawlers/douyin.js';
 import {douyinHeaders} from './douyinFetch.js';
 import {localizeOne} from './douyin-localize.js';
-import {ChannelStore, pickBackfill, enqueueNew, loadQueue, saveQueue} from './douyin-channels.js';
+import {ChannelStore, pickBackfill, enqueueNew, loadQueue, saveQueue, addFlagged, flagFile} from './douyin-channels.js';
+import {noteAuth} from './authAlerts.js';
 import {uploadToTiktok} from './tiktok.js';
 import {sendTelegram} from './telegram.js';
 import {humanSession, parseMinutes} from './human.js';
@@ -17,6 +18,7 @@ import {followUsers} from './tiktokFollow.js';
 import {loadKeywords, pickProduct, reportUsage} from './affKeywords.js';
 
 const TAG = 'DOUYIN';
+const AUTH_KEY = 'tiktok:TikTok'; // khoá cảnh báo phiên (authAlerts.js), riêng với tab Video
 const DAY_MS = 86_400_000;
 const CHANNEL_CHECK_MS = 60 * 60_000; // BR-16: kiểm kênh mỗi giờ
 const TRIES = 3;                      // mỗi khung thử tối đa 3 video cùng loại
@@ -28,12 +30,38 @@ const PLAN_TEXT = 'Đăng TikTok (Douyin)';
 const HUMAN_TEXT = 'Lướt TikTok';
 const FOLLOW_TEXT = 'Follow TikTok';
 const KIND_TEXT = {product: 'video sản phẩm', vlog: 'video crawl từ kênh'};
+const RUN_TEXT = {product: 'Test 1 luồng', vlog: 'Test 1 luồng', flag: 'Duyệt & Đăng'}; // bản tạm theo deps.kind
+const STEP_PICK = 0, STEP_SCORE = 1, STEP_TRANSLATE = 2, STEP_DUB = 3, STEP_POST = 4; // FEAT-042 BR-15
+const VERDICTS = ['PASS', 'FLAG', 'SKIP', 'NODUB'];
 
 const splitList = (text, re) => [...new Set(String(text ?? '').split(re).map(s => s.trim()).filter(Boolean))];
 const dayKey = ts => new Date(ts).toLocaleDateString('sv-SE'); // YYYY-MM-DD theo giờ máy
 
+// FEAT-042 BR-15: dòng tiến độ của subswap → bước; tải video, khởi động OCR vẫn thuộc bước Chọn
+export function stepOf(text) {
+    if (text.startsWith('Kiểm chữ')) return STEP_SCORE;
+    if (text.startsWith('Lồng tiếng')) return STEP_DUB;
+    return /^(Cắt frame|OCR|Dịch|Đọc thử|Render)/.test(text) ? STEP_TRANSLATE : STEP_PICK;
+}
+
+const stateFile = dataDir => path.join(dataDir, 'douyin', 'schedule.json');
+const readState = file => {
+    try {
+        return JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch { // file thiếu hoặc hỏng → coi như chưa chạy gì
+        return null;
+    }
+};
+// FEAT-042 BR-16: bộ đếm của ngày chứa ts; đã sang ngày khác → về 0
+const verdictsOf = (state, ts) => {
+    const saved = state?.verdicts?.day === dayKey(ts) ? state.verdicts : {};
+    return {day: dayKey(ts), ...Object.fromEntries(VERDICTS.map(k => [k, Number(saved[k]) || 0]))};
+};
+export const todayVerdicts = (dataDir, now = Date.now()) => verdictsOf(readState(stateFile(dataDir)), now);
+
 // AC-15: kiểm cấu hình lúc Chạy lịch, báo đủ mọi mục còn thiếu. Link kênh sai → cảnh báo, bỏ qua link đó.
-// Có kind ('product' | 'vlog', nút Test 1 luồng) → chỉ cần mục của loại đó (BR-19). Giờ đăng chọn ở "Lịch tổng trong ngày" (FEAT-029)
+// Có kind ('product' | 'vlog', nút Test 1 luồng) → chỉ cần mục của loại đó (BR-19); 'flag' (Duyệt & Đăng) không cần kênh, từ khoá.
+// FEAT-042 BR-4: video từ kênh phải có lồng tiếng nên ô lồng tiếng tắt thì không chạy. Giờ đăng chọn ở "Lịch tổng trong ngày" (FEAT-029)
 export function checkTiktokConfig(cfg, kind) {
     const keywords = splitList(cfg.douyinKeywords, /[\r\n,;]+/);
     const channels = [];
@@ -47,10 +75,14 @@ export function checkTiktokConfig(cfg, kind) {
         }
     }
     const missing = [
-        kind !== 'product' && !channels.length && 'link kênh Douyin hợp lệ',
-        kind !== 'vlog' && !keywords.length && 'từ khoá sản phẩm',
+        (!kind || kind === 'vlog') && !channels.length && 'link kênh Douyin hợp lệ',
+        (!kind || kind === 'product') && !keywords.length && 'từ khoá sản phẩm',
     ].filter(Boolean);
-    if (missing.length) throw new Error(`${kind ? 'Test 1 luồng' : 'Lịch đăng TikTok'}: chưa có ${missing.join(', ')}`);
+    const problems = [
+        kind !== 'product' && cfg.dubEnabled === false && 'cần bật "Lồng tiếng Việt" trong ⚙️ Cấu hình tab Đăng TikTok',
+        missing.length && `chưa có ${missing.join(', ')}`,
+    ].filter(Boolean);
+    if (problems.length) throw new Error(`${RUN_TEXT[kind] ?? 'Lịch đăng TikTok'}: ${problems.join('; ')}`);
     return {channels, keywords};
 }
 
@@ -67,7 +99,7 @@ export class TiktokScheduler {
     plan = []; // {at, status, text} cho "Lịch đã lên"
     lastError = null; // lỗi gần nhất trong khung đang chạy → lý do bỏ khung
     lastCause = null; // lỗi gốc của lastError → runOnce ném lại, giữ được DouyinSessionError
-    lastVerdict = null; // {result, score, reasons} nếu video vừa thử bị FLAG/SKIP (FEAT-033)
+    lastVerdict = null; // {result, score, reasons} nếu video vừa thử bị FLAG/SKIP (FEAT-033) hoặc NODUB (FEAT-042 BR-2)
     lastStuck = false; // video vừa thử bị kẹt (FEAT-035); sau tryPost còn true = bỏ vì kẹt đủ MAX_STUCK lần
     aff = {keywords: [], recentProductIds: []}; // từ khoá mới kèm sản phẩm, tải lại đầu mỗi lượt đăng sản phẩm (FEAT-039)
     humanSlot = null; // phiên lướt TikTok hoặc lượt follow kế tiếp (1 mục trong plan)
@@ -85,19 +117,24 @@ export class TiktokScheduler {
         this.store = new ChannelStore(path.join(cfg.dataDir, 'douyin', 'channels.txt'));
         this.ids = new IdStore(path.join(cfg.dataDir, 'crawled_ids.txt'));
         this.queueFile = path.join(cfg.dataDir, 'douyin', 'queue.json');
-        this.stateFile = path.join(cfg.dataDir, 'douyin', 'schedule.json');
+        this.flagFile = flagFile(cfg.dataDir);
+        this.stateFile = stateFile(cfg.dataDir);
         this.state = this.loadState();
     }
 
     // BR-17: after = mốc bắt đầu khung đã chạy gần nhất, productDay = ngày gần nhất đã đăng sản phẩm,
-    // humanAfter = mốc bắt đầu khung lướt đã chạy gần nhất (BR-25, chỉ có khi đã lướt)
+    // humanAfter = mốc bắt đầu khung lướt đã chạy gần nhất (BR-25, chỉ có khi đã lướt), verdicts = bộ đếm theo ngày (FEAT-042 BR-16)
     loadState() {
-        let saved = null;
-        try {
-            saved = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
-        } catch { /* file thiếu hoặc hỏng → coi như chưa chạy gì */ }
+        const saved = readState(this.stateFile);
         const humanAfter = Number(saved?.humanAfter);
-        return {after: Number(saved?.after) || 0, productDay: String(saved?.productDay ?? ''), ...(humanAfter > 0 && {humanAfter})};
+        return {after: Number(saved?.after) || 0, productDay: String(saved?.productDay ?? ''), ...(humanAfter > 0 && {humanAfter}),
+            ...(saved?.verdicts && {verdicts: saved.verdicts})};
+    }
+
+    countVerdict(result) {
+        this.state.verdicts = verdictsOf(this.state, this.now());
+        this.state.verdicts[result]++;
+        this.saveState();
     }
 
     saveState() {
@@ -161,7 +198,7 @@ export class TiktokScheduler {
         if (this.humanSlot?.at <= slot.at) return this.humanTurn(); // phiên lướt hẹn trước mà chưa chạy → lướt trước (BR-7)
         // T-37 (BR-7, BR-8): xin lượt hàng đợi chung rồi mới lấy khoá Chrome Douyin (R-5); tới lượt đã qua ngày → bỏ
         const res = await runJob('Đăng TikTok', () => this.runSlot(slot, pending.length - 1),
-            {deadline: nextMidnight(slot.start), now: this.now, valid: () => this.#day().includes(slot)});
+            {deadline: nextMidnight(slot.start), now: this.now, valid: () => this.running && this.#day().includes(slot)});
         if (res?.dropped) return; // bị bỏ khỏi lịch lúc đang xếp hàng → lên lại
         if (res?.expired) {
             logWarn(TAG, `Khung ${fmtTime(slot.start)} đã qua ngày — bỏ`);
@@ -176,7 +213,7 @@ export class TiktokScheduler {
 
     stop() {
         if (!this.running) return;
-        log(TAG, `⏹️ Đang dừng ${this.deps.kind ? 'test 1 luồng' : 'lịch đăng TikTok'}...`);
+        log(TAG, `⏹️ Đang dừng ${RUN_TEXT[this.deps.kind] ?? 'lịch đăng TikTok'}...`);
         this.running = false;
         clearInterval(this.channelTimer);
         if (this.child) (this.deps.kill ?? (p => p.kill()))(this.child);
@@ -261,6 +298,32 @@ export class TiktokScheduler {
             throw this.lastCause ?? new Error('Không còn video chưa đăng');
         } finally {
             this.running = false;
+        }
+    }
+
+    // FEAT-042 BR-18, BR-19: đăng một video trong hàng chờ FLAG, không chấm điểm lại. Đăng xong thì rời hàng chờ; lỗi thì ở lại kèm lý do.
+    // Lịch đang chạy → gọi trên chính lịch đó; không thì main.js tạo bản tạm (kind 'flag'), chỉ "chạy" trong lượt duyệt này
+    async approve(awemeId) {
+        const find = () => loadQueue(this.flagFile).find(q => q.awemeId === awemeId);
+        const solo = !this.running;
+        this.running = true;
+        try {
+            await runJob('Duyệt & Đăng video FLAG', () => this.#withLock(async () => {
+                if (!this.running) throw new Error('Đã dừng');
+                const item = find();
+                if (!item) throw new Error('Video không còn trong hàng chờ duyệt');
+                this.env ??= await this.deps.getEnv();
+                this.lastError = null;
+                const aweme = {aweme_id: item.awemeId, create_time: item.createTime, desc: item.desc};
+                if (await this.postDouyin(await this.deps.openCtx(), {secUid: item.secUid, aweme}, item.kind, {precheck: false})) return;
+                throw new Error(this.lastVerdict?.reasons.join('; ') ?? this.lastError ?? 'Đã dừng');
+            }));
+            saveQueue(this.flagFile, loadQueue(this.flagFile).filter(q => q.awemeId !== awemeId));
+        } catch (err) {
+            saveQueue(this.flagFile, loadQueue(this.flagFile).map(q => (q.awemeId === awemeId ? {...q, error: err.message} : q)));
+            throw err;
+        } finally {
+            if (solo) this.running = false;
         }
     }
 
@@ -409,12 +472,18 @@ export class TiktokScheduler {
         return null;
     }
 
-    // Ghi "processing" trước khi tải → Việt hoá (vlog cho phép không sub) → đăng TikTok → ghi posted/failed
-    async postDouyin(ctx, {secUid, aweme, aff}, kind) {
+    // Ghi "processing" trước khi tải → Việt hoá → đăng TikTok → ghi posted/failed
+    // FEAT-042 BR-1, BR-3: video từ kênh không có lồng tiếng → lastVerdict NODUB, tryPost lấy video khác. precheck: false = lượt duyệt FLAG
+    async postDouyin(ctx, {secUid, aweme, aff}, kind, {precheck = true} = {}) {
         const id = String(aweme.aweme_id);
         this.store.add(secUid, aweme, 'processing');
         this.ids.add(id, 'Douyin');
-        let res = null, ok = false;
+        let res = null, ok = false, step = STEP_PICK;
+        const showStep = (n, status = 'running') => {
+            step = Math.max(step, n);
+            bus.emit('tiktokStep', {id, step, status});
+        };
+        showStep(STEP_PICK);
         this.lastVerdict = null;
         try {
             // FEAT-035 BR-9: chỉ canh kẹt phần lấy thông tin → tải → Việt hoá, không canh bước đăng
@@ -424,16 +493,29 @@ export class TiktokScheduler {
                 const headers = await this.io.douyinHeaders(ctx);
                 if (!watched.isRunning()) throw new Error('Đã dừng');
                 return this.io.localizeOne(ctx, this.env, aweme, {quality: '720', headers, dataDir: this.cfg.dataDir, cfg: this.cfg,
-                    allowNoSub: kind === 'vlog', style: kind, followText: this.cfg.douyinFollowText, ...watched});
+                    precheck, style: kind, followText: this.cfg.douyinFollowText, ...watched,
+                    onProgress: text => {
+                        watched.onProgress(text);
+                        if (watched.isRunning() && stepOf(text) > step) showStep(stepOf(text));
+                    }});
             });
             this.lastVerdict = res.verdict ?? null;
+            if (!this.lastVerdict && kind === 'vlog' && res.dubbed !== true) {
+                this.lastVerdict = {result: 'NODUB', reasons: [`Không có lồng tiếng: ${res.error ?? 'không đọc được câu nào'}`]};
+                logWarn(TAG, `Bỏ video ${id}: ${this.lastVerdict.reasons[0]} — không đăng TikTok`);
+            }
+            const judged = this.lastVerdict || res.output;
+            if (judged && precheck && !this.deps.kind) this.countVerdict(this.lastVerdict?.result ?? 'PASS'); // nút Test, lượt duyệt không tính
             if (!this.lastVerdict) {
                 if (!res.output) throw new Error(res.error ?? 'Không render được video');
                 if (!this.running) throw new Error('Đã dừng');
+                showStep(STEP_POST);
                 await this.io.uploadToTiktok(ctx, res.output, this.cfg.douyinCaption || this.cfg.caption || '');
+                noteAuth(AUTH_KEY);
                 ok = true;
             }
         } catch (err) {
+            noteAuth(AUTH_KEY, err);
             if (this.running) {
                 this.lastError = `${id}: ${err.message}`;
                 this.lastCause = err;
@@ -445,13 +527,18 @@ export class TiktokScheduler {
             for (const f of [res?.file, res?.output]) if (f) fs.rmSync(f, {force: true});
             if (res?.file) fs.rmSync(res.file.replace(/\.[^.\\/]+$/, '') + '.captions.json', {force: true});
         }
+        showStep(step, ok ? 'ok' : 'error');
         this.store.add(secUid, aweme, ok ? 'posted' : 'failed');
         const productText = await this.#useProduct(aff, id, ok);
         if (ok) {
             logOk(TAG, `✅ Đã đăng TikTok ${id}`);
             await this.#notify(`✅ Đăng TikTok thành công (${KIND_TEXT[kind]})\nID video: ${id}${productText}`);
         } else if (this.lastVerdict?.result === 'FLAG') { // BR-14: SKIP chỉ ghi log (localizeOne)
-            await this.#notify(`🚩 Video cần xem lại, không đăng (${KIND_TEXT[kind]})\nhttps://www.douyin.com/video/${id}\nLý do: ${res.error}`);
+            const {score, reasons} = this.lastVerdict;
+            addFlagged(this.flagFile, {secUid, awemeId: id, createTime: Number(aweme.create_time) || 0, kind, desc: aweme.desc ?? '',
+                score, reasons, at: this.now()});
+            await this.#notify(`🚩 Video cần xem lại, không đăng (${KIND_TEXT[kind]})\nhttps://www.douyin.com/video/${id}\nLý do: ${res.error}`
+                + '\nDuyệt trong app: tab Đăng TikTok → Hàng chờ duyệt');
         }
         return ok;
     }

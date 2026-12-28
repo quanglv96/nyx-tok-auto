@@ -20,9 +20,9 @@ export async function withMusic(env, file, dataDir, {onLog, onChild, io = IO} = 
     return (await io.transformVideo(env.ffmpeg, file, {musicPath}, {onLog, onChild})).output;
 }
 
-// allowNoSub (vlog, BR-8): không ra bản Việt hoá thì chỉ chèn nhạc vào file gốc; sản phẩm (BR-7) trả lỗi "không có sub"
+// Không có sub → trả lỗi "không có sub". dubbed = file ra có giọng Việt (FEAT-042 BR-1); precheck: false = bỏ chấm điểm (BR-18)
 // followText (FEAT-025 BR-6): câu kêu gọi follow subswap chèn vào quãng nghỉ của giọng lồng tiếng; trống → không chèn
-export async function localizeOne(ctx, env, aweme, {quality, headers, dataDir, cfg, allowNoSub = false, followText = '', style,
+export async function localizeOne(ctx, env, aweme, {quality, headers, dataDir, cfg, precheck = true, followText = '', style,
     isRunning = () => true, onChild = () => {}, onProgress = () => {}, io = IO} = {}) {
     const stopped = () => { if (!isRunning()) throw new Error('Đã dừng'); };
     const onLog = line => log('DOUYIN', line);
@@ -38,8 +38,8 @@ export async function localizeOne(ctx, env, aweme, {quality, headers, dataDir, c
     stopped();
     const follow = String(followText ?? '').trim();
     const dub = follow ? {...dubSettings(cfg), follow_text: follow} : dubSettings(cfg);
-    let {output, verdict} = await io.vietSub(env.ffmpeg, file, path.join(dataDir, 'subswap'),
-        {captions, dub, translate: cfg, style, precheck: true, onProgress, onLog: line => log('SUB', line), onChild})
+    let {output, verdict, voiced} = await io.vietSub(env.ffmpeg, file, path.join(dataDir, 'subswap'),
+        {captions, dub, translate: cfg, style, precheck, onProgress, onLog: line => log('SUB', line), onChild})
         .finally(() => onChild(null));
     stopped();
     const result = {awemeId: aweme.aweme_id, desc: info.desc ?? aweme.desc ?? '', file, reused};
@@ -50,18 +50,14 @@ export async function localizeOne(ctx, env, aweme, {quality, headers, dataDir, c
         logWarn('DOUYIN', `Bỏ video ${aweme.aweme_id} (${verdict.result}): không dịch, không lồng tiếng, không đăng`);
         return {...result, output: null, verdict, error};
     }
-    if (output) log('DOUYIN', `🎙️ Lồng tiếng xong: ${output}`);
-    let base = output;
-    if (!output && allowNoSub) {
-        logWarn('DOUYIN', `${aweme.aweme_id}: vlog không có sub tiếng Trung → chỉ chèn nhạc nền vào ${file}`);
-        base = file;
-    }
-    if (base) {
+    if (output) {
+        log('DOUYIN', `🎙️ Lồng tiếng xong: ${output}`);
+        const base = output;
         output = await withMusic(env, base, dataDir, {...child, io}).finally(() => onChild(null));
         if (output !== base) log('DOUYIN', `🎵 Chèn nhạc xong: ${output}`);
     }
     stopped();
     if (output) logOk('DOUYIN', `${aweme.aweme_id} → ${output}`);
     else logWarn('DOUYIN', `${aweme.aweme_id}: video không có sub — không render (file gốc: ${file})`);
-    return {...result, output, error: output ? null : 'Video không có sub'};
+    return {...result, output, dubbed: !!output && voiced === true, error: output ? null : 'Video không có sub'};
 }

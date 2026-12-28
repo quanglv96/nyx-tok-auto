@@ -97,6 +97,8 @@ const defaults = () => ({
     tiktokFollowCount: '5-20',           // số người mỗi lượt (random trong khoảng)
     tiktokFollowTurns: '1-2',            // số lượt mỗi ngày (random một lần / ngày)
     tiktokFollowHours: '08:00-23:00',    // app tự bốc giờ Trống trong khoảng này
+    techMode: false,       // hiện các nút Test (FEAT-042 BR-11)
+    configVersion: 1,      // app tự ghi 2 sau khi sao lưu cấu hình v1.0.33 (src/configBackup.js)
 });
 
 const readJson = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return {}; } };
@@ -126,9 +128,17 @@ export function loadConfig() {
 export const autoRunTabs = cfg =>
     [cfg.autoRun && 'video', cfg.fbGroupAutoRun && 'fbgroup', cfg.douyinAutoRun && 'tiktok'].filter(Boolean);
 
+export const configFiles = () => [pointerFile(), envFile(loadConfig().dataDir)];
+
+// tắt máy giữa chừng vẫn còn nguyên file cũ
+function writeSafe(file, text) {
+    fs.writeFileSync(`${file}.tmp`, text);
+    fs.renameSync(`${file}.tmp`, file);
+}
+
 export function saveConfig(cfg) {
     const {dataDir, ...rest} = {...loadConfig(), ...cfg};
     fs.mkdirSync(dataDir, {recursive: true});
-    fs.writeFileSync(envFile(dataDir), Object.entries(rest).map(([k, v]) => `${envKey(k)}=${JSON.stringify(v)}`).join('\n') + '\n');
-    fs.writeFileSync(pointerFile(), JSON.stringify({dataDir}, null, 2));
+    writeSafe(envFile(dataDir), Object.entries(rest).map(([k, v]) => `${envKey(k)}=${JSON.stringify(v)}`).join('\n') + '\n');
+    writeSafe(pointerFile(), JSON.stringify({dataDir}, null, 2));
 }

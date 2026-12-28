@@ -20,7 +20,7 @@ export async function uploadToTiktok(ctx, filePath, caption) {
         await page.goto(UPLOAD_URL, {waitUntil: 'domcontentloaded', timeout: 60_000});
         await sleep(4000);
         if (page.url().includes('/login')) {
-            throw new Error('Chrome profile chưa đăng nhập TikTok — bấm "Mở Chrome đăng nhập" trên dashboard');
+            throw Object.assign(new Error('Chrome profile chưa đăng nhập TikTok — bấm "Mở Chrome đăng nhập" trên dashboard'), {login: true});
         }
         await dropVideoWithRetry(page, filePath);
         await dismissTutorialTooltip(page);

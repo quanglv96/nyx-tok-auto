@@ -99,6 +99,30 @@
         .dlg-head h2 { flex: 1; }
         .feat { overflow-y: auto; }
         #logs { flex: 0 0 28vh; }
+        .steps.five { grid-template-columns: repeat(5, 1fr); }
+        .steps.five .step { min-height: 52px; }
+        .stats.four { grid-template-columns: repeat(4, 1fr); margin: 8px 0; }
+        .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 18px; border-bottom: 1px solid var(--line); background: rgba(245,166,35,.12); color: var(--warn); }
+        .banner[hidden] { display: none; }
+        .banner.err { background: rgba(255,90,95,.12); color: var(--err); }
+        .banner > span:first-child { flex: 1; white-space: pre-line; overflow-wrap: anywhere; }
+        #authBanner > div { flex: 1 0 100%; display: flex; align-items: center; gap: 8px; }
+        .warn-text { color: var(--warn); font-size: 13px; margin-top: 3px; }
+        body:not(.tech) .dev { display: none !important; }
+        .tbtn, .subbtn, #btnTest, #btnGroupTest { background: transparent; border: 1px solid var(--muted); font-weight: 400; }
+        button.chip.err { font-weight: 600; }
+        .cal-cell.idle { border-color: var(--warn); border-style: dashed; }
+        .cal-cell.picked { outline: 2px solid var(--run); }
+        .cal-cell b { cursor: pointer; user-select: none; }
+        .cal-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0; }
+        .cal-bulk select { width: auto; }
+        main.cal-mode { grid-template-columns: 1fr; }
+        main.cal-mode aside { display: none; }
+        #logResize { height: 6px; flex: none; cursor: ns-resize; border-radius: 3px; background: var(--line); margin-top: 6px; }
+        details { margin-top: 14px; }
+        summary { cursor: pointer; font-weight: 600; }
+        dialog.ask { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; }
+        dialog.ask::backdrop { background: rgba(0, 0, 0, .6); }
         .logbox .warn { color: var(--warn); } .logbox .error { color: var(--err); } .logbox .ok { color: var(--ok); } .logbox .info { color: #c3c9d3; }
     </style>
 </head>
@@ -109,13 +133,39 @@
     <button id="btnUpdate" title="Kiểm tra bản mới">🔄 Kiểm tra cập nhật</button>
     <span class="chip" id="envChip">Đang kiểm tra môi trường…</span>
     <button data-dialog="dlgCommon" title="Thư mục dữ liệu, việc được chạy, server dịch, Chrome, Telegram">⚙️ Cấu hình chung</button>
-    <span class="chip" id="stateChip">Đang dừng</span>
     <span class="chip" id="updChip" hidden></span>
     <div class="spacer"></div>
+    <span class="chip" id="jobChip">Rảnh</span>
+    <span class="chip" id="laneChip" title="Số lịch đang bật: Video FB & TikTok, Đăng TikTok, Đăng group">0/3 lịch</span>
+    <button class="chip" id="alertChip" title="Phiên đăng nhập hết hạn + video FLAG chờ duyệt — bấm để mở hàng chờ duyệt">0 cảnh báo</button>
+    <button id="btnStopAll" class="danger" title="Dừng cả 3 lịch, mọi test và lượt duyệt FLAG. Không đổi cấu hình">⏹ Dừng tất cả</button>
 </header>
+<div class="banner err" id="envError" hidden><span></span><button id="btnDiag">📋 Copy chẩn đoán</button></div>
+<div class="banner" id="authBanner" hidden></div>
+<div class="banner" id="upgradeBanner" hidden>
+    <span></span>
+    <button id="btnShowBackup">📁 Mở thư mục sao lưu</button>
+    <button id="btnRestore">↩ Khôi phục cấu hình v1.0.33</button>
+    <button id="btnHideUpgrade">✕ Đóng</button>
+</div>
+<div class="banner" id="setupBox" hidden><span></span><button id="btnHideSetup">✕ Đóng</button></div>
+<dialog class="ask" id="dlgUnsaved">
+    <h3>Cấu hình có thay đổi chưa lưu</h3>
+    <div class="actions">
+        <button id="btnUnsavedSave" class="primary">💾 Lưu</button>
+        <button id="btnUnsavedDrop" class="danger">Bỏ thay đổi</button>
+        <button id="btnUnsavedStay">Ở lại</button>
+    </div>
+</dialog>
+<dialog class="cfg" id="dlgFlags">
+    <div class="dlg-head"><h2>🚩 Hàng chờ duyệt FLAG</h2><button data-close>✕ Đóng</button></div>
+    <div class="warn-text">⚠️ "Duyệt &amp; Đăng" bỏ qua chấm điểm và đăng thật lên TikTok: tải lại → dịch → lồng tiếng → đăng. Muốn ngắt giữa chừng: Dừng tất cả.</div>
+    <div class="hint" id="flagStatus"></div>
+    <div id="flagList"></div>
+</dialog>
 <!-- ================= TAB CHỨC NĂNG (FEAT-021) ================= -->
 <nav class="top" id="featNav">
-    <button data-view="featVideo" class="active">🎬 Đăng video Facebook</button>
+    <button data-view="featVideo" class="active">🎬 Video FB & TikTok</button>
     <button data-view="featTiktok">🎵 Đăng TikTok</button>
     <button data-view="featGroup">👥 Đăng group Facebook</button>
     <button data-view="featCalendar">🗓️ Lịch tổng trong ngày</button>
@@ -131,16 +181,23 @@
                 <label class="check"><input type="checkbox" id="jobPost"> Đăng video Facebook</label>
                 <label class="check"><input type="checkbox" id="jobTiktok"> Đăng TikTok</label>
                 <label class="check"><input type="checkbox" id="jobGroup"> Đăng group</label>
-                <label class="check"><input type="checkbox" id="fbCommentEnabled"> Comment link aff</label>
+                <label class="check"><input type="checkbox" id="fbCommentEnabled"> Gắn link aff</label>
                 <label class="check"><input type="checkbox" id="tiktokFollowEnabled"> Follow TikTok</label>
                 <div class="hint">Follow TikTok chỉ chạy khi lịch tab Đăng TikTok đang chạy (tab đó cần có kênh và từ khoá Douyin). App tự bốc giờ Trống, không chọn giờ trên lịch tổng. Từ khoá, số người, số lượt: tab Đăng TikTok → ⚙️ Cấu hình.</div>
-                <div class="hint">Tự lưu ngay. Việc không tích thì không chọn được ở tab 🗓️ Lịch tổng trong ngày và không chạy theo lịch; giờ đã chọn được nhớ, tích lại là trở về. Tab Đăng video đang chạy mà bỏ tích Đăng video (khi đang đăng liên tục) hoặc tích thêm Comment link aff thì bấm "Cập nhật lịch" ở tab lịch để áp dụng.</div>
-                <h3>Server dịch phụ đề (Việt hóa Douyin)</h3>
+                <div class="hint">Bấm Lưu cấu hình để áp dụng. Việc không tích thì không chọn được ở tab 🗓️ Lịch tổng trong ngày và không chạy theo lịch; giờ đã chọn được nhớ, tích lại là trở về. Tab Video FB & TikTok đang chạy mà bỏ tích Đăng video (khi đang đăng liên tục) hoặc tích thêm Gắn link aff thì bấm "Cập nhật lịch" ở tab lịch để áp dụng.</div>
+                <h3>Chế độ kỹ thuật</h3>
+                <label class="check"><input type="checkbox" id="techMode"> Hiện các nút Test (chạy thử từng bước)</label>
+                <h3>Cấu hình v1.0.33</h3>
+                <div class="actions"><button id="btnRestoreCommon">↩ Khôi phục cấu hình v1.0.33</button></div>
+                <div class="hint">Dừng mọi lịch, trả cấu hình về bản sao lưu lúc nâng cấp rồi đóng app để cài lại v1.0.33.</div>
+                <details>
+                <summary>Nâng cao: server dịch phụ đề</summary>
                 <label>URL server dịch</label>
                 <input id="translateUrl" placeholder="http://10.8.0.1:2060 — trống = lấy từ biến môi trường / config.yaml">
                 <label>X-KEY</label>
                 <input id="translateKey" type="password" autocomplete="off">
-                <div class="hint">Trống = dùng NTT_TRANSLATE_URL / NTT_TRANSLATE_KEY hoặc subswap/config.yaml như cũ.</div>
+                <div class="hint">Trống = lấy từ biến môi trường NTT_TRANSLATE_URL / NTT_TRANSLATE_KEY, rồi tới subswap/config.yaml. X-KEY này dùng chung cho dịch phụ đề và AI đọc sản phẩm affiliate.</div>
+                </details>
                 <div class="actions">
                     <button id="btnData">📁 Mở thư mục</button>
                     <button id="btnEnv">🔄 Kiểm tra lại môi trường</button>
@@ -171,7 +228,7 @@
 <main>
     <aside>
         <h2>Lịch đã lên</h2>
-        <div id="plan" class="plan"><span class="hint">Chưa có lịch — bật Lịch đăng / Human action / Comment link aff rồi bấm Bắt đầu.</span></div>
+        <div id="plan" class="plan"><span class="hint">Chưa có lịch — bật Lịch đăng / Lướt tự nhiên / Gắn link aff rồi bấm Bắt đầu.</span></div>
     </aside>
     <section>
         <!-- ================= ĐĂNG VIDEO FACEBOOK (luồng crawl → đăng) ================= -->
@@ -180,10 +237,11 @@
             <button id="btnStart" class="primary">▶ Bắt đầu</button>
             <button id="btnStop" class="danger" disabled>■ Dừng</button>
             <button data-dialog="dlgVideo">⚙️ Cấu hình</button>
+            <span class="chip" id="profile-video"></span>
         </div>
         <nav class="tabs">
             <button data-view="dashView" class="active">📊 Tiến trình</button>
-            <button data-view="testView">🧪 Test</button>
+            <button data-view="testView" class="dev">🧪 Test</button>
         </nav>
         <div class="view" id="dashView">
         <h2>Tiến trình</h2>
@@ -200,15 +258,15 @@
 
         <!-- ================= CẤU HÌNH ================= -->
         <dialog class="cfg" id="dlgVideo">
-        <div class="dlg-head"><h2>⚙️ Cấu hình đăng video Facebook</h2><button data-close>✕ Đóng</button></div>
+        <div class="dlg-head"><h2>⚙️ Cấu hình Video FB & TikTok</h2><button data-close>✕ Đóng</button></div>
         <div id="cfgView">
             <nav class="tabs">
                 <button data-view="cfgCrawl" class="active">Nguồn crawl</button>
                 <button data-view="cfgPost">Đăng bài</button>
                 <button data-view="cfgSchedule">Lịch đăng</button>
                 <button data-view="cfgTransform">Xử lý video</button>
-                <button data-view="cfgHuman">Human action</button>
-                <button data-view="cfgComment">Comment link aff</button>
+                <button data-view="cfgHuman">Lướt tự nhiên</button>
+                <button data-view="cfgComment">Gắn link aff</button>
             </nav>
 
             <div class="panel" id="cfgCrawl">
@@ -224,7 +282,7 @@
                 <input id="xhsUrls" type="hidden">
                 <div id="xhsList"></div>
                 <div class="row"><input id="xhsNew" placeholder="Dán URL Xiaohongshu vào đây — tự thêm (gõ tay thì Enter)"><button id="xhsAdd" title="Thêm">＋</button></div>
-                <div class="hint">Sửa trực tiếp trong ô, ✕ để xoá — tự lưu ngay. Mỗi vòng trộn ngẫu nhiên URL của các nguồn đang tick, không lặp. Bỏ tick = giữ URL nhưng không crawl.</div>
+                <div class="hint">Sửa trực tiếp trong ô, ✕ để xoá; bấm Lưu cấu hình để áp dụng. Mỗi vòng trộn ngẫu nhiên URL của các nguồn đang tick, không lặp. Bỏ tick = giữ URL nhưng không crawl.</div>
                 <div class="grid2">
                     <div><label>Video / URL</label><input id="videosPerUrl" type="number" min="1"></div>
                     <div><label>Cuộn tối đa (không thấy video mới thì sang URL khác)</label><input id="maxScrolls" type="number" min="1"></div>
@@ -236,9 +294,11 @@
                 <label class="check"><input type="checkbox" id="tiktokEnabled"> Đăng TikTok</label>
                 <label>Caption TikTok</label>
                 <input id="caption">
+                <div class="hint">Tab Đăng TikTok dùng lại caption này khi ô caption của tab đó trống.</div>
                 <h3>Facebook</h3>
                 <label class="check"><input type="checkbox" id="fbEnabled"> Đăng thước phim Facebook (Business Suite)</label>
                 <input id="fbHashtags" placeholder="Hashtag Facebook: #meo #cute #fyp — trống = dùng #tag trong caption">
+                <div class="hint">Trống = kế thừa #tag của ô Caption TikTok ở trên.</div>
                 <h3>Nhịp đăng</h3>
                 <label>Chờ giữa 2 video (phút)</label>
                 <input id="delayMinutes" type="number" min="0">
@@ -271,11 +331,12 @@
                 <input id="humanLikeRate" type="number" min="0" max="100">
                 <label>Thời lượng mỗi phiên (phút, vd 3-12)</label>
                 <input id="humanMinutes" placeholder="3-12">
+                <div class="hint">Tỷ lệ like và thời lượng ở đây cũng dùng cho phần lướt giữa 2 group của tab Đăng group Facebook.</div>
                 <div class="hint">Mỗi giờ Trống trên Lịch tổng trong ngày có 1 phiên lướt vào phút ngẫu nhiên, loại lướt ngẫu nhiên trong các loại đang bật (Lướt FB/XHS, Lướt TikTok). Tới giờ mà việc khác đang chạy thì lướt ngay sau khi việc đó xong. Mỗi phiên chọn ngẫu nhiên Facebook / Xiaohongshu trong các ô đã tick ở trên. Tối đa 3 like / phiên.</div>
             </div>
 
             <div class="panel" id="cfgComment" hidden>
-                <div class="hint">Lúc chờ, comment link affiliate (link.update) vào reels của page. Bật / tắt ở <b>⚙️ Cấu hình chung</b> → Việc ưu tiên được chạy.</div>
+                <div class="hint">Lúc chờ, gắn link aff (link.update) vào reels của page. Bật / tắt ở <b>⚙️ Cấu hình chung</b> → Việc ưu tiên được chạy.</div>
                 <label>Link trang reels của page</label>
                 <input id="fbProfileUrl">
                 <div class="grid2">
@@ -284,8 +345,9 @@
                 </div>
                 <label>Mẫu comment ({name} = tên SP, {link} = link)</label>
                 <input id="fbCommentTemplate" placeholder="{name} 👉 {link}">
-                <div class="hint">Mỗi giờ "Comment link aff" trên Lịch tổng trong ngày 1 lượt vào phút ngẫu nhiên. ~70% reel mới (10 reel đầu) / 30% reel cũ, mỗi reel 1 SP chưa từng comment vào reel đó. Link SP cập nhật từ beacons.ai/pinmeow khi mở app (file cũ hơn 24h).</div>
-                <h3>Lấy danh sách sản phẩm affiliate từ admin</h3>
+                <div class="hint">Mỗi giờ "Gắn link aff" trên Lịch tổng trong ngày 1 lượt vào phút ngẫu nhiên. ~70% reel mới (10 reel đầu) / 30% reel cũ, mỗi reel 1 SP chưa từng comment vào reel đó. Link SP cập nhật từ beacons.ai/pinmeow khi mở app (file cũ hơn 24h).</div>
+                <details>
+                <summary>Nâng cao: lấy danh sách sản phẩm affiliate từ admin</summary>
                 <label>Link API admin (gồm /api, vd https://admin.xvibe.me/api/admin)</label>
                 <input id="affApiUrl" placeholder="Trống = lấy link từ beacons.ai như cũ">
                 <label>API key (X-API-Key)</label>
@@ -299,7 +361,8 @@
                     </select></div>
                 </div>
                 <div class="row"><button id="btnAffTest" type="button" title="Gọi thử API admin bằng giá trị đang nhập (chưa cần Lưu)">🧪 Test API</button><span id="affTestResult" class="hint"></span></div>
-                <div class="hint">Có link admin thì mỗi lượt comment lấy danh sách sản phẩm từ admin; admin lỗi thì dùng link đã lưu lần trước.</div>
+                <div class="hint">Có link admin thì mỗi lượt comment lấy danh sách sản phẩm từ admin; admin lỗi thì dùng link đã lưu lần trước. Tab Đăng TikTok cũng lấy từ khoá sản phẩm mới từ API này.</div>
+                </details>
             </div>
 
             <div class="actions"><button id="btnSave" class="primary">💾 Lưu cấu hình</button></div>
@@ -307,7 +370,7 @@
         </dialog>
 
         <!-- ================= TEST ================= -->
-        <div class="view" id="testView" hidden>
+        <div class="view dev" id="testView" hidden>
             <nav class="tabs">
                 <button data-view="testFeat" class="active">🔧 Tính năng</button>
                 <button data-view="testTf">🎬 Xử lý video</button>
@@ -328,24 +391,24 @@
                     <button class="tbtn" data-test="tiktok">▶ Đăng TikTok</button>
                     <button class="tbtn" data-test="facebook">▶ Đăng Facebook</button>
                 </div>
-                <div class="hint">⚠️ Đăng thật lên tài khoản. Caption / hashtag lấy từ Cấu hình → Đăng bài.</div>
-                <h3>Human action</h3>
+                <div class="warn-text">⚠️ Đăng thật lên tài khoản. Caption / hashtag lấy từ Cấu hình → Đăng bài.</div>
+                <h3>Lướt tự nhiên</h3>
                 <div class="row">
                     <input id="tHumanMin" type="number" min="1" value="3" style="max-width:90px" title="Số phút">
-                    <button class="tbtn" data-test="human-facebook">▶ Human Facebook</button>
-                    <button class="tbtn" data-test="human-xhs">▶ Human Xiaohongshu</button>
+                    <button class="tbtn" data-test="human-facebook">▶ Lướt Facebook</button>
+                    <button class="tbtn" data-test="human-xhs">▶ Lướt Xiaohongshu</button>
                 </div>
-                <div class="hint">Lướt trong số phút đã nhập, tỷ lệ like theo Cấu hình → Human action.</div>
-                <h3>Comment link aff</h3>
+                <div class="hint">Lướt trong số phút đã nhập, tỷ lệ like theo Cấu hình → Lướt tự nhiên.</div>
+                <h3>Gắn link aff</h3>
                 <div class="row">
                     <input id="tAffUrl" placeholder="URL danh mục sản phẩm — trống = https://beacons.ai/pinmeow">
                     <button class="tbtn" data-test="aff-crawl">▶ Crawl danh mục sản phẩm</button>
                 </div>
                 <div class="hint">Mở link, lấy tên SP + link → ghi đè &lt;thư mục dữ liệu&gt;/link.update (lỗi / 0 link thì giữ file cũ).</div>
-                <div class="row"><button class="tbtn" data-test="fb-comment">▶ Comment link aff</button></div>
-                <div class="hint">⚠️ Comment thật vào reels theo Cấu hình → Comment link aff (tự Lưu cấu hình trước khi chạy).</div>
+                <div class="row"><button class="tbtn" data-test="fb-comment">▶ Gắn link aff</button></div>
+                <div class="warn-text">⚠️ Đăng thật comment vào reels theo Cấu hình → Gắn link aff (tự Lưu cấu hình trước khi chạy).</div>
                 <div class="actions"><button id="btnTestStop" class="danger" disabled>■ Dừng test</button></div>
-                <div class="hint">Dừng có hiệu lực với crawl / human; đang đăng thì đóng cửa sổ Chrome để huỷ.</div>
+                <div class="hint">Dừng có hiệu lực với crawl / lướt; đang đăng thì đóng cửa sổ Chrome để huỷ.</div>
                 <div id="testLogs" class="logbox"></div>
             </div>
 
@@ -354,7 +417,7 @@
                 <div class="row">
                     <input id="testSource" placeholder="https://www.pinterest.com/pin/...">
                     <button data-pick-file="testSource" data-kind="video">📂 File</button>
-                    <button id="btnTest" class="primary">▶ Tải & xử lý</button>
+                    <button id="btnTest">▶ Tải & xử lý</button>
                     <button class="subbtn" data-sub="cover" title="Che sub tiếng Trung in cứng bằng ô che theo thời gian từng câu, không chèn sub mới">⬛ Che sub</button>
                 </div>
                 <div class="hint">Dùng các tuỳ chọn ở Cấu hình → Xử lý video (không cần Lưu). Link đã tải sẽ dùng lại bản gốc, chỉ xử lý lại. Mỗi lần chạy random góc xoay/màu/FPS/pitch khác nhau; bật 🎲 thì random cả bộ hiệu ứng.</div>
@@ -382,12 +445,22 @@
                 <button id="btnTiktokStop" class="danger" disabled>■ Dừng lịch</button>
                 <button data-dialog="dlgTiktok">⚙️ Cấu hình</button>
                 <button id="btnDouyinLogin">🔐 Mở Chrome đăng nhập (Douyin + TikTok)</button>
-                <button id="btnDouyinStop" class="danger" disabled>■ Dừng</button>
+                <button id="btnFlags">🚩 Hàng chờ duyệt (<span id="flagCount">0</span>)</button>
+                <button id="btnDouyinStop" class="danger dev" disabled>■ Dừng test</button>
                 <span class="chip" id="tiktokChip">Đang dừng</span>
+                <span class="chip" id="profile-tiktok"></span>
+            </div>
+            <h2>Video đang xử lý</h2>
+            <div class="steps five" id="tiktokSteps"></div>
+            <div class="stats four">
+                <div class="stat"><div id="vd-PASS">0</div><span>PASS hôm nay</span></div>
+                <div class="stat"><div id="vd-FLAG">0</div><span>FLAG hôm nay</span></div>
+                <div class="stat"><div id="vd-SKIP">0</div><span>SKIP hôm nay</span></div>
+                <div class="stat"><div id="vd-NODUB">0</div><span>Không lồng tiếng hôm nay</span></div>
             </div>
             <div class="panel">
-                <div class="hint" id="douyinWarn" hidden>⚠️ Phiên Douyin hết hạn hoặc bị yêu cầu xác minh — <button id="btnDouyinRelogin">Đăng nhập lại</button></div>
                 <div class="hint">Đăng nhập Douyin và TikTok một lần bằng "Mở Chrome đăng nhập (Douyin + TikTok)" (profile riêng). Kênh, từ khoá, giọng lồng tiếng: ⚙️ Cấu hình.</div>
+                <div class="dev">
                 <h3>Test 1 luồng</h3>
                 <div class="row">
                     <select id="tDyKind" title="Loại video">
@@ -396,11 +469,11 @@
                     </select>
                     <button class="tbtn" data-test="douyin-flow">▶ Test 1 luồng</button>
                 </div>
-                <div class="hint">⚠️ Đăng thật 1 video lên TikTok: tìm theo từ khoá / kênh trong ⚙️ Cấu hình → tải → lồng tiếng → đăng. Không tính vào lịch đăng. Dừng lịch trước khi test.</div>
-                <h3>Human action</h3>
+                <div class="warn-text">⚠️ Đăng thật 1 video lên TikTok: tìm theo từ khoá / kênh trong ⚙️ Cấu hình → tải → lồng tiếng → đăng. Không tính vào lịch đăng. Dừng lịch trước khi test.</div>
+                <h3>Lướt tự nhiên</h3>
                 <div class="row">
                     <input id="tDyHumanMin" type="number" min="1" value="3" style="max-width:90px" title="Số phút">
-                    <button class="tbtn" data-test="human-tiktok">▶ Human TikTok</button>
+                    <button class="tbtn" data-test="human-tiktok">▶ Lướt TikTok</button>
                     <button class="tbtn" data-test="tiktok-follow">▶ Follow TikTok</button>
                 </div>
                 <div class="hint">Lướt TikTok bằng Chrome Douyin trong số phút đã nhập, tỷ lệ like theo ⚙️ Cấu hình. ⚠️ "Follow TikTok" follow thật 1 lượt theo ⚙️ Cấu hình, không tính vào số lượt trong ngày.</div>
@@ -423,6 +496,7 @@
                 <div class="hint">"Crawl video mới" thêm video mới nhất vào hàng chờ vlog; "Lấy video cũ hơn" ghi video vào lịch sử kênh. "Tải và dịch lồng tiếng" chạy trên link video đã dán, trống thì dùng video vừa tìm (chất lượng theo ô bên cạnh): kiểm video, che sub, dịch, lồng tiếng; chỉ lưu file vào &lt;thư mục dữ liệu&gt;/subswap/douyin_&lt;id&gt;, không đăng TikTok.</div>
                 <div class="hint" id="douyinStatus"></div>
                 <div class="hint" id="tDyResult"></div>
+                </div>
             </div>
             <dialog class="cfg" id="dlgTiktok">
                 <div class="dlg-head"><h2>⚙️ Cấu hình đăng TikTok</h2><button data-close>✕ Đóng</button></div>
@@ -431,11 +505,13 @@
                 <textarea id="douyinChannels" placeholder="https://www.douyin.com/user/MS4wLjABAAAA..."></textarea>
                 <label>Từ khoá video sản phẩm — mỗi dòng 1 từ khoá</label>
                 <textarea id="douyinKeywords" placeholder="免手洗拖把"></textarea>
+                <div class="hint">Từ khoá mới lấy từ API admin (tab Video FB & TikTok → ⚙️ Cấu hình → Gắn link aff → Nâng cao) được dùng trước; hết mới dùng các từ khoá ở đây.</div>
                 <label>Caption TikTok</label>
-                <input id="douyinCaption" placeholder="Trống = dùng caption TikTok của tab Đăng video Facebook">
+                <input id="douyinCaption" placeholder="#giadung #fyp">
+                <div class="hint">Trống = kế thừa Caption TikTok của tab Video FB & TikTok.</div>
                 <label>Câu kêu gọi follow (đọc bằng giọng lồng tiếng)</label>
                 <input id="douyinFollowText" placeholder="Trống = không chèn. Vd: Hãy ủng hộ bằng 1 follow để ra video nhiều hơn">
-                <div class="hint">Chèn 1 lần vào một quãng nghỉ ngẫu nhiên đủ dài của lồng tiếng, không chèn trong 5 giây đầu. Video không lồng tiếng hoặc không có quãng nghỉ phù hợp thì không chèn, vẫn đăng.</div>
+                <div class="hint">Chèn 1 lần vào một quãng nghỉ ngẫu nhiên đủ dài của lồng tiếng, không chèn trong 5 giây đầu. Không có quãng nghỉ phù hợp thì không chèn, vẫn đăng. Video từ kênh không có lồng tiếng thì không đăng.</div>
                 <div class="hint">Giờ đăng chọn ở Lịch tổng trong ngày: số giờ "Đăng TikTok" = <b>số video / ngày</b>. Mỗi khung đăng 1 video vào phút ngẫu nhiên, chọn ngẫu nhiên video sản phẩm hoặc video crawl từ kênh, <b>tối thiểu 1 video sản phẩm / ngày</b>. Không có video của loại đã chọn thì bỏ khung đó và báo Telegram. Kênh được kiểm video mới mỗi giờ.</div>
                 <h3>🧍 Lướt TikTok lúc chờ</h3>
                 <label class="check"><input type="checkbox" id="douyinHumanEnabled"> Lướt TikTok lúc chờ giữa các lượt đăng (giả lập người dùng rảnh rỗi)</label>
@@ -456,6 +532,7 @@
                 <div class="hint">Bật / tắt ở <b>⚙️ Cấu hình chung</b> → Việc ưu tiên được chạy. App tự bốc giờ Trống ngẫu nhiên trong khoảng giờ. Đổi số lượt mỗi ngày: áp dụng từ ngày mai nếu hôm nay đã bốc. Đổi từ khoá, số người: áp dụng từ lần Chạy lịch sau.</div>
                 <h3>🎙️ Giọng lồng tiếng</h3>
                 <label class="check"><input type="checkbox" id="dubEnabled"> Lồng tiếng Việt sau khi in sub</label>
+                <div class="hint">Bắt buộc bật để chạy lịch: video từ kênh không có lồng tiếng thì không đăng, app lấy video khác.</div>
                 <div class="row">
                     <select id="dubEngine" style="flex:0 0 190px" title="Engine đọc">
                         <option value="vieneu">VieNeu-TTS (máy, không cần mạng)</option>
@@ -521,9 +598,10 @@
                 <button id="btnGroupStart" class="primary">▶ Bắt đầu</button>
                 <button id="btnGroupStop" class="danger" disabled>■ Dừng</button>
                 <button data-dialog="dlgGroup">⚙️ Cấu hình</button>
-                <button id="btnGroupTest">🧪 Đăng thử 1 lượt</button>
+                <button id="btnGroupTest" class="dev" title="Đăng thật vào các group đã cấu hình">🧪 Đăng thử 1 lượt</button>
                 <button id="btnGroupLogin">🔐 Mở Chrome đăng nhập</button>
                 <span class="chip" id="groupChip">Đang dừng</span>
+                <span class="chip" id="profile-group"></span>
             </div>
             <div class="panel">
                 <div class="hint">Chrome profile riêng &lt;thư mục dữ liệu&gt;/fbgroup-profile — đăng nhập Facebook (tài khoản quản trị Page) 1 lần bằng "Mở Chrome đăng nhập". Không chạy cùng lúc luồng video: tới giờ mà luồng video đang crawl/đăng thì chờ nó rảnh. Page, group, bài: ⚙️ Cấu hình. Giờ đăng: tab 🗓️ Lịch tổng trong ngày.</div>
@@ -532,8 +610,9 @@
                 <div class="dlg-head"><h2>⚙️ Cấu hình đăng group Facebook</h2><button data-close>✕ Đóng</button></div>
                 <label>Link quản trị Page (đăng group với tư cách Page)</label>
                 <input id="fbGroupPageUrl" placeholder="https://www.facebook.com/profile.php?id=...">
-                <label>Danh sách group (mỗi dòng 1 URL — mỗi lượt đăng 10 group đầu, giữa 2 group lướt Facebook theo Human action tab video)</label>
+                <label>Danh sách group (mỗi dòng 1 URL — mỗi lượt đăng 10 group đầu)</label>
                 <textarea id="fbGroupUrls" placeholder="https://www.facebook.com/groups/..."></textarea>
+                <div class="hint">Giữa 2 group app lướt Facebook: tỷ lệ like, thời lượng kế thừa từ tab Video FB & TikTok → ⚙️ Cấu hình → Lướt tự nhiên.</div>
                 <label>File nội dung bài (.txt)</label>
                 <div class="row"><input id="fbGroupTextFile"><button data-pick-file="fbGroupTextFile" data-kind="text" title="Chọn file">📄</button></div>
                 <label>Thư mục ảnh (đăng mọi ảnh jpg / jpeg / png / webp trong thư mục)</label>
@@ -546,23 +625,38 @@
         <!-- ================= LỊCH TỔNG TRONG NGÀY (FEAT-029) ================= -->
         <div class="view feat" id="featCalendar" hidden>
             <div class="actions">
-                <button id="btnReplan" title="Lưu cấu hình và lên lại lịch đăng / lướt / comment ngay, không cần dừng">🗓️ Cập nhật lịch</button>
-                <label class="check"><input type="checkbox" id="autoRun"> Tự chạy tab Đăng video khi mở app</label>
+                <button id="btnReplan" title="Lưu cấu hình và lên lại lịch đăng / lướt / gắn link aff ngay, không cần dừng">🗓️ Cập nhật lịch</button>
+                <label class="check"><input type="checkbox" id="autoRun"> Tự chạy tab Video FB & TikTok khi mở app</label>
                 <label class="check"><input type="checkbox" id="fbGroupAutoRun"> Tự chạy tab Đăng group khi mở app</label>
                 <label class="check"><input type="checkbox" id="douyinAutoRun"> Tự chạy tab Đăng TikTok khi mở app</label>
             </div>
             <h2>Lịch tổng trong ngày</h2>
-            <div class="hint">Chọn việc ưu tiên cho từng giờ — tự lưu ngay. Chỉ có các việc đang tích ở ⚙️ Cấu hình chung. Giờ Trống: lướt ngẫu nhiên nếu có loại lướt đang bật. Đổi giờ đã qua thì áp dụng từ ngày mai.</div>
+            <div class="hint">Chọn việc ưu tiên cho từng giờ — tự lưu ngay. Chỉ có các việc đang tích ở ⚙️ Cấu hình chung. Giờ Trống: lướt ngẫu nhiên nếu có loại lướt đang bật. Đổi giờ đã qua thì áp dụng từ ngày mai. Viền vàng nét đứt: lịch của tab đó chưa chạy nên giờ này sẽ bị bỏ.</div>
+            <div class="cal-bulk">
+                <span class="hint">Kéo trên số giờ để chọn nhiều giờ, hoặc:</span>
+                <button data-hours="6-10">Sáng</button>
+                <button data-hours="11-13">Trưa</button>
+                <button data-hours="18-22">Tối</button>
+                <button data-hours="0-23">Cả ngày</button>
+            </div>
+            <div class="cal-bulk" id="calBulk" hidden>
+                <span id="calBulkText"></span>
+                <select id="calBulkJob" title="Việc gán cho các giờ đang chọn"></select>
+                <button id="btnBulkCancel">Bỏ chọn</button>
+            </div>
             <div id="calLegend" class="cal-legend"></div>
             <div id="dayOverview" class="cal"></div>
         </div>
+        <div id="logResize" title="Kéo để đổi chiều cao khung log"></div>
 
         <div class="logbar">
-            <h2>Log</h2>
+            <h2>Log <span class="chip err" id="logErrors" hidden></span></h2>
+            <button id="btnLogToggle">▾ Thu gọn</button>
             <label><input type="checkbox" id="autoScroll" checked style="width:auto"> Tự cuộn</label>
             <button id="btnClear">Xoá</button>
         </div>
         <div id="logs" class="logbox"></div>
+        <!-- chiều cao và thu gọn: setLogPanel -->
     </section>
 </main>
 <script src="renderer.js"></script>

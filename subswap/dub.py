@@ -297,7 +297,10 @@ def build_track(segments, translations, duration, workdir, dc, progress=None, st
     track = np.clip(track[:max(int(cursor * SR), n)], -1, 1)
     f = max(len(track) / max(n, 1), 1.0)  # hệ số fit_length tăng tốc cả track → tốc độ thực tế của giọng (BR-7)
     mean = sum(len(x) for x in raw.values()) / max(spoken, 1)  # tốc độ trung bình các câu → câu follow nghe đều với giọng
-    return insert_follow(fit_length(track, duration, clips), st, base * mean * f, clips), late, used
+    track = fit_length(track, duration, clips)
+    if not has_voice(track):  # FEAT-042 BR-1: chỉ có câu follow thì vẫn là không lồng tiếng
+        return track, late, used
+    return insert_follow(track, st, base * mean * f, clips), late, used
 
 
 def fit_length(track, duration, workdir):
@@ -317,6 +320,10 @@ FOLLOW_INDEX = 99999  # số thứ tự clip câu follow trong thư mục dub (k
 FOLLOW_MIN_START = 5.0  # BR-9: không chèn câu follow trong 5s đầu
 FOLLOW_PAD = 0.5  # BR-8: đệm lặng mỗi đầu câu follow (giây)
 VOICE_THRESH = 0.01  # |mẫu| > ngưỡng = có giọng (như trim_silence)
+
+
+def has_voice(track):
+    return bool((np.abs(track) > VOICE_THRESH).any())
 
 
 def find_gaps(track, need, min_start=FOLLOW_MIN_START):

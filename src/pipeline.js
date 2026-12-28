@@ -14,6 +14,7 @@ import {coverSub} from './subswap.js';
 import {commentReels} from './fbComment.js';
 import {loadLinks} from './affLinks.js';
 import {runJob} from './jobQueue.js';
+import {noteAuth} from './authAlerts.js';
 import {getDayPlan, saveDayPlan, skipPast, dayPlanVersion, onDayPlanChange} from './dayPlan.js';
 
 const DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
@@ -162,7 +163,7 @@ export class Pipeline {
         this.scheduled = !!cfg.scheduleEnabled || cfg.jobPost === false;
         this.humanMinutes = cfg.humanEnabled ? parseMinutes(cfg.humanMinutes) : null;
         this.humanSites = cfg.humanEnabled ? [cfg.humanFacebook && 'facebook', cfg.humanXhs && 'xiaohongshu'].filter(Boolean) : [];
-        if (cfg.humanEnabled && !this.humanSites.length) throw new Error('Đã bật human action nhưng chưa tích Lướt Facebook / Xiaohongshu');
+        if (cfg.humanEnabled && !this.humanSites.length) throw new Error('Đã bật Lướt tự nhiên nhưng chưa tích Lướt Facebook / Xiaohongshu');
         this.commentOn = !!cfg.fbCommentEnabled;
         if (!cfg.tiktokEnabled && !cfg.fbEnabled) throw new Error('Chưa tích chọn nền tảng đăng (TikTok / Facebook)');
     }
@@ -435,7 +436,9 @@ ${err.message}`);
         setStep(step, 'running', `video ${v.id}`);
         try {
             await fn();
+            noteAuth(`video:${name}`);
         } catch (err) {
+            noteAuth(`video:${name}`, err);
             this.stats.failed++;
             this.#emitStats();
             setStep(step, 'error', err.message);
@@ -464,7 +467,7 @@ ID video: ${v.id}`);
         saveDayPlan();
         const platforms = [this.cfg.tiktokEnabled && 'TikTok', this.cfg.fbEnabled && 'Facebook'].filter(Boolean).join(', ');
         const site = {facebook: 'Facebook', xiaohongshu: 'Xiaohongshu'};
-        const text = e => ({post: `Đăng ${platforms}`, comment: 'Comment link aff'}[e.kind] ?? `Lướt ${site[e.site] ?? 'FB/XHS'}`);
+        const text = e => ({post: `Đăng ${platforms}`, comment: 'Gắn link aff'}[e.kind] ?? `Lướt ${site[e.site] ?? 'FB/XHS'}`);
         bus.emit('plan', this.plan.map(e => ({at: e.at, status: e.status, text: text(e)})));
     }
 
@@ -599,23 +602,23 @@ ID video: ${v.id}`);
 
     #planComment() {
         this.commentSlot = this.#next('comment');
-        if (this.commentSlot) log('FBCMT', `💬 Hẹn comment link aff lúc ${fmtTime(this.commentSlot.at)}`);
-        else if (this.commentOn) log('FBCMT', '🌙 Hôm nay hết giờ comment — lên lịch lại sau 00:00');
+        if (this.commentSlot) log('FBCMT', `💬 Hẹn gắn link aff lúc ${fmtTime(this.commentSlot.at)}`);
+        else if (this.commentOn) log('FBCMT', '🌙 Hôm nay hết giờ gắn link aff — lên lịch lại sau 00:00');
     }
 
     // T-32: comment link aff qua hàng đợi chung; quá giờ hẹn vẫn chạy khi tới lượt (BR-7), qua ngày thì bỏ (BR-8)
     async #comment() {
         const slot = this.commentSlot;
         if (this.#next('comment') !== slot) return this.#planComment(); // giờ này vừa đổi trên bảng tổng
-        const res = await runJob('Comment link aff', async () => {
+        const res = await runJob('Gắn link aff', async () => {
             if (!this.running) return;
-            setStep(0, 'wait', '💬 comment link aff');
+            setStep(0, 'wait', '💬 gắn link aff');
             try {
                 await commentReels(this.ctx, this.cfg, await loadLinks(this.cfg), {notify: t => this.#notify(t), isRunning: () => this.running});
             } catch (err) {
                 if (!this.running) return;
-                logError('FBCMT', `Lượt comment link aff lỗi: ${err.message}`);
-                await this.#notify(`❌ Comment link aff lỗi\n${err.message}`);
+                logError('FBCMT', `Lượt gắn link aff lỗi: ${err.message}`);
+                await this.#notify(`❌ Gắn link aff lỗi\n${err.message}`);
             }
         }, {deadline: nextMidnight(slot.start), valid: () => this.#planned(slot)});
         if (!this.running) return;
