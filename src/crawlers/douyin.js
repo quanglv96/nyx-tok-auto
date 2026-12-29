@@ -7,7 +7,7 @@ import {log, logWarn} from '../logger.js';
 export const SEARCH_API = '/aweme/v1/web/general/search/stream';
 export const DETAIL_API = '/aweme/v1/web/aweme/detail/';
 export const POST_API = '/aweme/v1/web/aweme/post/';
-const NO_RESPONSE_MS = 15_000;
+const NO_RESPONSE_MS = 60_000;
 const GOTO_MS = 60_000;
 const CACHE_MS = 10 * 60_000;
 

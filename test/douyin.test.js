@@ -6,7 +6,7 @@ import path from 'path';
 import {fileURLToPath} from 'url';
 import {
     parseInput, jsonBlocks, parseSearchStream, sessionProblem, checkResponse, loadSession, DouyinSessionError,
-    searchVideos, cachedSearch, pickStream, captionSources, parseCaption, findCaptions, maskSecrets,
+    searchVideos, fetchDetail, cachedSearch, pickStream, captionSources, parseCaption, findCaptions, maskSecrets,
 } from '../src/crawlers/douyin.js';
 import {downloadStream, fetchVideo, LinksExpired, parseProbe, checkProbe, verifyDownload} from '../src/douyinFetch.js';
 
@@ -67,7 +67,7 @@ test('nhận ra phiên hỏng: 403, rỗng, status_code≠0, captcha, hết gi�
     assert.equal(sessionProblem({status: 200, text: '{"status_code":8}', json: {status_code: 8}}), 'status_code=8');
     assert.equal(sessionProblem({status: 200, text: 'x', json: {status_code: 0, search_nil_info: {search_nil_type: 'verify_check'}}}), 'captcha/xác minh');
     assert.equal(sessionProblem({status: 200, text: 'x', headers: {'x-vc-bdturing-parameters': '{}'}, json: {status_code: 0}}), 'captcha/xác minh');
-    assert.match(sessionProblem({timeout: true}), /giây không có phản hồi/);
+    assert.equal(sessionProblem({timeout: true}), '60 giây không có phản hồi'); // FEAT-046 TC-6
     assert.equal(sessionProblem({status: 200, text: '{"status_code":0}', json: {status_code: 0}}), null);
 });
 
@@ -136,6 +136,62 @@ test('searchVideos không có phản hồi hoặc bị 403 thì báo lỗi phiê
     await assert.rejects(searchVideos(fakeCtx(['{"status_code":2483}']).ctx, {keyword: 'k'}, 5, {dataDir: dir, waitMs: 50}),
         e => e instanceof DouyinSessionError && e.reason === 'status_code=2483');
 });
+
+// ---------- FEAT-046 thời gian chờ mặc định 60 giây (đồng hồ giả) ----------
+// Phản hồi về sau delay ms kể từ lúc mở trang; delay = null → không bao giờ về
+function lateCtx(url, body, delay) {
+    const handlers = [];
+    const r = {url: () => url, text: async () => body, status: () => 200, headers: () => ({})};
+    const page = {
+        on: (ev, h) => ev === 'response' && handlers.push(h),
+        waitForResponse: match => new Promise(resolve => handlers.push(x => match(x) && resolve(x))),
+        goto: async () => { if (delay !== null) setTimeout(() => handlers.forEach(h => h(r)), delay); },
+        close: async () => {},
+    };
+    return {newPage: async () => page, newCDPSession: async () => { throw new Error('no cdp'); }};
+}
+const advance = async (t, ms) => {
+    for (let i = 0; i <= ms; i += 100) {
+        if (i) t.mock.timers.tick(100);
+        await new Promise(r => setImmediate(r));
+    }
+};
+const LATE_FLOWS = {
+    'tìm từ khoá': async delay => (await searchVideos(lateCtx('https://www.douyin.com/aweme/v1/web/general/search/stream/?keyword=k',
+        block(['1', '2'], 0), delay), {keyword: 'k'}, 5, {dataDir: tmp()})).map(v => v.aweme_id),
+    'mở video': async delay => [(await fetchDetail(lateCtx('https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=1',
+        '{"status_code":0,"aweme_detail":{"aweme_id":"1"}}', delay), {awemeId: '1'}, {dataDir: tmp()})).aweme_id],
+};
+for (const [name, start] of Object.entries(LATE_FLOWS)) {
+    const run = delay => {
+        const out = {};
+        start(delay).then(ids => { out.ids = ids; }, e => { out.error = e; });
+        return out;
+    };
+    const expected = name === 'mở video' ? ['1'] : ['1', '2'];
+
+    test(`FEAT-046 TC-1/TC-3/TC-4 ${name}: phản hồi ở giây 20 vẫn lấy được, ở giây 2 thì xong ngay`, async t => {
+        t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+        const slow = run(20_000);
+        await advance(t, 19_000);
+        assert.deepEqual(slow, {});
+        await advance(t, 1_500);
+        assert.deepEqual(slow, {ids: expected});
+        const fast = run(2_000);
+        await advance(t, 2_500);
+        assert.deepEqual(fast, {ids: expected});
+    });
+
+    test(`FEAT-046 TC-5/TC-6 ${name}: giây 59 còn chờ, sau giây 60 báo lỗi phiên`, async t => {
+        t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+        const none = run(null);
+        await advance(t, 59_000);
+        assert.deepEqual(none, {});
+        await advance(t, 1_500);
+        assert.ok(none.error instanceof DouyinSessionError);
+        assert.equal(none.error.reason, '60 giây không có phản hồi');
+    });
+}
 
 // ---------- T-5 cachedSearch (AC-4) ----------
 test('cachedSearch dùng lại kết quả cùng từ khóa trong 10 phút, quá hạn thì tìm lại', async () => {

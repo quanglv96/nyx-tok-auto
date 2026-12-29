@@ -118,6 +118,43 @@ test('TC-17 trang kênh không phản hồi hoặc status_code lỗi → DouyinS
         e => e instanceof DouyinSessionError && e.reason === 'status_code=8');
 });
 
+test('FEAT-046 TC-2/TC-4/TC-5/TC-6 đọc kênh chờ mặc định 60 giây, có phản hồi thì xong ngay', async t => {
+    t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+    const advance = async ms => {
+        for (let i = 0; i <= ms; i += 100) {
+            if (i) t.mock.timers.tick(100);
+            await new Promise(r => setImmediate(r));
+        }
+    };
+    const run = (bodies, delay) => {
+        const {ctx} = fakeCtx(bodies);
+        const out = {};
+        const newPage = async () => {
+            const page = await ctx.newPage();
+            return {...page, goto: async u => { setTimeout(() => page.goto(u), delay); }};
+        };
+        fetchUserPosts({...ctx, newPage}, {secUid: 's'}, {dataDir: tmp()})
+            .then(list => { out.ids = list.map(a => a.aweme_id); }, e => { out.error = e; });
+        return out;
+    };
+    const slow = run([posts([V.v1, V.v2], 0)], 20_000);
+    await advance(19_000);
+    assert.deepEqual(slow, {});
+    await advance(1_500);
+    assert.deepEqual(slow, {ids: ['1002', '1001']});
+
+    const fast = run([posts([V.v1], 0)], 2_000);
+    await advance(2_500);
+    assert.deepEqual(fast, {ids: ['1001']});
+
+    const none = run([], 0);
+    await advance(59_000);
+    assert.deepEqual(none, {});
+    await advance(1_500);
+    assert.ok(none.error instanceof DouyinSessionError);
+    assert.equal(none.error.reason, '60 giây không có phản hồi');
+});
+
 // ---------- ChannelStore + chọn video ----------
 test('TC-3/TC-4/TC-5 pickNew: chỉ video mới nhất nếu chưa đăng', () => {
     assert.equal(pickNew([V.v3, V.v2, V.v1], storeWith('s')).aweme_id, '1003');
