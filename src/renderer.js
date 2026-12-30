@@ -17,7 +17,7 @@ const FIELDS = ['dataDir', 'searchUrls', 'xhsUrls', 'pinterestEnabled', 'xhsEnab
     'jobPost', 'jobGroup', 'jobTiktok',
     'tfRandom', 'tfRotate', 'tfColor', 'tfFps', 'tfAudio', 'tfPip', 'reactionPath', 'subCover',
     'fbCommentEnabled', 'fbProfileUrl', 'fbCommentCount', 'fbCommentTemplate', 'fbCommentMaxScrolls',
-    'affApiUrl', 'affApiKey', 'affCategory', 'affMarketplace',
+    'affApiUrl', 'affApiKey', 'tunnelToken', 'tunnelPort', 'affCategory', 'affMarketplace',
     'dubEnabled', 'dubEngine', 'dubVoice', 'dubEdgeVoice', 'dubSpeed', 'dubClarity', 'dubBgVolume',
     'translateUrl', 'translateKey',
     'fbGroupUrls', 'fbGroupPageUrl', 'fbGroupTextFile', 'fbGroupImageDir', 'fbGroupAutoRun',

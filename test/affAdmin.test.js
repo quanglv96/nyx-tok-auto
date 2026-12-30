@@ -7,7 +7,10 @@ import os from 'os';
 import path from 'path';
 import {loadLinks, linksFile, refreshOnStartup, loadLinksInBackground, affApiChanged, testAdminApi, fetchAdminLinks, setAdminFetch} from '../src/affLinks.js';
 import {bus} from '../src/logger.js';
+import {EventEmitter} from 'events';
 import {closeModal, parseProduct, runAffJob} from '../src/affJob.js';
+import {startServer, startTunnel} from '../src/affTunnel.js';
+import {diagnostics} from '../src/setupStatus.js';
 import {loadKeywords, pickProduct} from '../src/affKeywords.js';
 import {runJob} from '../src/jobQueue.js';
 import {TiktokScheduler} from '../src/tiktokSchedule.js';
@@ -421,6 +424,167 @@ test('FEAT-039 TC-8, TC-10, TC-19 đăng lỗi báo FAILED, từ khoá mới tì
     } finally {
         await s.close();
     }
+});
+
+// ---------- FEAT-039 LOGIC-01: tín hiệu có việc qua tunnel ----------
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const knock = async (server, {path: p = '/ntt-auto', method = 'POST', key} = {}) =>
+    (await fetch(`http://127.0.0.1:${server.address().port}${p}`, {method, headers: key ? {'X-API-Key': key} : {}})).status;
+
+test('FEAT-039 AC-10, AC-15 cổng nhận tín hiệu: đúng khoá 202 và gọi app, sai khoá 401, đường dẫn khác 404', async () => {
+    let wakes = 0;
+    const server = await startServer({affApiKey: 'khoa-aff', tunnelPort: 0}, () => { wakes++; });
+    const noKey = await startServer({affApiKey: '', tunnelPort: 0}, () => { wakes++; });
+    try {
+        assert.equal(server.address().address, '127.0.0.1');
+        assert.equal(await knock(server), 401);
+        assert.equal(await knock(server, {key: 'khoa-sai'}), 401);
+        assert.equal(await knock(server, {key: 'khoa-aff-dai-hon'}), 401);
+        assert.equal(await knock(server, {key: 'khoa-aff', path: '/sbok'}), 404);
+        assert.equal(await knock(server, {key: 'khoa-aff', method: 'GET'}), 404);
+        assert.equal(await knock(noKey), 401);
+        assert.equal(wakes, 0);
+        assert.equal(await knock(server, {key: 'khoa-aff'}), 202);
+        assert.equal(wakes, 1);
+        await assert.rejects(startServer({affApiKey: 'k', tunnelPort: server.address().port}, () => {}), /EADDRINUSE/); // TC-32
+    } finally {
+        server.close();
+        noKey.close();
+    }
+});
+
+// cloudflared giả: ghi lại các lần chạy; die() giả lập tiến trình chết
+function fakeCloudflared() {
+    const runs = [];
+    const spawnImpl = (cmd, args, opts) => {
+        const child = Object.assign(new EventEmitter(), {cmd, args, opts, killed: false, stderr: new EventEmitter(), kill: () => { child.killed = true; }});
+        child.die = text => { child.stderr.emit('data', text); child.emit('close', 1); };
+        runs.push(child);
+        return child;
+    };
+    return {runs, spawnImpl};
+}
+
+test('FEAT-039 AC-14, TC-33, TC-35 cloudflared chết thì chạy lại, giãn dần; stop thì tắt và không chạy lại; không lộ token', async () => {
+    const {runs, spawnImpl} = fakeCloudflared();
+    const warn = captureWarn();
+    try {
+        const tunnel = startTunnel('token-bi-mat', {spawnImpl, retryMs: 20});
+        assert.equal(runs[0].opts.env.TUNNEL_TOKEN, 'token-bi-mat');
+        assert.doesNotMatch(runs[0].args.join(' '), /token-bi-mat|metrics/);
+        runs[0].die('INF chạy\nERR token-bi-mat bị từ chối\nINF thoát\n');
+        await wait(100);
+        assert.equal(runs.length, 2);
+        assert.match(warn.lines[0], /sau 0\.02 giây: mã 1 ERR \*\*\* bị từ chối$/);
+        runs[1].die('');
+        assert.match(warn.lines[1], /sau 0\.04 giây/);
+        tunnel.stop(); // đang chờ chạy lại
+        await wait(100);
+        assert.equal(runs.length, 2);
+
+        const running = startTunnel('token-bi-mat', {spawnImpl, retryMs: 20});
+        running.stop();
+        assert.equal(runs[2].killed, true);
+        runs[2].emit('close', null);
+        await wait(60);
+        assert.equal(runs.length, 3);
+    } finally {
+        warn.stop();
+    }
+    assert.doesNotMatch(warn.lines.join('\n'), /token-bi-mat/);
+});
+
+test('FEAT-039 TC-32 máy thiếu cloudflared: báo một lần, không chạy lại', async () => {
+    const {runs, spawnImpl} = fakeCloudflared();
+    const warn = captureWarn();
+    try {
+        startTunnel('t', {spawnImpl, retryMs: 5});
+        runs[0].emit('error', Object.assign(new Error('spawn cloudflared ENOENT'), {code: 'ENOENT'}));
+        runs[0].emit('close', -4058);
+        await wait(40);
+    } finally {
+        warn.stop();
+    }
+    assert.equal(runs.length, 1);
+    assert.equal(warn.lines.length, 1);
+    assert.match(warn.lines[0], /chưa cài cloudflared/);
+});
+
+// Chạy đúng đoạn vòng hỏi việc của main.js với đồng hồ giả: timers là các hẹn giờ còn hiệu lực
+function pollLoop(run) {
+    const main = readSrc('main.js');
+    const timers = new Set();
+    const code = main.slice(main.indexOf('const AFF_JOB_MS'), main.indexOf('function createWindow()'));
+    const poll = new Function('runAffJob', 'loadConfig', 'douyinChrome', 'logWarn', 'setTimeout', 'clearTimeout', `${code}\nreturn pollAffJob;`)(
+        run, () => ({}), null, () => {}, fn => { const t = {fn}; timers.add(t); return t; }, t => timers.delete(t));
+    return {poll, timers};
+}
+
+test('FEAT-039 AC-10, TC-30, TC-31 báo nhiều lần: hỏi việc ngay, không chạy chồng, chỉ còn một vòng hỏi', async () => {
+    let calls = 0;
+    let finish;
+    const {poll, timers} = pollLoop(() => { calls++; return new Promise(r => { finish = r; }); });
+    const first = poll();
+    await Promise.all([poll(), poll()]); // đang chạy → bỏ qua
+    assert.equal(calls, 1);
+    assert.equal(timers.size, 0);
+    finish();
+    await first;
+    assert.equal(timers.size, 1);
+    const second = poll(); // đang chờ 30 giây → chạy ngay, huỷ hẹn cũ
+    assert.equal(calls, 2);
+    assert.equal(timers.size, 0);
+    finish();
+    await second;
+    assert.equal(timers.size, 1);
+});
+
+// Chạy đúng đoạn khởi động và thoát ở cuối main.js; cfg.busy = cổng bị chiếm
+async function bootApp(cfg) {
+    const main = readSrc('main.js');
+    const handlers = {}, logs = [], state = {served: 0, tunnels: 0, stopped: 0, polls: 0};
+    const app = {isPackaged: false, whenReady: () => Promise.resolve(), on: (name, fn) => { handlers[name] = fn; }, quit: () => handlers['will-quit']()};
+    const deps = {app, path, net: {}, affTimer: null, affTunnel: null, upgrade: null, AFF_JOB_MS: 0, pipeline: null, tiktokScheduler: null, testFlow: null, loginCtx: null,
+        loadConfig: () => ({dataDir: 'd', ...cfg}), setLogDir() {}, migrate: () => null, setAdminFetch() {}, createWindow() {}, pollAffJob() {},
+        setTimeout: () => { state.polls++; }, refreshOnStartup: async () => {},
+        startServer: async () => { state.served++; if (cfg.busy) throw new Error('EADDRINUSE'); },
+        startTunnel: () => { state.tunnels++; return {stop: () => { state.stopped++; }}; },
+        log: (_, m) => logs.push(m), logOk() {}, logError: (_, m) => logs.push(m), logWarn: (_, m) => logs.push(m)};
+    new Function(...Object.keys(deps), main.slice(main.indexOf('app.whenReady()')))(...Object.values(deps));
+    await wait(10);
+    return {state, handlers, logs, app};
+}
+const tunnelCfg = {tunnelToken: 'token-bi-mat', affApiKey: 'k', tunnelPort: 7861};
+
+test('FEAT-039 AC-14, TC-32 mở app: đủ cấu hình thì bật tunnel; thiếu hoặc cổng bận thì log rõ và vẫn hỏi việc', async () => {
+    const ok = await bootApp(tunnelCfg);
+    assert.deepEqual([ok.state.served, ok.state.tunnels, ok.state.polls], [1, 1, 1]);
+    for (const k of Object.keys(tunnelCfg)) {
+        const {state, logs} = await bootApp({...tunnelCfg, [k]: ''});
+        assert.deepEqual([state.served, state.tunnels, state.polls], [0, 0, 1], k);
+        assert.match(logs.join('\n'), /Chưa đủ token tunnel/);
+    }
+    const busy = await bootApp({...tunnelCfg, busy: true});
+    assert.deepEqual([busy.state.tunnels, busy.state.polls], [0, 1]);
+    assert.match(busy.logs.join('\n'), /Không mở được cổng 7861.*EADDRINUSE/);
+    assert.doesNotMatch([...ok.logs, ...busy.logs].join('\n'), /token-bi-mat/);
+    assert.doesNotThrow(() => busy.app.quit());
+});
+
+test('FEAT-039 AC-14, TC-34 đóng cửa sổ, khởi động lại, cài bản mới đều tắt tunnel của app', async () => {
+    const closed = await bootApp(tunnelCfg);
+    await closed.handlers['window-all-closed']();
+    assert.equal(closed.state.stopped, 1);
+    // Khởi động lại sau cập nhật code dùng app.quit, cài bản mới dùng quitAndInstall: cả hai đều phát will-quit; app.exit thì không
+    const updater = readSrc('updater.js');
+    assert.match(updater, /app\.relaunch\(\);\s+app\.quit\(\);/);
+    assert.match(updater, /autoUpdater\.quitAndInstall\(/);
+    assert.doesNotMatch(updater + readSrc('main.js'), /app\.exit\(/);
+});
+
+test('FEAT-039 TC-35 thông tin chẩn đoán che token tunnel', () => {
+    const text = diagnostics({version: '2', system: 'win', error: 'cloudflared token-bi-mat lỗi', cfg: {tunnelToken: 'token-bi-mat'}});
+    assert.doesNotMatch(text, /token-bi-mat/);
 });
 
 // FEAT-023: log mọi lần lấy danh sách SP từ admin, không lộ API key

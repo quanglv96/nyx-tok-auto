@@ -26,6 +26,7 @@ import {openChrome} from './chrome.js';
 import {sendTelegram} from './telegram.js';
 import {refreshOnStartup, loadLinks, refreshLinks, loadLinksInBackground, affApiChanged, testAdminApi, setAdminFetch} from './affLinks.js';
 import {runAffJob} from './affJob.js';
+import {startServer, startTunnel} from './affTunnel.js';
 import {commentReels} from './fbComment.js';
 import {GroupScheduler, groupRun, testRound, stopTestRound} from './fbGroupPost.js';
 import {TiktokScheduler, todayVerdicts} from './tiktokSchedule.js';
@@ -80,7 +81,14 @@ function countIds(dataDir) {
 // FEAT-039: hỏi việc đọc sản phẩm, hẹn lượt sau khi lượt này xong nên không chạy chồng; lỗi kéo dài chỉ log một lần
 const AFF_JOB_MS = 30_000;
 let affJobError = '';
+let affTimer = null;
+let affPolling = false;
+let affTunnel = null;
+// Cũng được gọi khi admin báo có việc: đang chạy thì bỏ qua, luôn chỉ có một vòng hỏi
 async function pollAffJob() {
+    if (affPolling) return;
+    affPolling = true;
+    clearTimeout(affTimer);
     try {
         await runAffJob(loadConfig(), {openCtx: douyinChrome});
         affJobError = '';
@@ -88,7 +96,8 @@ async function pollAffJob() {
         if (err.message !== affJobError) logWarn('AFF', `Hỏi việc đọc sản phẩm lỗi, sẽ thử lại: ${err.message}`);
         affJobError = err.message;
     }
-    setTimeout(pollAffJob, AFF_JOB_MS);
+    affPolling = false;
+    affTimer = setTimeout(pollAffJob, AFF_JOB_MS);
 }
 
 function createWindow() {
@@ -649,9 +658,20 @@ app.whenReady().then(() => {
     if (app.isPackaged) app.setLoginItemSettings({openAtLogin: !!loadConfig().autoStart});
     setAdminFetch(net.fetch); // FEAT-023 BR-11: gọi admin qua mạng Chromium (proxy/VPN hệ thống), trước mọi lần loadLinks
     createWindow();
-    setTimeout(pollAffJob, AFF_JOB_MS);
-    refreshOnStartup(loadConfig()).catch(err => logError('AFF', err.message)); // chạy nền, không chặn UI
+    affTimer = setTimeout(pollAffJob, AFF_JOB_MS);
+    const cfg = loadConfig();
+    refreshOnStartup(cfg).catch(err => logError('AFF', err.message)); // chạy nền, không chặn UI
+    // FEAT-039: mở được cổng mới chạy tunnel; lỗi ở đây không ảnh hưởng vòng hỏi việc 30 giây
+    if (cfg.tunnelToken && cfg.affApiKey && cfg.tunnelPort) {
+        startServer(cfg, pollAffJob).then(() => { affTunnel = startTunnel(cfg.tunnelToken); })
+            .catch(err => logWarn('AFF', `Không mở được cổng ${cfg.tunnelPort} nên không bật tunnel, app vẫn hỏi việc mỗi 30 giây: ${err.message}`));
+    } else {
+        log('AFF', 'Chưa đủ token tunnel, cổng và API key admin nên không bật tunnel — app vẫn hỏi việc mỗi 30 giây');
+    }
 });
+
+// Mọi đường thoát (đóng cửa sổ, khởi động lại, cài bản mới) đều qua đây
+app.on('will-quit', () => affTunnel?.stop());
 
 app.on('window-all-closed', async () => {
     pipeline?.stop();

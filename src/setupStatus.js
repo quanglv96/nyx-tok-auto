@@ -41,5 +41,5 @@ export function setupStatus(cfg, {envOk, profiles, exists = fs.existsSync}) {
 export function diagnostics({version, system, error, cfg}) {
     const text = maskSecrets(`NTT Auto v${version}\n${system}\nLỗi môi trường: ${error || 'không có'}`)
         .replace(/((?:key|token|secret|password)\w*["']?\s*[=:]\s*["']?)[^\s"'&,;]+/gi, '$1***');
-    return [cfg.telegramToken, cfg.affApiKey, cfg.translateKey].filter(Boolean).reduce((t, s) => t.replaceAll(s, '***'), text);
+    return [cfg.telegramToken, cfg.affApiKey, cfg.translateKey, cfg.tunnelToken].filter(Boolean).reduce((t, s) => t.replaceAll(s, '***'), text);
 }

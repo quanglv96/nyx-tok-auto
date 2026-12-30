@@ -353,6 +353,11 @@
                 <label>API key (X-API-Key)</label>
                 <input id="affApiKey" type="password" autocomplete="off">
                 <div class="grid2">
+                    <div><label>Token Cloudflare tunnel</label><input id="tunnelToken" type="password" autocomplete="off" placeholder="Trống = không bật tunnel"></div>
+                    <div><label>Cổng nhận tín hiệu</label><input id="tunnelPort" type="number" min="1" max="65535" placeholder="7861"></div>
+                </div>
+                <div class="hint">Để bot admin báo app đọc sản phẩm ngay khi gửi /p. Token dạng eyJhIjoi…, lấy ở trang Cloudflare. Cổng phải trùng cổng khai cho tunnel-social.xvibe.me/ntt-auto (vd 7861), khác 7860 của sbok. Lưu xong mở lại app để áp dụng.</div>
+                <div class="grid2">
                     <div><label>Mã loại nội dung</label><input id="affCategory" placeholder="meo"></div>
                     <div><label>Sàn</label><select id="affMarketplace">
                         <option value="SHOPEE">Shopee</option>

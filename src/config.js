@@ -50,6 +50,8 @@ const defaults = () => ({
     // Lấy link aff từ admin-service (FEAT-019); trống = crawl Beacons như cũ
     affApiUrl: '',          // gốc API admin-service gồm /api, vd https://admin.xvibe.me/api/admin (qua Kong)
     affApiKey: '',          // X-API-Key (AFF_API_KEY của admin-service)
+    tunnelToken: '',        // token Cloudflare tunnel để admin báo có việc ngay (src/affTunnel.js); trống = chỉ hỏi việc mỗi 30 giây
+    tunnelPort: 7861,       // cổng trên máy, trùng cổng của path ntt-auto trên trang Cloudflare
     affCategory: 'meo',     // mã loại nội dung
     affMarketplace: 'SHOPEE', // SHOPEE | TIKTOK_SHOP | trống = mọi sàn
     // Xử lý video bằng ffmpeg — các tuỳ chọn kết hợp tự do (xem src/transform.js)
