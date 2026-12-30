@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
 import http from 'http';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 import {loadLinks, linksFile, refreshOnStartup, loadLinksInBackground, affApiChanged, testAdminApi, fetchAdminLinks, setAdminFetch} from '../src/affLinks.js';
@@ -539,20 +540,35 @@ test('FEAT-039 AC-10, TC-30, TC-31 báo nhiều lần: hỏi việc ngay, không
     assert.equal(timers.size, 1);
 });
 
-// Chạy đúng đoạn khởi động và thoát ở cuối main.js; cfg.busy = cổng bị chiếm
-async function bootApp(cfg) {
+// Chạy đúng đoạn khởi động, thoát và handler save-config của main.js; cfg.busy = cổng bị chiếm; over = thay hàm giả.
+// save(cfg) lưu như bấm Lưu rồi chờ cổng xử lý xong
+async function bootApp(cfg, over = {}) {
     const main = readSrc('main.js');
-    const handlers = {}, logs = [], state = {served: 0, tunnels: 0, stopped: 0, polls: 0};
+    const handlers = {}, logs = [], state = {served: 0, tunnels: 0, stopped: 0, polls: 0, open: 0, last: null};
     const app = {isPackaged: false, whenReady: () => Promise.resolve(), on: (name, fn) => { handlers[name] = fn; }, quit: () => handlers['will-quit']()};
     const deps = {app, path, net: {}, affTimer: null, affTunnel: null, upgrade: null, AFF_JOB_MS: 0, pipeline: null, tiktokScheduler: null, testFlow: null, loginCtx: null,
         loadConfig: () => ({dataDir: 'd', ...cfg}), setLogDir() {}, migrate: () => null, setAdminFetch() {}, createWindow() {}, pollAffJob() {},
         setTimeout: () => { state.polls++; }, refreshOnStartup: async () => {},
-        startServer: async () => { state.served++; if (cfg.busy) throw new Error('EADDRINUSE'); },
+        startServer: async c => {
+            state.served++;
+            if (c.busy || state.open) throw new Error('EADDRINUSE');
+            state.open++;
+            state.last = c;
+            return {close: cb => setImmediate(() => { state.open--; cb(); }), closeAllConnections() {}};
+        },
         startTunnel: () => { state.tunnels++; return {stop: () => { state.stopped++; }}; },
-        log: (_, m) => logs.push(m), logOk() {}, logError: (_, m) => logs.push(m), logWarn: (_, m) => logs.push(m)};
-    new Function(...Object.keys(deps), main.slice(main.indexOf('app.whenReady()')))(...Object.values(deps));
+        log: (_, m) => logs.push(m), logOk() {}, logError: (_, m) => logs.push(m), logWarn: (_, m) => logs.push(m),
+        ipcMain: {handle: (name, fn) => { handlers[name] = fn; }}, saveConfig: next => { cfg = next; },
+        affApiChanged: () => false, loadLinksInBackground() {}, setDayConfig: () => false, ...over};
+    const saveHandler = main.slice(main.indexOf("ipcMain.handle('save-config'"), main.indexOf("ipcMain.handle('pick-dir'"));
+    const settled = new Function(...Object.keys(deps), `${saveHandler}\n${main.slice(main.indexOf('app.whenReady()'))}\nreturn () => affQueue;`)(...Object.values(deps));
     await wait(10);
-    return {state, handlers, logs, app};
+    await settled();
+    const save = next => {
+        handlers['save-config'](null, next);
+        return settled();
+    };
+    return {state, handlers, logs, app, save};
 }
 const tunnelCfg = {tunnelToken: 'token-bi-mat', affApiKey: 'k', tunnelPort: 7861};
 
@@ -580,6 +596,116 @@ test('FEAT-039 AC-14, TC-34 đóng cửa sổ, khởi động lại, cài bản 
     assert.match(updater, /app\.relaunch\(\);\s+app\.quit\(\);/);
     assert.match(updater, /autoUpdater\.quitAndInstall\(/);
     assert.doesNotMatch(updater + readSrc('main.js'), /app\.exit\(/);
+});
+
+const without = k => ({...tunnelCfg, [k]: ''});
+const changed = k => ({...tunnelCfg, [k]: k === 'tunnelPort' ? 7862 : `${tunnelCfg[k]}-moi`});
+const running = state => [state.open, state.tunnels - state.stopped];
+
+test('FEAT-049 AC-1 BUG-01: app đang mở, lưu đủ cấu hình thì cổng và tunnel bật ngay, log báo cổng đã mở', async () => {
+    const {state, logs, save} = await bootApp({});
+    assert.deepEqual(running(state), [0, 0]);
+    await save(tunnelCfg);
+    assert.deepEqual(running(state), [1, 1]);
+    assert.match(logs.at(-1), /Đã mở cổng 7861/);
+});
+
+test('FEAT-049 AC-2, AC-3 health trả 200 UP không cần khoá, không gọi app; báo có việc giữ nguyên', async () => {
+    let wakes = 0;
+    const server = await startServer({...tunnelCfg, tunnelPort: 0}, () => { wakes++; });
+    try {
+        const res = await fetch(`http://127.0.0.1:${server.address().port}/ntt-auto/health`);
+        assert.equal(res.status, 200);
+        assert.equal(await res.text(), '{"status":"UP"}');
+        assert.equal(await knock(server, {path: '/ntt-auto/health', key: tunnelCfg.affApiKey}), 404);
+        assert.equal(await knock(server), 401);
+        assert.equal(await knock(server, {key: tunnelCfg.affApiKey, path: '/khac'}), 404);
+        assert.equal(wakes, 0);
+        assert.equal(await knock(server, {key: tunnelCfg.affApiKey}), 202);
+        assert.equal(wakes, 1);
+    } finally {
+        server.close();
+    }
+});
+
+test('FEAT-049 AC-4 đổi token, cổng hoặc API key rồi lưu: tắt cái cũ, chạy theo giá trị mới, chỉ một tunnel', async () => {
+    for (const k of Object.keys(tunnelCfg)) {
+        const {state, save} = await bootApp(tunnelCfg);
+        await save(changed(k));
+        assert.deepEqual([state.served, state.stopped, ...running(state)], [2, 1, 1, 1], k);
+        assert.equal(state.last[k], changed(k)[k]);
+    }
+});
+
+test('FEAT-049 AC-4 cổng thật: đổi API key mở lại đúng cổng cũ dù còn kết nối treo, khoá cũ hết tác dụng', async () => {
+    const free = await stub(() => {});
+    const tunnelPort = Number(new URL(free.url).port);
+    await free.close();
+    let server;
+    const real = async (...args) => { server = await startServer(...args); return server; };
+    const {logs, save} = await bootApp({...tunnelCfg, tunnelPort}, {startServer: real});
+    const idle = net.connect(tunnelPort, '127.0.0.1');
+    idle.on('error', () => {});
+    try {
+        await new Promise(r => idle.once('connect', r));
+        await save({...changed('affApiKey'), tunnelPort});
+        assert.doesNotMatch(logs.join('\n'), /Không mở được cổng/);
+        assert.equal(server.address().port, tunnelPort);
+        assert.equal(await knock(server, {key: tunnelCfg.affApiKey}), 401);
+        assert.equal(await knock(server, {key: changed('affApiKey').affApiKey}), 202);
+    } finally {
+        idle.destroy();
+        server.close();
+    }
+});
+
+test('FEAT-049 AC-5 lưu mục khác thì tunnel đang chạy giữ nguyên', async () => {
+    const {state, save} = await bootApp(tunnelCfg);
+    await save({...tunnelCfg, caption: 'mới'});
+    assert.deepEqual([state.served, state.tunnels, state.stopped], [1, 1, 0]);
+});
+
+test('FEAT-049 AC-6 thiếu một mục khi mở app hoặc sau khi lưu: tắt cổng và tunnel, log nêu đúng mục, vẫn hỏi việc', async () => {
+    const names = {tunnelToken: 'token tunnel', tunnelPort: 'cổng', affApiKey: 'API key admin'};
+    for (const [k, name] of Object.entries(names)) {
+        const opened = await bootApp(without(k));
+        assert.ok(opened.logs.at(-1).includes(`(thiếu: ${name})`), k);
+        const {state, logs, save} = await bootApp(tunnelCfg);
+        await save(without(k));
+        assert.deepEqual([...running(state), state.polls], [0, 0, 1], k);
+        assert.ok(logs.at(-1).includes(`(thiếu: ${name})`), k);
+        await save(tunnelCfg); // nhập lại đúng giá trị cũ vẫn phải bật lại
+        assert.deepEqual(running(state), [1, 1], k);
+    }
+});
+
+test('FEAT-049 AC-7 cổng bị chiếm: vẫn lưu, log nêu cổng và lỗi, không chạy tunnel, lần lưu sau thử lại', async () => {
+    const {state, logs, save} = await bootApp({});
+    await save({...tunnelCfg, busy: true});
+    assert.deepEqual(running(state), [0, 0]);
+    assert.match(logs.at(-1), /Không mở được cổng 7861.*EADDRINUSE/);
+    await save(tunnelCfg);
+    assert.deepEqual(running(state), [1, 1]);
+});
+
+test('FEAT-049 AC-8 lưu nhiều lần liên tiếp: chạy lần lượt, kết quả theo lần lưu cuối', async () => {
+    const {state, logs, save} = await bootApp(tunnelCfg);
+    const last = changed('tunnelPort');
+    await Promise.all([save(changed('tunnelToken')), save(without('affApiKey')), save(changed('affApiKey')), save(last)]);
+    assert.deepEqual(running(state), [1, 1]);
+    assert.equal(state.last.tunnelPort, last.tunnelPort);
+    assert.doesNotMatch(logs.join('\n'), /Không mở được cổng|-moi/);
+});
+
+test('FEAT-049 AC-9 mở app đủ cấu hình thì tự bật, thoát app thì tắt tunnel, kể cả tunnel bật sau khi lưu', async () => {
+    const opened = await bootApp(tunnelCfg);
+    assert.deepEqual(running(opened.state), [1, 1]);
+    opened.app.quit();
+    assert.equal(opened.state.stopped, 1);
+    const saved = await bootApp({});
+    await saved.save(tunnelCfg);
+    saved.app.quit();
+    assert.equal(saved.state.stopped, 1);
 });
 
 test('FEAT-039 TC-35 thông tin chẩn đoán che token tunnel', () => {

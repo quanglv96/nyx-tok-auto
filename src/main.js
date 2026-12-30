@@ -205,6 +205,7 @@ ipcMain.handle('save-config', (_, cfg) => {
     saveConfig(cfg);
     const next = loadConfig();
     if (affApiChanged(prev, next)) loadLinksInBackground(next); // FEAT-023 BR-8
+    applyAffTunnel(next);
     const dayChanged = setDayConfig(next); // FEAT-029 BR-2: bảng tổng đổi giờ → mọi bộ lịch đang chạy lên lại ngay
     if (app.isPackaged) app.setLoginItemSettings({openAtLogin: !!loadConfig().autoStart});
     setLogDir(path.join(loadConfig().dataDir, 'logs'));
@@ -661,14 +662,39 @@ app.whenReady().then(() => {
     affTimer = setTimeout(pollAffJob, AFF_JOB_MS);
     const cfg = loadConfig();
     refreshOnStartup(cfg).catch(err => logError('AFF', err.message)); // chạy nền, không chặn UI
-    // FEAT-039: mở được cổng mới chạy tunnel; lỗi ở đây không ảnh hưởng vòng hỏi việc 30 giây
-    if (cfg.tunnelToken && cfg.affApiKey && cfg.tunnelPort) {
-        startServer(cfg, pollAffJob).then(() => { affTunnel = startTunnel(cfg.tunnelToken); })
-            .catch(err => logWarn('AFF', `Không mở được cổng ${cfg.tunnelPort} nên không bật tunnel, app vẫn hỏi việc mỗi 30 giây: ${err.message}`));
-    } else {
-        log('AFF', 'Chưa đủ token tunnel, cổng và API key admin nên không bật tunnel — app vẫn hỏi việc mỗi 30 giây');
-    }
+    applyAffTunnel(cfg);
 });
+
+let affServer = null;
+let affApplied = ''; // token, cổng, khoá của lần mở cổng thành công gần nhất
+let affQueue = Promise.resolve();
+// FEAT-039, FEAT-049: gọi lúc mở app và mỗi lần lưu cấu hình, chạy lần lượt. Mở được cổng mới chạy tunnel;
+// lỗi ở đây không ảnh hưởng vòng hỏi việc 30 giây
+function applyAffTunnel(cfg) {
+    affQueue = affQueue.then(async () => {
+        const values = JSON.stringify([cfg.tunnelToken, cfg.tunnelPort, cfg.affApiKey]);
+        if (affServer && values === affApplied) return;
+        affTunnel?.stop();
+        affTunnel = null;
+        if (affServer) {
+            await new Promise(resolve => {
+                affServer.close(resolve);
+                affServer.closeAllConnections();
+            });
+            affServer = null;
+        }
+        const missing = [[cfg.tunnelToken, 'token tunnel'], [cfg.tunnelPort, 'cổng'], [cfg.affApiKey, 'API key admin']]
+            .filter(([value]) => !value).map(([, name]) => name);
+        if (missing.length) {
+            log('AFF', `Chưa đủ token tunnel, cổng và API key admin nên không bật tunnel (thiếu: ${missing.join(', ')}) — app vẫn hỏi việc mỗi 30 giây`);
+            return;
+        }
+        affServer = await startServer(cfg, pollAffJob);
+        affApplied = values;
+        log('AFF', `Đã mở cổng ${cfg.tunnelPort} nhận tín hiệu có việc từ admin`);
+        affTunnel = startTunnel(cfg.tunnelToken);
+    }).catch(err => logWarn('AFF', `Không mở được cổng ${cfg.tunnelPort} nên không bật tunnel, app vẫn hỏi việc mỗi 30 giây: ${err.message}`));
+}
 
 // Mọi đường thoát (đóng cửa sổ, khởi động lại, cài bản mới) đều qua đây
 app.on('will-quit', () => affTunnel?.stop());

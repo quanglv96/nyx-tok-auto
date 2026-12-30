@@ -17,6 +17,10 @@ export function startServer({affApiKey, tunnelPort}, onWake) {
         return want.length > 0 && key.length === want.length && crypto.timingSafeEqual(key, want);
     };
     const server = http.createServer((req, res) => {
+        if (req.method === 'GET' && req.url === '/ntt-auto/health') { // FEAT-049: kiểm tra app còn sống, không cần khoá
+            res.writeHead(200, {'Content-Type': 'application/json', Connection: 'close'}).end('{"status":"UP"}');
+            return;
+        }
         let status = 404;
         if (req.method === 'POST' && req.url === '/ntt-auto') status = authorized(req) ? 202 : 401;
         res.writeHead(status, {Connection: 'close'}).end();
