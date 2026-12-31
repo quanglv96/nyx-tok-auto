@@ -140,6 +140,12 @@ class Flow(unittest.TestCase):
         self.cfg = {**CFG, "work_dir": Path(tmp.name), "translate": {**CFG["translate"], "style": "vlog"}}
         self.job = main.Job("v.mp4", self.cfg)
         self.args = SimpleNamespace(captions=None, roi=None, fps=None, precheck=True)
+        self.modules(numpy=mock.MagicMock())  # low_coverage nạp dub, dub cần numpy
+
+    def modules(self, **fakes):
+        p = mock.patch.dict(sys.modules, fakes)
+        p.start()
+        self.addCleanup(p.stop)
 
     def patch(self, target, name, **kw):
         p = mock.patch.object(target, name, **kw)
@@ -149,7 +155,7 @@ class Flow(unittest.TestCase):
     def video(self, info, boxes=(), segs=(), scenes=()):
         """Video giả: thông tin, ô chữ frame mẫu, phụ đề, mốc chuyển cảnh."""
         self.patch(vid, "probe", return_value=info)
-        self.sample = self.patch(main, "sample_text", return_value=[list(b) for b in boxes])
+        self.sample = self.patch(main, "sample_text", return_value=[[("字幕", 0.99, b) for b in f] for f in boxes])
         self.ocr = self.patch(main, "ocr_video", return_value=[dict(s) for s in segs])
         self.patch(vid, "scene_times", return_value=list(scenes))
         self.run_all = self.patch(main, "run_all")
@@ -176,10 +182,10 @@ class Flow(unittest.TestCase):
 
     def test_landscape_video_is_scored_like_portrait(self):  # AC-19, TC-27
         sub = [300, 576, 680, 36]  # phụ đề ở 80% khung 1280x720
-        self.video(meta(1280, 720), [[sub]] * 10, [self.seg(0, 20, 110), self.seg(20, 27, 38)], range(7))
+        self.video(meta(1280, 720), [[sub]] * 10, [self.seg(0, 10, 55), self.seg(10, 20, 55), self.seg(20, 27, 38)], range(7))
         self.assertIsNone(main.run_cmd(self.job, self.args))
         self.assertEqual((self.state()["result"], self.state()["score"]), ("PASS", 8.0))
-        self.assertEqual(self.ocr.call_args[0][2], [0, 446, 1280, 238])  # dải 62%–95%
+        self.assertEqual(self.ocr.call_args[0][2], [0, 540, 1280, 106])  # quanh phụ đề đã dò
         self.assertEqual(pre.in_mask_band([line(box=sub)], 720, PC), [line(box=sub)])
 
     def test_dense_text_skips_before_extract(self):  # AC-5
@@ -188,14 +194,14 @@ class Flow(unittest.TestCase):
         self.ocr.assert_not_called()
 
     def test_clean_vlog_passes_and_is_not_scored_again(self):  # AC-6, AC-9, TC-10
-        self.video(meta(), [[[100, 1000, 500, 60]]] * 10, [self.seg(0, 20, 110), self.seg(20, 27, 38)],
-                   range(7))
+        self.video(meta(), [[[100, 1000, 500, 60]]] * 10,
+                   [self.seg(0, 10, 55), self.seg(10, 20, 55), self.seg(20, 27, 38)], range(7))
         with self.assertLogs("subswap", "INFO") as logs:
             self.assertIsNone(main.run_cmd(self.job, self.args))
         self.assertEqual((self.state()["result"], self.state()["score"]), ("PASS", 8.0))
         self.assertIn("PASS – đạt, 8.0/10 điểm (metadata 2.0, chữ 3.0, thoại 1.0, cảnh 2.0)", logs.output[-2])
         self.assertTrue(self.ocr.call_args[0][-1])  # bật lọc ô che
-        self.assertEqual(self.ocr.call_args[0][2], [0, 792, 720, 424])  # dải 62%–95%
+        self.assertEqual(self.ocr.call_args[0][2], [0, 934, 720, 188])  # quanh phụ đề đã dò
         main.run_cmd(self.job, self.args)
         self.assertEqual(self.sample.call_count, 1)
         self.assertEqual(self.run_all.call_count, 2)
@@ -203,7 +209,8 @@ class Flow(unittest.TestCase):
     def test_fast_product_is_flagged_or_skipped_with_mid_text(self):  # AC-7, AC-8
         self.cfg["translate"]["style"] = "product"
         for mid, code, score in ((0, 4, 5.0), (3, 5, 4.0)):
-            self.video(meta(), [[[100, 600, 500, 60]]] * mid + [[]] * (10 - mid), [self.seg(0, 10, 90)],
+            sub = [100, 1000, 500, 60]
+            self.video(meta(), [[[100, 600, 500, 60], sub]] * mid + [[sub]] * (10 - mid), [self.seg(0, 10, 90)],
                        [i * 0.5 for i in range(12)])
             self.assertEqual(main.run_cmd(self.job, self.args), code)
             self.assertEqual(self.state()["score"], score)
@@ -312,6 +319,7 @@ class Flow(unittest.TestCase):
             self.job.segments_path.write_text(json.dumps({"segments": [
                 {"index": 1, "start": 0, "end": 10, "text": "今天天气很好", "bbox": None}]}), encoding="utf-8")
             self.job.state.pop("placed", None)
+            self.job.state["band"] = None  # đã dò dải: chỉ còn lý do caption để trích lại
             self.job.state["precheck"] = {"result": "PASS" if precheck else "FLAG"}
             for step in ("extract", "translate", "render", "dub"):
                 self.job.mark(step, meta=meta())
@@ -337,6 +345,197 @@ class Flow(unittest.TestCase):
                 return [s["text"] for s in main.ocr_video(self.job, meta(), [0, 792, 720, 424], 4, CFG["extract"], CFG["ocr"], **kw)]
             self.assertEqual(texts(smart_mask=True), ["这是字幕"])
             self.assertEqual(texts(), ["包装文字 这是字幕 斜的文字"])
+
+    # ---------- BUG-013: tự dò dải phụ đề, chặn video dịch quá ít ----------
+
+    def say(self, k):
+        """Câu thoại thứ k: 6 chữ Hán, không trùng chữ với câu khác."""
+        return "".join(chr(0x4E00 + k * 6 + j) for j in range(6))
+
+    def screen(self, info, show):
+        """Màn hình giả: show(giây) → [dòng theo khung gốc]; OCR chỉ thấy ô nằm trọn trong vùng cắt."""
+        size = main.sample_size(info["width"], info["height"])
+        f = size[0] / info["width"]
+
+        def crop(video, out, fps, roi, duration, bar):
+            self.roi = roi
+            return [f"crop:{i / fps}" for i in range(int(duration * fps))]
+
+        def imread(name):
+            kind, t = name.split(":")
+            return SimpleNamespace(shape=(size[1], size[0]), kind=kind, t=float(t))
+
+        def read_angled(img):
+            if img.kind == "full":
+                return [(t, c, [v * f for v in b], a) for t, c, b, a in show(img.t)]
+            x, y, _, h = self.roi
+            return [(t, c, [b[0] - x, b[1] - y, b[2], b[3]], a) for t, c, b, a in show(img.t)
+                    if b[1] >= y and b[1] + b[3] <= y + h]
+
+        np, cv2 = mock.MagicMock(), mock.MagicMock()
+        np.abs.return_value.mean.return_value = 99  # frame nào cũng khác frame trước
+        cv2.imread.side_effect = imread
+        self.modules(numpy=np, cv2=cv2)
+        self.patch(vid, "probe", return_value=info)
+        self.patch(vid, "sample_full_frames",
+                   side_effect=lambda video, out, n, duration, size: [f"full:{i * duration / n}" for i in range(n)])
+        self.patch(vid, "extract_frames", side_effect=crop)
+        self.patch(vid, "scene_times", return_value=[])
+        self.patch(ocrmod, "preprocess", side_effect=lambda img, mode: img)
+        self.patch(main, "get_ocr", return_value=SimpleNamespace(
+            read_angled=read_angled, read=lambda img: [x[:3] for x in read_angled(img)]))
+        self.run_all = self.patch(main, "run_all")
+
+    def texts(self):
+        return [s["text"] for s in self.job.segments()]
+
+    def test_every_subtitle_below_old_band_is_extracted(self):  # BUG-013 AC-1, AC-2
+        low = [300, 650, 680, 40]  # đáy 690, mốc cũ 92% là 662
+        self.assertEqual(pre.in_mask_band([line(box=low)], 720, PC), [])
+
+        def show(t):
+            k = int(t // 3)
+            return [line(self.say(k), low if k else [300, 610, 680, 40])]
+        self.screen(meta(1280, 720, 86.1), show)
+        self.assertIsNone(main.run_cmd(self.job, self.args))
+        self.assertEqual(self.texts(), [self.say(k) for k in range(29)])
+        self.assertEqual(self.state()["result"], "PASS")
+        self.assertEqual(self.roi[1] + self.roi[3], 720)
+        self.run_all.assert_called_once()
+
+    def test_crop_stays_inside_the_frame(self):  # BUG-013 AC-2
+        info = meta(1280, 720)
+        self.assertEqual(main.mask_roi(info, {**PC, "mask_top": 0.9, "mask_bottom": 1.0}), [0, 626, 1280, 94])
+        self.assertEqual(main.mask_roi(info, {**PC, "mask_top": 0.0, "mask_bottom": 0.1}), [0, 0, 1280, 92])
+
+    def test_subtitles_in_old_band_are_still_extracted(self):  # BUG-013 AC-3
+        self.screen(meta(), lambda t: [line(self.say(int(t // 3)), [100, 1000, 500, 60])])
+        self.assertIsNone(main.run_cmd(self.job, self.args))
+        self.assertEqual(self.texts(), [self.say(k) for k in range(10)])
+
+    def test_band_belongs_to_one_video(self):  # BUG-013 AC-3, AC-6
+        self.job.state["band"] = [0.3, 0.5]
+        self.assertEqual(main.band_cfg(self.job), {**PC, "mask_top": 0.3, "mask_bottom": 0.5})
+        self.assertEqual(main.band_cfg(main.Job("v2.mp4", self.cfg)), PC)
+        self.assertEqual((PC["mask_top"], PC["mask_bottom"]), (0.65, 0.92))
+
+    def test_softsub_does_not_search_for_a_band(self):  # BUG-013 AC-11
+        self.video({**meta(), "softsub": True})
+        self.patch(vid, "extract_softsub", return_value=[])
+        main.step_extract(self.job, smart_mask=True)
+        self.assertIsNone(self.job.state["band"])
+        self.sample.assert_not_called()
+
+    def test_changing_subtitle_wins_over_fixed_title(self):  # BUG-013 AC-4
+        def show(t):
+            sub = [line(self.say(int(t // 3)), [100, 1000, 500, 60])] if t % 3 < 2 else []
+            return [line("厨房神器推荐", [100, 100, 500, 80])] + sub
+        self.screen(meta(), show)
+        self.assertIsNone(main.run_cmd(self.job, self.args))
+        self.assertEqual(self.texts(), [self.say(k) for k in range(10)])
+        self.assertGreater(self.job.state["band"][0], 0.7)
+
+    def test_lower_band_wins_a_tie(self):  # BUG-013 AC-4
+        samples = [[(self.say(2 * i), 0.99, [100, 200, 500, 60]), (self.say(2 * i + 1), 0.99, [100, 1000, 500, 60])]
+                   for i in range(10)]
+        self.assertGreater(main.subtitle_band(self.job, meta(), samples)[0], 0.7)
+
+    def test_drop_static_counts_similar_text(self):  # BUG-013 AC-4
+        logo, typo = ("厨房神器推荐", 0.99, SUB), ("厨房神器推存", 0.99, SUB)
+        frames = [[logo]] * 11 + [[typo]] * 10
+        self.assertEqual(pre.drop_static(frames, 20), [[]] * 21)
+        self.assertEqual(pre.drop_static(frames[1:], 20), frames[1:])  # đúng mức thì giữ
+        self.assertEqual(pre.drop_static(frames, 0), frames)
+
+    def test_product_text_inside_band_is_not_masked(self):  # BUG-013 AC-5
+        cases = {
+            "nghiêng": (lambda t: line("斜的包装", [100, 1000, 200, 60], 8.0), "bỏ 0 dòng trôi dọc, 120 dòng ngoài dải"),
+            "nhỏ": (lambda t: line("小的包装", [100, 1020, 200, 20]), "bỏ 0 dòng trôi dọc, 120 dòng ngoài dải"),
+            "trôi": (lambda t: line("漂的包装", [100, 980 + 2 * t, 200, 40]), "bỏ 120 dòng trôi dọc, 0 dòng ngoài dải"),
+        }
+        for name, (noise, dropped) in cases.items():
+            with self.subTest(name):
+                self.screen(meta(), lambda t: [line(self.say(int(t // 3)), [320, 1000, 300, 60]), noise(t)])
+                with self.assertLogs("subswap", "INFO") as logs:
+                    main.step_extract(self.job, smart_mask=True)
+                self.assertEqual(self.texts(), [self.say(k) for k in range(10)])
+                self.assertIn(f"giữ 120 dòng chữ, {dropped}", "\n".join(logs.output))
+
+    def test_no_band_found_uses_old_band_and_checks_coverage(self):  # BUG-013 AC-6
+        self.screen(meta(), lambda t: [line(self.say(int(t // 3)), [100, 1000, 500, 60])] if t < 4 else [])
+        self.assertEqual(main.run_cmd(self.job, self.args), 5)
+        self.assertIsNone(self.job.state["band"])
+        self.assertEqual(self.roi, [0, 792, 720, 424])  # dải 62%–95%
+        self.assertEqual(self.state()["reasons"], ["câu dịch chỉ phủ 13.3% thời lượng video, tối thiểu 30%"])
+
+    def test_low_coverage_is_skipped_before_translating(self):  # BUG-013 AC-7, AC-9
+        title = self.seg(0, 25, 6)  # hiện quá 10 giây: không được đọc
+        for duration, segs, share in ((86.1, [self.seg(0, 1, 5)], "1.2%"), (30, [self.seg(0, 8.7, 20)], "29.0%"),
+                                      (30, [title, self.seg(25, 27, 6)], "6.7%")):
+            self.video(meta(duration=duration), [[]], segs)
+            self.assertEqual(main.run_cmd(self.job, self.args), 5)
+            self.assertEqual(self.state()["result"], "SKIP")
+            self.assertEqual(self.state()["reasons"], [f"câu dịch chỉ phủ {share} thời lượng video, tối thiểu 30%"])
+            self.run_all.assert_not_called()
+        self.video(meta(), [[]], [self.seg(0, 9, 20)])  # đúng 30%
+        self.assertIsNone(main.run_cmd(self.job, self.args))
+        self.run_all.assert_called_once()
+
+    def test_video_without_subtitles_is_skipped(self):  # BUG-013 AC-8
+        self.video(meta(), [[]])
+        self.assertEqual(main.run_cmd(self.job, self.args), 5)
+        self.assertEqual(self.state()["reasons"], ["không tìm thấy phụ đề để dịch"])
+
+    def old_job(self, result):
+        """Video đã xử lý xong bằng bản chưa dò dải → file bản dịch cũ."""
+        self.job.state = {"done": [], "precheck": {"result": result}}
+        for step in ("extract", "translate", "render", "dub"):
+            self.job.mark(step, meta=meta())
+        old = self.job.dir / "translated.txt"
+        old.write_text("1|cũ", encoding="utf-8")
+        return old
+
+    def test_old_result_is_extracted_again_once(self):  # BUG-013 AC-10
+        for precheck, result in ((True, "PASS"), (False, "FLAG")):  # lịch đăng; Duyệt & Đăng
+            old = self.old_job(result)
+            self.args.precheck = precheck
+            self.video(meta(), [[]], [self.seg(0, 10, 20)])
+            self.assertIsNone(main.run_cmd(self.job, self.args))
+            self.assertFalse(old.exists())
+            self.assertEqual(self.job.state["done"], ["extract"])
+            main.run_cmd(self.job, self.args)
+            self.ocr.assert_called_once()
+
+    def test_approving_low_coverage_video_is_blocked(self):  # BUG-013 AC-10
+        self.old_job("FLAG")
+        self.args.precheck = False
+        self.video(meta(), [[]], [self.seg(0, 1, 5)])
+        for _ in range(2):  # bấm Duyệt lần nữa vẫn chặn
+            self.assertEqual(main.run_cmd(self.job, self.args), 5)
+        self.assertEqual(self.state()["result"], "SKIP")
+        self.ocr.assert_called_once()
+        self.run_all.assert_not_called()
+
+    def test_manual_run_is_not_blocked_by_coverage(self):  # BUG-013 AC-11
+        self.args.precheck = False
+        self.video(meta(), [[]], [self.seg(0, 1, 5)])
+        self.patch(main, "auto_roi", return_value=[[0, 1000, 720, 100]])
+        self.assertIsNone(main.run_cmd(self.job, self.args))
+        self.run_all.assert_called_once()
+        self.sample.assert_not_called()
+        self.assertNotIn("band", self.job.state)
+
+    def test_subtitle_in_the_middle_is_not_foreign_text(self):  # BUG-013 AC-12
+        def sub(t):
+            return line(self.say(int(t // 3)), [100, 600, 500, 60])
+        self.screen(meta(), lambda t: [sub(t)])
+        self.assertIsNone(main.run_cmd(self.job, self.args))
+        self.assertEqual(self.state()["result"], "PASS")
+        self.assertEqual(self.texts(), [self.say(k) for k in range(10)])
+        self.job.state = {"done": []}
+        self.screen(meta(), lambda t: [sub(t), line("厨房神器推荐", [100, 400, 500, 60])])  # chữ ngoài dải vẫn bị tính
+        self.assertEqual(main.run_cmd(self.job, self.args), 4)
+        self.assertIn("100% frame có chữ lớn ở giữa khung", self.state()["reasons"][0])
 
 
 if __name__ == "__main__":

@@ -99,19 +99,20 @@ class Job:
 
 # ---------- Bước 0–3 ----------
 
-def step_extract(job, roi_arg=None, fps=None, smart_mask=False):
-    """smart_mask: chỉ tìm phụ đề ở dải phía dưới và lọc ô chữ (FEAT-033 BR-3, BR-4), bỏ qua roi_arg."""
+def step_extract(job, roi_arg=None, fps=None, smart_mask=False, samples=None):
+    """smart_mask: chỉ tìm phụ đề ở dải tự dò từ samples (BUG-013) và lọc ô chữ (FEAT-033 BR-3, BR-4), bỏ qua roi_arg."""
     ec, oc = job.cfg["extract"], job.cfg["ocr"]
     meta = vid.probe(job.video)
     log.info("[%s] %dx%d, %.1fs, softsub=%s", job.video.name, meta["width"], meta["height"], meta["duration"], meta["softsub"])
 
     if meta["softsub"]:
         segs = vid.extract_softsub(job.video, job.dir / "source.srt")
-        roi = None
+        roi = job.state["band"] = None
     else:
         fps = fps or ec["fps"]
         if smart_mask:
-            roi = [mask_roi(meta, job.cfg["precheck"])]
+            job.state["band"] = subtitle_band(job, meta, samples)
+            roi = [mask_roi(meta, band_cfg(job))]
         else:
             roi = resolve_roi(job, meta, roi_arg if roi_arg is not None else ec["roi"])
         segs = []
@@ -146,11 +147,35 @@ def caption_segments(job, meta, fps, smart_mask):
     return segs
 
 
+def subtitle_band(job, meta, samples):
+    """samples: kết quả sample_text, None thì tự lấy → [đỉnh, đáy] dải phụ đề theo tỷ lệ chiều cao;
+    không dò được → None (BUG-013)."""
+    if samples is None:
+        samples = sample_text(job, meta)
+    pc, W, H = job.cfg["precheck"], meta["width"], meta["height"]
+    big = [[line for line in lines if line[2][3] >= pc["min_char_height"] * H - pre.EPS] for lines in samples]
+    moving = pre.drop_static(big, job.cfg["dub"].get("skip_longer_than", 10) / pc["sample_seconds"])
+    boxes = [[b for _, _, b in lines] for lines in moving]
+    bands = [(y, y + h) for _, y, _, h in vid.detect_roi(boxes, W, H)]
+    if not bands:
+        return None
+    # dải có chữ ở nhiều frame nhất; bằng nhau thì lấy dải thấp hơn
+    top, bottom = max(bands, key=lambda r: (sum(any(r[0] <= pre.center_y(b) <= r[1] for b in f) for f in boxes), r[0]))
+    return [top / H, bottom / H]
+
+
+def band_cfg(job):
+    """→ bản sao mục precheck với dải phụ đề riêng của video (không sửa job.cfg: `serve` dùng chung cho nhiều video)."""
+    pc = job.cfg["precheck"]
+    top, bottom = job.state.get("band") or (pc["mask_top"], pc["mask_bottom"])
+    return {**pc, "mask_top": top, "mask_bottom": bottom}
+
+
 def mask_roi(meta, pc):
-    """→ ROI [x,y,w,h] số chẵn: dải phụ đề nới thêm roi_pad mỗi phía."""
+    """→ ROI [x,y,w,h] số chẵn: dải phụ đề nới thêm roi_pad mỗi phía, không vượt khung hình."""
     W, H = meta["width"], meta["height"]
-    y = int((pc["mask_top"] - pc["roi_pad"]) * H) // 2 * 2
-    h = int((pc["mask_bottom"] + pc["roi_pad"]) * H) - y
+    y = max(int((pc["mask_top"] - pc["roi_pad"]) * H), 0) // 2 * 2
+    h = min(int((pc["mask_bottom"] + pc["roi_pad"]) * H), H) - y
     return [0, y, W - W % 2, h - h % 2]
 
 
@@ -235,9 +260,14 @@ def ocr_video(job, meta, roi, fps, ec, oc, tag="", smart_mask=False):
         prev_small, prev_lines = small, lines
         frame_lines.append(lines)
     if smart_mask:
-        pc, H = job.cfg["precheck"], meta["height"]
+        pc, H = band_cfg(job), meta["height"]
         # xét trôi dọc trước: ô bị lọc khỏi dải ở vài frame sẽ làm đứt chuỗi theo dõi
-        frame_lines = [pre.in_mask_band(f, H, pc) for f in pre.drop_drifting(frame_lines, H, pc, oc["similarity"])]
+        steady = pre.drop_drifting(frame_lines, H, pc, oc["similarity"])
+        total, left = sum(map(len, frame_lines)), sum(map(len, steady))
+        frame_lines = [pre.in_mask_band(f, H, pc) for f in steady]
+        kept = sum(map(len, frame_lines))
+        log.info("Dải phụ đề %.0f%%–%.0f%%: giữ %d dòng chữ, bỏ %d dòng trôi dọc, %d dòng ngoài dải, nghiêng hoặc nhỏ",
+                 pc["mask_top"] * 100, pc["mask_bottom"] * 100, kept, total - left, left - kept)
     frames = [ocrmod.frame_entry(i / fps, lines) for i, lines in enumerate(frame_lines)]
     log.info("OCR %d frame vùng %s, bỏ qua %d frame trùng", len(files), roi, skipped)
     (job.dir / f"ocr_frames{tag}.json").write_text(json.dumps(frames, ensure_ascii=False), encoding="utf-8")
@@ -247,7 +277,7 @@ def ocr_video(job, meta, roi, fps, ec, oc, tag="", smart_mask=False):
 # ---------- Chấm điểm video (FEAT-033) ----------
 
 def sample_text(job, meta):
-    """→ [[ô chữ Hán] mỗi frame mẫu toàn khung], toạ độ khung gốc."""
+    """→ [[(chữ Hán, độ tin, ô)] mỗi frame mẫu toàn khung], toạ độ khung gốc."""
     import cv2
     ocr = get_ocr(job.cfg)
     W, H = meta["width"], meta["height"]
@@ -255,9 +285,20 @@ def sample_text(job, meta):
     sx, sy = (W / size[0], H / size[1]) if size else (1, 1)
     n = math.ceil(meta["duration"] / job.cfg["precheck"]["sample_seconds"])
     files = vid.sample_full_frames(job.video, job.dir / "precheck_samples", n, meta["duration"], size)
-    return [[[b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy]
-             for _, _, b in ocrmod.keep_han(ocr.read(cv2.imread(str(f))), job.cfg["ocr"]["min_confidence"])]
+    return [[(t, c, [b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy])
+             for t, c, b in ocrmod.keep_han(ocr.read(cv2.imread(str(f))), job.cfg["ocr"]["min_confidence"])]
             for f in tqdm(files, desc="Kiểm chữ", unit="frame")]
+
+
+def low_coverage(job):
+    """→ lý do loại khi các câu sẽ được đọc phủ quá ít thời lượng (BUG-013); đạt thì None."""
+    import dub as dubmod
+    duration, need = job.state["meta"]["duration"], job.cfg["precheck"]["min_coverage"]
+    spoken = [s for s, _, _ in dubmod.plan(job.segments(), duration, job.cfg["dub"].get("skip_longer_than", 10))]
+    if not spoken:
+        return "không tìm thấy phụ đề để dịch"
+    share = 1 - pre.speech_stats(spoken, duration)[1]
+    return f"câu dịch chỉ phủ {share:.1%} thời lượng video, tối thiểu {need:.0%}" if share < need - pre.EPS else None
 
 
 def step_precheck(job, fps=None):
@@ -268,20 +309,27 @@ def step_precheck(job, fps=None):
     if reasons:
         return save_precheck(job, "SKIP", reasons)
     W, H = meta["width"], meta["height"]
-    boxes = sample_text(job, meta)
+    samples = sample_text(job, meta)
+    boxes = [[b for _, _, b in lines] for lines in samples]
     dense = pre.dense_text_share(boxes, W, H, pc)
     if dense >= pc["dense_frames"] - pre.EPS:
         return save_precheck(job, "SKIP", [f"chữ phủ dày đặc ở {dense:.0%} frame"])
 
-    step_extract(job, fps=fps, smart_mask=True)
-    mid = pre.mid_text_share(boxes, H, pc)
+    step_extract(job, fps=fps, smart_mask=True, samples=samples)
+    reason = low_coverage(job)
+    if reason:
+        return save_precheck(job, "SKIP", [reason])
+    bc = band_cfg(job)
+    top, bottom = bc["mask_top"] * H, bc["mask_bottom"] * H
+    # phụ đề thật ở giữa khung không phải chữ lạ
+    mid = pre.mid_text_share([[b for b in f if not top <= pre.center_y(b) <= bottom] for f in boxes], H, pc)
     cps, silence = pre.speech_stats(job.segments(), meta["duration"])
     scenes = vid.scene_times(job.video, pc["scene_threshold"])
     log.info("[%s] chữ ở giữa khung %.0f%% frame, %.1f chữ/giây, khoảng lặng %.0f%%, nhiều nhất %d cảnh/%d giây",
              job.video.name, mid * 100, cps, silence * 100, pre.scene_peak(scenes, pc), pc["scene_window"])
     scores = {
         "metadata": 2.0,  # đã qua hard_gate (BR-7)
-        "chữ": pre.score_text(boxes, H, mid, pc),
+        "chữ": pre.score_text(boxes, H, mid, bc),
         "thoại": pre.score_speech(cps, silence, job.cfg["translate"].get("style") or tr.DEFAULT_STYLE, pc),
         "cảnh": pre.score_scenes(scenes, pc),
     }
@@ -438,20 +486,24 @@ def run_cmd(job, args):
         job.state["captions"] = str(Path(args.captions).resolve())
         job.save()
     precheck = getattr(args, "precheck", False)
-    if precheck and (job.state.get("precheck") or {}).get("result") != "PASS":
+    stale = "precheck" in job.state and "band" not in job.state  # trích bằng bản chưa dò dải phụ đề (BUG-013)
+    if precheck and (stale or job.state.get("precheck", {}).get("result") != "PASS"):
         # dữ liệu từ bản chưa chấm điểm: phụ đề sẽ trích lại nên bản dịch cũ lệch số câu
         job.reset_from("extract")
         (job.dir / "translated.txt").unlink(missing_ok=True)
         result = step_precheck(job, args.fps)
         if result != "PASS":
             return PRECHECK_EXIT[result]
-    if (job.done("extract") and job.state.get("captions") and not job.state.get("placed")
-            and not job.state["meta"]["softsub"] and any(not s["bbox"] for s in job.segments())):
+    elif stale or (job.done("extract") and job.state.get("captions") and not job.state.get("placed")
+                   and not job.state["meta"]["softsub"] and any(not s["bbox"] for s in job.segments())):
         # FEAT-051: caption trích bằng bản cũ chưa tìm sub trên hình → làm lại để che
         job.reset_from("extract")
         (job.dir / "translated.txt").unlink(missing_ok=True)
     if not job.done("extract"):
         step_extract(job, args.roi, args.fps, smart_mask=precheck or "precheck" in job.state)
+    reason = low_coverage(job) if "precheck" in job.state else None
+    if reason:  # đường Duyệt & Đăng không chấm điểm lại
+        return PRECHECK_EXIT[save_precheck(job, "SKIP", [reason])]
     if not job.segments():
         log.info("[%s] video không có sub → bỏ qua", job.video.name)
         return NO_SUB

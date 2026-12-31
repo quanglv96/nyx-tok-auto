@@ -22,8 +22,9 @@ ocr:
 precheck:                 # chấm điểm video trước khi dịch (`run --precheck`, lịch đăng TikTok)
   min_duration: 15        # giây; ngắn hơn → SKIP
   min_short_side: 720     # cạnh ngắn của khung (dọc, ngang, vuông); nhỏ hơn → SKIP
-  mask_top: 0.65          # dải phụ đề được che, tính từ đỉnh khung hình
+  mask_top: 0.65          # dải phụ đề khi không tự dò được, tính từ đỉnh khung hình
   mask_bottom: 0.92
+  min_coverage: 0.30      # câu được đọc phủ dưới tỷ lệ thời lượng này → SKIP
   roi_pad: 0.03           # nới vùng OCR mỗi phía để nhận ra ô vượt mép dải
   max_angle: 5            # độ; nghiêng hơn → không che
   min_char_height: 0.025  # so với chiều cao khung; thấp hơn → không che, không tính là chữ lớn

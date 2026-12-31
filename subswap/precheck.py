@@ -48,6 +48,19 @@ def drop_drifting(frames, height, pc, sim=0.8):
     return [[line for j, line in enumerate(lines) if (i, j) not in drifting] for i, lines in enumerate(frames)]
 
 
+def drop_static(frames, max_frames, sim=0.8):
+    """frames: [[(text, conf, box)] mỗi frame mẫu] → bỏ chữ giống nhau có ở hơn max_frames frame (logo, tiêu đề); 0 = không bỏ."""
+    if not max_frames:
+        return frames
+    seen = {}  # chữ → tập frame có chữ đó, các chữ giống nhau dùng chung một tập
+    for i, lines in enumerate(frames):
+        for text, _, _ in lines:
+            if text not in seen:
+                seen[text] = next((found for other, found in seen.items() if similar(text, other) >= sim), set())
+            seen[text].add(i)
+    return [[line for line in lines if len(seen[line[0]]) <= max_frames] for lines in frames]
+
+
 # ---------- Chấm điểm ----------
 
 def hard_gate(meta, pc):
