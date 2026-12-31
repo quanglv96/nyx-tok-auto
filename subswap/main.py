@@ -120,16 +120,30 @@ def step_extract(job, roi_arg=None, fps=None, smart_mask=False):
         segs.sort(key=lambda s: (s["start"], s["bbox"][1] if s["bbox"] else 0))
         for i, s in enumerate(segs, 1):
             s["index"] = i
-        # BR-11: sub mềm > hardsub OCR > caption Douyin (không có bbox → render không vẽ ô che)
+        # BR-11: sub mềm > hardsub OCR > caption Douyin (dòng không có bbox → render không vẽ ô che)
         if not segs and job.state.get("captions"):
-            segs = vid.load_captions(job.state["captions"])
+            segs = caption_segments(job, meta, fps, smart_mask)
             roi = None
-            log.info("[%s] không thấy hardsub → dùng caption Douyin (%d dòng)", job.video.name, len(segs))
 
     job.segments_path.write_text(json.dumps({"video": job.video.name, "segments": segs}, ensure_ascii=False, indent=1), encoding="utf-8")
     tr.write_to_translate(segs, job.dir / "to_translate.txt")
-    job.mark("extract", meta=meta, roi=roi)
+    job.mark("extract", meta=meta, roi=roi, placed=True)
     log.info("[%s] %d đoạn sub → %s", job.video.name, len(segs), job.dir / "to_translate.txt")
+
+
+def caption_segments(job, meta, fps, smart_mask):
+    """→ caption Douyin; smart_mask: mới OCR dải phía dưới → tìm sub trên cả khung để che (FEAT-051)."""
+    segs = vid.load_captions(job.state["captions"])
+    log.info("[%s] không thấy hardsub → dùng caption Douyin (%d dòng)", job.video.name, len(segs))
+    if not smart_mask:
+        return segs
+    ec, oc = job.cfg["extract"], job.cfg["ocr"]
+    seen = []
+    for i, r in enumerate(auto_roi(job, meta)):
+        seen += ocr_video(job, meta, r, fps, ec, oc, f"_full{i}")
+    segs = vid.place_captions(segs, seen, oc["similarity"], job.cfg["dub"].get("skip_longer_than", 10))
+    log.info("[%s] che sub trên hình cho %d/%d dòng caption", job.video.name, sum(1 for s in segs if s["bbox"]), len(segs))
+    return segs
 
 
 def mask_roi(meta, pc):
@@ -431,8 +445,13 @@ def run_cmd(job, args):
         result = step_precheck(job, args.fps)
         if result != "PASS":
             return PRECHECK_EXIT[result]
+    if (job.done("extract") and job.state.get("captions") and not job.state.get("placed")
+            and not job.state["meta"]["softsub"] and any(not s["bbox"] for s in job.segments())):
+        # FEAT-051: caption trích bằng bản cũ chưa tìm sub trên hình → làm lại để che
+        job.reset_from("extract")
+        (job.dir / "translated.txt").unlink(missing_ok=True)
     if not job.done("extract"):
-        step_extract(job, args.roi, args.fps, smart_mask=precheck)
+        step_extract(job, args.roi, args.fps, smart_mask=precheck or "precheck" in job.state)
     if not job.segments():
         log.info("[%s] video không có sub → bỏ qua", job.video.name)
         return NO_SUB

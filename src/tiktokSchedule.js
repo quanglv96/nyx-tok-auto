@@ -61,7 +61,7 @@ export const todayVerdicts = (dataDir, now = Date.now()) => verdictsOf(readState
 
 // AC-15: kiểm cấu hình lúc Chạy lịch, báo đủ mọi mục còn thiếu. Link kênh sai → cảnh báo, bỏ qua link đó.
 // Có kind ('product' | 'vlog', nút Test 1 luồng) → chỉ cần mục của loại đó (BR-19); 'flag' (Duyệt & Đăng) không cần kênh, từ khoá.
-// FEAT-042 BR-4: video từ kênh phải có lồng tiếng nên ô lồng tiếng tắt thì không chạy. Giờ đăng chọn ở "Lịch tổng trong ngày" (FEAT-029)
+// FEAT-042 BR-4, FEAT-051: mọi video phải có lồng tiếng nên ô lồng tiếng tắt thì không chạy. Giờ đăng chọn ở "Lịch tổng trong ngày" (FEAT-029)
 export function checkTiktokConfig(cfg, kind) {
     const keywords = splitList(cfg.douyinKeywords, /[\r\n,;]+/);
     const channels = [];
@@ -79,7 +79,7 @@ export function checkTiktokConfig(cfg, kind) {
         (!kind || kind === 'product') && !keywords.length && 'từ khoá sản phẩm',
     ].filter(Boolean);
     const problems = [
-        kind !== 'product' && cfg.dubEnabled === false && 'cần bật "Lồng tiếng Việt" trong ⚙️ Cấu hình tab Đăng TikTok',
+        cfg.dubEnabled === false && 'cần bật "Lồng tiếng Việt" trong ⚙️ Cấu hình tab Đăng TikTok',
         missing.length && `chưa có ${missing.join(', ')}`,
     ].filter(Boolean);
     if (problems.length) throw new Error(`${RUN_TEXT[kind] ?? 'Lịch đăng TikTok'}: ${problems.join('; ')}`);
@@ -473,7 +473,7 @@ export class TiktokScheduler {
     }
 
     // Ghi "processing" trước khi tải → Việt hoá → đăng TikTok → ghi posted/failed
-    // FEAT-042 BR-1, BR-3: video từ kênh không có lồng tiếng → lastVerdict NODUB, tryPost lấy video khác. precheck: false = lượt duyệt FLAG
+    // FEAT-042 BR-1, BR-3, FEAT-051: video không có lồng tiếng → lastVerdict NODUB, tryPost lấy video khác. precheck: false = lượt duyệt FLAG
     async postDouyin(ctx, {secUid, aweme, aff}, kind, {precheck = true} = {}) {
         const id = String(aweme.aweme_id);
         this.store.add(secUid, aweme, 'processing');
@@ -500,7 +500,7 @@ export class TiktokScheduler {
                     }});
             });
             this.lastVerdict = res.verdict ?? null;
-            if (!this.lastVerdict && kind === 'vlog' && res.dubbed !== true) {
+            if (!this.lastVerdict && res.dubbed !== true) {
                 this.lastVerdict = {result: 'NODUB', reasons: [`Không có lồng tiếng: ${res.error ?? 'không đọc được câu nào'}`]};
                 logWarn(TAG, `Bỏ video ${id}: ${this.lastVerdict.reasons[0]} — không đăng TikTok`);
             }

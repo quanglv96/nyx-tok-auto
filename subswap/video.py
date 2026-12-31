@@ -77,6 +77,45 @@ def load_captions(path):
              "text": c["text"].strip(), "bbox": None} for i, c in enumerate(caps, 1)]
 
 
+MAX_STRETCH = 1.0  # giây; nới mỗi đầu dòng caption tối đa từng này theo sub trên hình
+
+
+def shows_caption(cap, s, sim, skip):
+    """Đoạn OCR s hiện cùng lúc và cùng lời với dòng caption; hiện quá skip giây và lâu hơn hẳn caption = tiêu đề cố định."""
+    from ocr import HAN, similar
+    if skip and s["end"] - s["start"] > max(skip, cap["end"] - cap["start"] + 2 * MAX_STRETCH):
+        return False
+    a, b = sorted(("".join(HAN.findall(x["text"])) for x in (cap, s)), key=len)
+    same = len(a) >= 2 and a in b or similar(a, b) >= sim
+    return same and s["start"] < cap["end"] and cap["start"] < s["end"]
+
+
+def place_captions(caps, seen, sim, skip):
+    """Gắn vị trí sub trên hình (seen: đoạn OCR toàn khung) vào dòng caption cùng lời, cùng lúc; không khớp thì giữ nguyên.
+    skip = dub.skip_longer_than: nới giờ không làm dòng dài quá mức này (sẽ mất giọng đọc); 0 = không giới hạn."""
+    from functools import reduce
+    from render import union_box  # render import video → import trong hàm để không vòng
+    hits = [[s for s in seen if shows_caption(c, s, sim, skip)] for c in caps]
+    out = [dict(c) for c in caps]
+    for i, found in enumerate(hits):
+        if not found:
+            continue
+        c = out[i]
+        c["bbox"] = reduce(union_box, [s["bbox"] for s in found])
+        start, end = min(s["start"] for s in found), max(s["end"] for s in found)
+        # câu bên cạnh cũng được che thì chỉ nới tới sát câu đó, khỏi chồng sub và giọng đọc
+        if i and hits[i - 1]:
+            start = max(start, out[i - 1]["end"])
+        if any(hits[i + 1:i + 2]):
+            end = min(end, out[i + 1]["start"])
+        # chừa 0.01 giây để sai số làm tròn không đẩy dòng qua ngưỡng skip
+        room = max(skip - 0.01 - (c["end"] - c["start"]), 0) if skip else 2 * MAX_STRETCH
+        head = min(max(c["start"] - start, 0), MAX_STRETCH, room)
+        tail = min(max(end - c["end"], 0), MAX_STRETCH, room - head)
+        c["start"], c["end"] = round(c["start"] - head, 3), round(c["end"] + tail, 3)
+    return out
+
+
 def default_roi(width, height, ratio):
     h = int(height * ratio)
     return [0, height - h, width, h]

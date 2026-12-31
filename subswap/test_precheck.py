@@ -231,6 +231,97 @@ class Flow(unittest.TestCase):
         self.assertEqual(len(render.call_args[0][2]), 2)
         self.sample.assert_not_called()
 
+    def captioned(self, seen, rois=([0, 200, 720, 100],)):
+        """Video có caption Douyin, dải phía dưới không có sub; seen = đoạn OCR toàn khung."""
+        caps = self.job.dir / "c.json"
+        caps.write_text(json.dumps([{"start": 0, "end": 10, "text": "今天天气很好"},
+                                    {"start": 10, "end": 20, "text": "我们出去玩吧"}]), encoding="utf-8")
+        self.args.captions = str(caps)
+        self.video(meta(), [[]])
+        self.ocr.side_effect = lambda *a, **kw: [] if a[-1] is True else [dict(s) for s in seen]
+        self.auto = self.patch(main, "auto_roi", return_value=list(rois))
+
+    def test_caption_line_seen_outside_bottom_band_gets_covered(self):  # FEAT-051 AC-10
+        self.captioned([{"start": 0.0, "end": 10.25, "text": "今天天气很好", "bbox": [100, 220, 500, 60]}])
+        main.step_extract(self.job, smart_mask=True)
+        first, second = self.job.segments()
+        self.assertEqual((first["bbox"], first["start"], first["end"]), ([100, 220, 500, 60], 0.0, 10.0))
+        self.assertIsNone(second["bbox"])
+        self.assertEqual(self.spoken([first, second]), [1, 2])  # không vượt 10 giây → còn giọng đọc
+        items = main.rendermod.covers([first, second], None, 720, 1280, CFG["render"])
+        self.assertEqual(items, [([92, 212, 516, 76], 0, 10.25)])  # cover_extend che nốt phần dư
+
+    def test_caption_without_text_on_screen_is_kept(self):  # FEAT-051 AC-11
+        self.captioned([], rois=())
+        main.step_extract(self.job, smart_mask=True)
+        self.assertEqual([(s["text"], s["bbox"]) for s in self.job.segments()], [("今天天气很好", None), ("我们出去玩吧", None)])
+        self.assertEqual(self.ocr.call_count, 1)
+
+    def test_title_on_screen_does_not_replace_or_move_captions(self):  # FEAT-051 AC-12
+        self.captioned([{"start": 0.0, "end": 30.0, "text": "厨房神器推荐", "bbox": [0, 210, 700, 80]}])
+        main.step_extract(self.job, smart_mask=True)
+        self.assertEqual([(s["text"], s["bbox"]) for s in self.job.segments()], [("今天天气很好", None), ("我们出去玩吧", None)])
+
+    def spoken(self, segs):
+        """→ index các dòng còn được lồng tiếng."""
+        with mock.patch.dict(sys.modules, {"numpy": mock.MagicMock()}):
+            import dub
+            return [s["index"] for s, _, _ in dub.plan(segs, 60, CFG["dub"]["skip_longer_than"])]
+
+    def test_fixed_title_inside_caption_text_changes_nothing(self):  # FEAT-051 AC-12
+        title = {"start": 0.0, "end": 60.0, "text": "厨房神器", "bbox": [0, 100, 700, 80]}
+        cap = {"index": 1, "start": 20.0, "end": 23.0, "text": "这个厨房神器真好用", "bbox": None}
+        placed = vid.place_captions([cap], [title], 0.8, 10)
+        self.assertEqual(placed, [cap])
+        self.assertEqual(self.spoken(placed), [1])
+        # ngưỡng lấy từ cấu hình lồng tiếng
+        self.captioned([{**title, "text": "今天天气"}])
+        main.step_extract(self.job, smart_mask=True)
+        self.assertEqual([(s["start"], s["end"], s["bbox"]) for s in self.job.segments()], [(0, 10, None), (10, 20, None)])
+
+    def test_real_subtitle_wins_over_fixed_title_with_same_words(self):  # FEAT-051 AC-10, AC-12
+        title = {"start": 0.0, "end": 60.0, "text": "厨房神器", "bbox": [0, 100, 700, 80]}
+        sub = {"start": 19.75, "end": 23.25, "text": "这个厨房神器真好用", "bbox": [100, 600, 500, 60]}
+        cap = {"index": 1, "start": 20.0, "end": 23.0, "text": "这个厨房神器真好用", "bbox": None}
+        self.assertEqual(vid.place_captions([cap], [title, sub], 0.8, 10), [{**cap, "start": 19.75, "end": 23.25, "bbox": sub["bbox"]}])
+
+    def test_short_title_does_not_pull_caption_to_its_start(self):  # FEAT-051 AC-12
+        title = {"start": 0.0, "end": 8.0, "text": "厨房神器", "bbox": [0, 100, 700, 80]}
+        cap = {"index": 1, "start": 6.0, "end": 9.0, "text": "这个厨房神器真好用", "bbox": None}
+        for skip in (10, 0):  # 0 = không lọc dòng dài
+            placed = vid.place_captions([cap], [title], 0.8, skip)[0]
+            self.assertEqual((placed["start"], placed["end"]), (5.0, 9.0))
+
+    def test_neighbour_captions_never_overlap_after_placing(self):  # FEAT-051 AC-10
+        caps = [{"index": 1, "start": 0.0, "end": 1.8, "text": "今天天气很好", "bbox": None},
+                {"index": 2, "start": 2.2, "end": 4.0, "text": "我们出去玩", "bbox": None}]
+        both = {"start": 0.0, "end": 4.25, "text": "今天天气很好 我们出去玩", "bbox": [0, 200, 700, 120]}
+        a, b = vid.place_captions(caps, [both], 0.8, 10)
+        self.assertEqual([(a["start"], a["end"]), (b["start"], b["end"])], [(0.0, 2.2), (2.2, 4.25)])
+        # chữ gần giống (OCR sai 1 chữ) vẫn khớp; cùng lời nhưng khác lúc thì không
+        typo = {"start": 0.5, "end": 1.5, "text": "今天天汽很好", "bbox": [0, 200, 700, 60]}
+        self.assertEqual(vid.place_captions(caps, [typo], 0.8, 10)[0]["bbox"], [0, 200, 700, 60])
+        self.assertIsNone(vid.place_captions(caps, [{**typo, "start": 9, "end": 10}], 0.8, 10)[0]["bbox"])
+
+    def test_old_uncovered_result_is_extracted_again_once(self):  # FEAT-051 AC-13
+        for precheck in (True, False):  # lịch đăng; Duyệt & Đăng
+            self.captioned([{"start": 0.0, "end": 10.0, "text": "今天天气很好", "bbox": [100, 220, 500, 60]}])
+            self.args.precheck = precheck
+            old = self.job.dir / "translated.txt"
+            old.write_text("1|cũ", encoding="utf-8")
+            self.job.segments_path.write_text(json.dumps({"segments": [
+                {"index": 1, "start": 0, "end": 10, "text": "今天天气很好", "bbox": None}]}), encoding="utf-8")
+            self.job.state.pop("placed", None)
+            self.job.state["precheck"] = {"result": "PASS" if precheck else "FLAG"}
+            for step in ("extract", "translate", "render", "dub"):
+                self.job.mark(step, meta=meta())
+            main.run_cmd(self.job, self.args)
+            self.assertEqual(self.job.state["done"], ["extract"])
+            self.assertFalse(old.exists())
+            self.assertEqual(self.job.segments()[0]["bbox"], [100, 220, 500, 60])
+            main.run_cmd(self.job, self.args)  # lần sau dùng lại, không tìm nữa
+            self.auto.assert_called_once()
+
     def test_ocr_video_filters_only_with_smart_mask(self):  # AC-2, AC-3, AC-14
         lines = [line("包装文字", [0, 10, 300, 60]), line("这是字幕", [0, 200, 300, 60]), line("斜的文字", [0, 300, 300, 60], 8.0)]
         reader = SimpleNamespace(read_angled=lambda img: lines, read=lambda img: [x[:3] for x in lines])

@@ -513,6 +513,55 @@ test('FEAT-033 TC-18 bấm Dừng khi đang xem video thứ 4 → dừng, không
     assert.equal(p.calls.telegram.length, 0);
 });
 
+// ================= FEAT-051: video Douyin nào cũng phải có giọng Việt =================
+const undub = (p, id) => {
+    const localize = p.io.localizeOne;
+    p.io.localizeOne = async (ctx, env, aweme, o) => ({...await localize(ctx, env, aweme, o), dubbed: aweme.aweme_id !== id});
+    return p;
+};
+
+test('FEAT-051 AC-8 sản phẩm không có giọng Việt → không đăng, log lý do, lấy video khác (lịch và Test 1 luồng)', async () => {
+    const runs = [[{}, p => p.runSlot(slotAt(17, 8), 1)], [{kind: 'product'}, p => p.runOnce('product')]];
+    for (const [opts, run] of runs) {
+        const p = undub(makeScheduler({}, {search: [V.v1, V.v2], rand: () => 0.2, ...opts}), '1001');
+        const {result, lines} = await logsOf(() => run(p));
+        assert.ok(result);
+        assert.deepEqual(p.calls.localize.map(c => c.id), ['1001', '1002']);
+        assert.deepEqual(p.calls.tiktok.map(f => path.basename(f)), ['1002.mp4']);
+        assert.ok(lines.some(l => /Bỏ video 1001: Không có lồng tiếng/.test(l)), JSON.stringify(lines));
+    }
+});
+
+test('FEAT-051 AC-8 Duyệt & Đăng sản phẩm không có giọng Việt → không đăng, video ở lại hàng chờ kèm lý do', async () => {
+    const p = undub(makeScheduler({}, {kind: 'flag'}), '1001');
+    saveQueue(p.flagFile, [{secUid: 'S', awemeId: '1001', createTime: 100, kind: 'product', desc: ''}]);
+    await assert.rejects(p.approve('1001'), /Không có lồng tiếng/);
+    assert.equal(p.calls.tiktok.length, 0);
+    assert.match(loadQueue(p.flagFile)[0].error, /Không có lồng tiếng/);
+});
+
+test('FEAT-051 AC-11 có giọng Việt (không có gì để che) → vẫn đăng cả hai loại', async () => {
+    for (const kind of ['product', 'vlog']) {
+        const p = makeScheduler();
+        assert.equal(await p.postDouyin('dctx', {secUid: 'A', aweme: V.v1}, kind), true);
+        assert.equal(p.calls.tiktok.length, 1);
+    }
+});
+
+test('FEAT-051 AC-9 tắt lồng tiếng → Test 1 luồng video sản phẩm báo cần bật, không chạy', () => {
+    assert.throws(() => makeScheduler({dubEnabled: false}, {kind: 'product'}), /cần bật "Lồng tiếng Việt"/);
+    makeScheduler({dubEnabled: true}, {kind: 'product'});
+});
+
+test('FEAT-051 AC-14 lồng tiếng lỗi hết RAM → không đăng, log đúng lý do', async () => {
+    const p = makeScheduler();
+    p.io.localizeOne = async () => { throw new Error('subswap lỗi (exit 1): RuntimeError: bad allocation'); };
+    const {result, lines} = await logsOf(() => p.postDouyin('dctx', {secUid: 'A', aweme: V.v1}, 'product'));
+    assert.equal(result, false);
+    assert.equal(p.calls.tiktok.length, 0);
+    assert.ok(lines.some(l => /1001: subswap lỗi \(exit 1\): RuntimeError: bad allocation/.test(l)), JSON.stringify(lines));
+});
+
 // ================= FEAT-025: key ngẫu nhiên, loại key lỗi trong lượt, câu follow =================
 const K3 = {douyinKeywords: 'k1\nk2\nk3'};
 const queueAt = (p, ...items) => saveQueue(p.queueFile, items.map(([secUid, v]) => ({secUid, awemeId: v.aweme_id, createTime: v.create_time})));
